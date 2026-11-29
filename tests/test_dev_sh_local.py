@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.no_sdk
+
 ROOT = Path(__file__).resolve().parent.parent
 DEV_SH = ROOT / "dev.sh"
 COMPOSE = ROOT / "docker-compose.local.yml"

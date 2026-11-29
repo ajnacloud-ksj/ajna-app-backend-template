@@ -135,3 +135,46 @@ jobs:
         run: |
           python --version
           ci/test.sh
+
+  # THE TEMPLATE REPO'S OWN CI. This repository is PUBLIC, so the job above never runs here (by
+  # design: no self-hosted runner and no CodeArtifact for a public repo). This job runs ONLY in
+  # the public template repo, on a GitHub-hosted runner, with no secrets, no AWS and read-only
+  # permissions, and runs the tests marked no_sdk: dev.sh, local_start.sh, the compose and CI files
+  # (they need neither ajna_cloud nor the app's code; tests/test_no_sdk_split.py keeps it so).
+  # Generated apps are private: there this job is skipped and the full suite above runs.
+  template-self:
+    if: >-
+      !github.event.repository.private &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash --noprofile --norc -eo pipefail {0}
+    env:
+      AWS_EC2_METADATA_DISABLED: "true"
+      PIP_CONFIG_FILE: /dev/null
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: pytest only (public PyPI; never ajna-cloud)
+        run: |
+          python -m pip install --disable-pip-version-check --index-url https://pypi.org/simple "pytest==8.3.4"
+          if python -c "import ajna_cloud" 2>/dev/null; then
+            echo "::error::ajna_cloud is importable in the public template job; it must never be installed here"
+            exit 1
+          fi
+      - name: the no_sdk tests (dev.sh, local_start.sh, compose, CI files)
+        # --noconftest: tests/conftest.py builds SDK-shaped fixtures (it needs cryptography); the
+        # no_sdk tests use none of them.
+        # Only the marked FILES: pytest imports every module it collects before it filters by marker.
+        run: |
+          mapfile -t files < <(grep -l 'pytest.mark.no_sdk' tests/test_*.py)
+          [ "${#files[@]}" -ge 6 ] || { echo "::error::too few no_sdk test files: ${files[*]}"; exit 1; }
+          python -m pytest --noconftest -m no_sdk -o addopts="-ra --strict-markers" "${files[@]}"
