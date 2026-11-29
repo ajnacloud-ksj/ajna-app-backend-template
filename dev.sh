@@ -590,6 +590,24 @@ kit_runtime_env() {
   esac
 }
 
+# The deploy step's share of the kit's runtime.env: the login brick's settings ONLY (the adapter,
+# the cockpit issuer, the audience, the SSO JWKS URL; none is a secret). The one-shot deploy
+# service builds the app in-process (provision_cli), and the SDK needs them to build it; the cloud
+# deploy build reads the same from the app's runtime config. Never the scheduler's dispatch token
+# or any *SECRET*/*TOKEN*/*KEY* name: the deploy identity runs no jobs. No kit: an empty file.
+kit_deploy_env() {
+  local src out
+  src="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  out="$SCRIPT_DIR/.local/kit-deploy.env"
+  mkdir -p "$SCRIPT_DIR/.local"
+  (
+    umask 077
+    { grep -E '^(AJNA_LOGIN_[A-Z0-9_]*|COCKPIT_SSO_[A-Z0-9_]*)=' "$src" 2>/dev/null \
+        | grep -vE '^[A-Z0-9_]*(SECRET|TOKEN|KEY)[A-Z0-9_]*=' || true; } > "$out"
+  )
+  chmod 600 "$out"
+}
+
 # The login and user-admin bricks come from the KIT locally (runtime.env: Keycloak behind the
 # portal), as the runtime config does in the cloud. An app .env that still selects or configures
 # them (AUTH_MODE, AJNA_LOGIN_*, AJNA_USER_ADMIN_*, COGNITO_*, COCKPIT_SSO_*) would point a local app at another
@@ -728,6 +746,7 @@ dc() {
   fi
   APP_IMAGE="$PROJECT_NAME-backend" \
   AJNA_KIT_RUNTIME_ENV="$AJNA_LOCAL_DIR/kit/$app/runtime.env" \
+  AJNA_KIT_DEPLOY_ENV="$SCRIPT_DIR/.local/kit-deploy.env" \
   AJNA_KIT_RUNTIME_KEY="$runtime_key" \
   AJNA_KIT_DEPLOY_KEY="$deploy_key" \
   AJNA_LOCAL_CERTS="$certs" \
@@ -1049,6 +1068,7 @@ cmd_db_setup() {
   # backend has only its runtime key.
   local provision_out
   [ -f "$AJNA_LOCAL_DIR/kit/$(kit_app)/deploy.pem" ] || { error "No deploy kit key: run ./dev.sh start first"; return 1; }
+  kit_deploy_env   # the login brick's settings for the deploy step (never the dispatch token)
   provision_out=$(dc run --rm --no-deps -T deploy \
     python -m ajna_cloud.provision_cli --handler src.app:lambda_handler \
       --tenant "$tenant" --action db_setup 2>/dev/null | tail -1 || true)

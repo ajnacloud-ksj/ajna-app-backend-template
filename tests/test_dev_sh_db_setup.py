@@ -56,6 +56,7 @@ def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_PREFIX=ac
         "set -euo pipefail",
         'info() { echo "INFO $*"; }', 'warn() { echo "WARN $*"; }', 'error() { echo "ERROR $*" >&2; }',
         "load_ports() { :; }", "PORT_BACKEND=8000; BACKEND_WAIT_S=2; sleep() { :; }",
+        "kit_deploy_env() { :; }",   # its own tests: test_dev_sh_local.py
         # The fake backend health check (curl): healthy or never healthy.
         f"curl() {{ return {0 if healthy else 7}; }}",
         f'BACKEND_ENV="{env_file}"; SETUP_MARKER="{marker}"; AJNA_LOCAL_DIR="{local}"',

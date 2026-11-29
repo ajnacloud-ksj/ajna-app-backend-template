@@ -99,6 +99,11 @@ services:
     entrypoint: ["sh", "/var/task/local_start.sh"]
     env_file:
       - .env
+      # The login brick's settings ONLY (dev.sh kit_deploy_env copies them from the kit's
+      # runtime.env into a 0600 file): the SDK needs them to build the app, as the cloud deploy
+      # build reads them from the runtime config. Never the scheduler's dispatch token.
+      - path: ${AJNA_KIT_DEPLOY_ENV:?dev.sh sets AJNA_KIT_DEPLOY_ENV}
+        required: false
     environment:
       ENVIRONMENT: development
       AJNA_SDK_VERSION: ${AJNA_SDK_VERSION:-0.0.0+local}
