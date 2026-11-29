@@ -196,8 +196,9 @@ def test_local_start_installs_the_mounts_and_watches_each():
     text = LOCAL_START.read_text(encoding="utf-8")
     assert "pip install --quiet --no-deps --no-build-isolation -e /ajna-cloud-sdk" in text
     assert "-e /ajna-cloud-bricks" in text
-    for path in ("/var/task/src", "/ajna-cloud-sdk/ajna_cloud"):
-        assert f"--reload-dir {path}" in text
+    assert "--reload-dir /var/task/src" in text
+    # The SDK and every brick package it carries itself are watched.
+    assert "for pkg in /ajna-cloud-sdk/ajna_cloud /ajna-cloud-sdk/bricks/*/ajna_brick_*" in text
     # Every brick package is watched, not only the bricks' own package.
     assert "for pkg in /ajna-cloud-bricks/ajna_cloud_bricks /ajna-cloud-bricks/bricks/*/ajna_brick_*" in text
     # A baked copy would hide every edit: the start stops when the SDK or the bricks are not the

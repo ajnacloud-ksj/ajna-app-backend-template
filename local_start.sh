@@ -20,7 +20,11 @@ fi
 
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AJNA_CLOUD="${AJNA_SDK_VERSION:-0.0.0+local}" \
   pip install --quiet --no-deps --no-build-isolation -e /ajna-cloud-sdk
-reload_dirs="$reload_dirs --reload-dir /ajna-cloud-sdk/ajna_cloud"
+# Watch the SDK and EVERY brick package it carries itself (bricks/<name>/ajna_brick_*:
+# login-cognito, secrets-ssm, ...).
+for pkg in /ajna-cloud-sdk/ajna_cloud /ajna-cloud-sdk/bricks/*/ajna_brick_*; do
+  [ -d "$pkg" ] && reload_dirs="$reload_dirs --reload-dir $pkg"
+done
 
 # The bricks are REQUIRED: the local adapters (secrets.env, the oidc login, ...) live there, not
 # in the SDK core (it has only ssm). A start without them would fall back to AWS adapters.
