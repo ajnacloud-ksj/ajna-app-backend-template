@@ -5,6 +5,8 @@ The real dev.sh functions are extracted and run in bash, against throwaway git r
 where behaviour matters; the compose and local_start.sh are checked as text.
 """
 import re
+import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -453,7 +455,8 @@ def test_the_scheduler_token_comes_only_from_the_kit_file_on_the_backend():
     """The dispatch token reaches the backend ONLY through the kit's own 0600 file (env_file); the
     compose interpolates only its PATH, never the token, and .env never holds it."""
     backend, deploy = _service("backend"), _service("deploy")
-    assert "- ${AJNA_KIT_RUNTIME_ENV:?dev.sh sets AJNA_KIT_RUNTIME_ENV}" in backend
+    assert "- path: ${AJNA_KIT_RUNTIME_ENV:?dev.sh sets AJNA_KIT_RUNTIME_ENV}" in backend
+    assert "required: false" in backend   # remote mode: no local kit, compose must not fail
     assert "AJNA_KIT_RUNTIME_ENV" not in deploy                 # the deploy step runs no jobs
     compose = COMPOSE.read_text(encoding="utf-8")
     assert "${" + TOKEN not in compose and TOKEN + ":" not in compose
@@ -495,4 +498,57 @@ def test_the_kit_runtime_env_must_be_owner_only(tmp_path, mode, rc):
 def test_start_checks_the_kit_runtime_env_after_the_kit_setup():
     text = DEV_SH.read_text(encoding="utf-8")
     assert text.index("      kit_setup ") < text.index("      kit_runtime_env ")
+
+
+DOCKER = shutil.which("docker") or ""
+
+
+def _compose_config(tmp_path, runtime_env: Path):
+    """`docker compose config` of the real compose with dev.sh's variables, or None when no
+    docker compose is available."""
+    if not DOCKER or subprocess.run([DOCKER, "compose", "version"], capture_output=True).returncode:
+        return None
+    key = tmp_path / "k.pem"
+    key.write_text("k", encoding="utf-8")
+    # The compose in its own folder with an (empty) app .env, as a developer checkout has.
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "docker-compose.local.yml").write_text(COMPOSE.read_text(encoding="utf-8"),
+                                                      encoding="utf-8")
+    (project / ".env").write_text("", encoding="utf-8")
+    # The real HOME: the compose plugin lives under ~/.docker/cli-plugins.
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", ""),
+           "APP_IMAGE": "acme-backend", "AJNA_KIT_RUNTIME_ENV": str(runtime_env),
+           "AJNA_KIT_RUNTIME_KEY": str(key), "AJNA_KIT_DEPLOY_KEY": str(key),
+           "AJNA_LOCAL_CERTS": str(tmp_path), "AJNA_SDK_PATH": str(tmp_path),
+           "AJNA_BRICKS_PATH": str(tmp_path)}
+    return subprocess.run([DOCKER, "compose", "-p", "acme", "-f",
+                           str(project / "docker-compose.local.yml"), "--env-file", os.devnull,
+                           "config", "--format", "json"], capture_output=True, text=True,
+                          env=env, timeout=60, cwd=str(project))
+
+
+def test_compose_does_not_fail_when_the_kit_runtime_env_is_absent(tmp_path):
+    """IBEX_MODE=remote: no local kit, so the runtime env file does not exist; compose must still
+    load (dev.sh refuses a LOCAL start without it, test_a_start_without_the_kit_runtime_env_...)."""
+    out = _compose_config(tmp_path, tmp_path / "missing" / "runtime.env")
+    if out is None:
+        pytest.skip("needs docker compose")
+    assert out.returncode == 0, out.stderr[-400:]
+    backend = json.loads(out.stdout)["services"]["backend"]
+    assert "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN" not in (backend.get("environment") or {})
+
+
+def test_compose_takes_the_token_from_the_kit_file_when_present(tmp_path):
+    runtime_env = tmp_path / "runtime.env"
+    runtime_env.write_text("AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN=secret_ref:scheduler_dispatch_token\n",
+                           encoding="utf-8")
+    out = _compose_config(tmp_path, runtime_env)
+    if out is None:
+        pytest.skip("needs docker compose")
+    assert out.returncode == 0, out.stderr[-400:]
+    services = json.loads(out.stdout)["services"]
+    assert services["backend"]["environment"]["AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN"] == \
+        "secret_ref:scheduler_dispatch_token"
+    assert "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN" not in (services.get("deploy", {}).get("environment") or {})
 

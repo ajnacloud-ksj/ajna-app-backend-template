@@ -43,8 +43,11 @@ services:
       # The scheduler's dispatch token for the app's job receiver (POST /_ajna/scheduler/<fn>):
       # ONE line in the local kit's own 0600 file (ajna-cloud-bricks local/ gen_local writes it).
       # Only the PATH is interpolated here, never the token, and never from .env. The backend
-      # only: the one-shot deploy service runs no jobs.
-      - ${AJNA_KIT_RUNTIME_ENV:?dev.sh sets AJNA_KIT_RUNTIME_ENV}
+      # only: the one-shot deploy service runs no jobs. `required: false`: with IBEX_MODE=remote
+      # there is no local kit, so compose must not fail on it; in local mode dev.sh's
+      # kit_runtime_env refuses a start without the file (never an empty token).
+      - path: ${AJNA_KIT_RUNTIME_ENV:?dev.sh sets AJNA_KIT_RUNTIME_ENV}
+        required: false
     environment:
       ENVIRONMENT: development
       AJNA_SDK_VERSION: ${AJNA_SDK_VERSION:-0.0.0+local}
