@@ -5,8 +5,11 @@ the script must drop every other index source before that install: the pip confi
 extra index inherited from the environment (PIP_EXTRA_INDEX_URL). With an extra index, pip picks
 the highest version across BOTH indexes, and a public package of the same name could win.
 """
+import pytest
 import re
 from pathlib import Path
+
+pytestmark = pytest.mark.no_sdk
 
 CI_TEST = Path(__file__).resolve().parent.parent / "ci" / "test.sh"
 

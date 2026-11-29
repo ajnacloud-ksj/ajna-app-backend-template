@@ -20,7 +20,7 @@ DEV_SH = Path(__file__).resolve().parent.parent / "dev.sh"
 BASH = shutil.which("bash")
 TOOLS = ("grep", "head", "cut", "tr", "sed", "tail", "touch", "cat")
 
-pytestmark = pytest.mark.skipif(BASH is None, reason="needs bash")
+pytestmark = [pytest.mark.no_sdk, pytest.mark.skipif(BASH is None, reason="needs bash")]
 
 
 
