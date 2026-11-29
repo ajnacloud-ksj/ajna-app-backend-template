@@ -552,3 +552,43 @@ def test_compose_takes_the_token_from_the_kit_file_when_present(tmp_path):
         "secret_ref:scheduler_dispatch_token"
     assert "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN" not in (services.get("deploy", {}).get("environment") or {})
 
+
+LOGIN_NAMES = re.compile(r"(?m)^\s*(export\s+)?(AUTH_MODE|AJNA_LOGIN_\w*|AJNA_USER_ADMIN_\w*|COGNITO_\w*)\s*=")
+
+
+def test_env_example_has_no_login_or_cognito_settings():
+    """Locally the kit selects the login and user-admin bricks (Keycloak); in the cloud the runtime
+    config does (Cognito). The app's .env.example names neither: no AUTH_MODE, AJNA_LOGIN_*,
+    AJNA_USER_ADMIN_* or COGNITO_* assignment."""
+    text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert not LOGIN_NAMES.search(text), LOGIN_NAMES.findall(text)
+
+
+def _login_check(tmp_path, env_text: str):
+    env = tmp_path / ".env"
+    env.write_text(env_text, encoding="utf-8")
+    script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
+                        f'BACKEND_ENV="{env}"', _function("local_login_env_check"),
+                        "if local_login_env_check; then echo RC=0; else echo RC=1; fi"])
+    return _bash(script, env={"PATH": "/usr/bin:/bin"})
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("line", ["AUTH_MODE=cognito", "COGNITO_USER_POOL_ID=ap-south-1_x",
+                                  "export COGNITO_CLIENT_ID=abc", "AJNA_LOGIN_ADAPTER=oidc",
+                                  "  AJNA_USER_ADMIN_ADAPTER = keycloak"])
+def test_a_local_start_refuses_login_settings_in_env(tmp_path, line):
+    out = _login_check(tmp_path, f"APP_NAME=acme\n{line}\nTENANT_ID=t\n")
+    assert "RC=1" in out.stdout and "from the local kit" in out.stderr, out.stdout + out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_a_local_start_takes_an_env_without_login_settings(tmp_path):
+    out = _login_check(tmp_path, "APP_NAME=acme\n# COGNITO_USER_POOL_ID=x (a comment)\nTENANT_ID=t\n")
+    assert "RC=0" in out.stdout, out.stdout + out.stderr
+
+
+def test_start_checks_the_login_settings_in_local_mode():
+    text = DEV_SH.read_text(encoding="utf-8")
+    assert text.index("      kit_runtime_env ") < text.index("      local_login_env_check ")
+

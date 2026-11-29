@@ -590,6 +590,20 @@ kit_runtime_env() {
   esac
 }
 
+# The login and user-admin bricks come from the KIT locally (runtime.env: Keycloak behind the
+# portal), as the runtime config does in the cloud. An app .env that still selects or configures
+# them (AUTH_MODE, AJNA_LOGIN_*, AJNA_USER_ADMIN_*, COGNITO_*) would point a local app at another
+# provider (cloud Cognito) or conflict with the kit's choice, so a local start refuses it.
+local_login_env_check() {
+  local found
+  found="$(grep -E '^[[:space:]]*(export[[:space:]]+)?(AUTH_MODE|AJNA_LOGIN_[A-Z0-9_]*|AJNA_USER_ADMIN_[A-Z0-9_]*|COGNITO_[A-Z0-9_]*)[[:space:]]*=' "$BACKEND_ENV" 2>/dev/null \
+            | sed -E 's/^[[:space:]]*(export[[:space:]]+)?([A-Z0-9_]+).*/\2/' | sort -u | tr '\n' ' ')"
+  if [ -n "$found" ]; then
+    error "$BACKEND_ENV sets ${found% }: locally the login and user-admin bricks come from the local kit (Keycloak), never from .env. Remove those lines."
+    return 1
+  fi
+}
+
 # ── Current code ──────────────────────────────────────────────────────────────
 # A stale checkout of a platform library runs old code that nobody tests (a month-old data
 # service, an engine without a module the service needs). So: a LIBRARY or SERVICE checkout that
@@ -873,6 +887,7 @@ cmd_start() {
       ibex_inject_env   # points IBEX_API_URL at the local stack
       kit_setup         # the app's kit keys and env (token only: no key ever goes to the app)
       kit_runtime_env   # the kit's runtime env file (the scheduler's dispatch token) is there
+      local_login_env_check   # no login/user-admin brick settings in .env (the kit gives them)
     else
       info "IBEX_MODE=remote — using remote IbexDB from .env"
       ibex_restore_env  # ensure .env points at the remote dev cluster
