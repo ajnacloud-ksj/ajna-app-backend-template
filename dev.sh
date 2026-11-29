@@ -580,7 +580,11 @@ kit_runtime_env() {
   local file
   file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
   [ -f "$file" ] || { error "No $file: run the local stack's gen_local (ajna-cloud-bricks local/), which writes the app's scheduler token"; return 1; }
-  case "$(stat -f %Lp "$file" 2>/dev/null || stat -c %a "$file")" in
+  # The mode bits, portably: GNU stat first (-c %a; BSD stat has no -c and fails), then BSD
+  # (-f %Lp). Not the other order: GNU `stat -f` succeeds and prints file-SYSTEM data.
+  local mode
+  mode="$(stat -c %a "$file" 2>/dev/null)" || mode="$(stat -f %Lp "$file")"
+  case "$mode" in
     600|400) ;;
     *) error "$file must be owner-only (chmod 600): it holds the scheduler's dispatch token"; return 1 ;;
   esac
