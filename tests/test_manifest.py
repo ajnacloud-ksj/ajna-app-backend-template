@@ -21,7 +21,7 @@ SCHEMAS = REPO_ROOT / "src" / "schemas"
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 # The top-level keys of the manifest. "jobs" (ajna-cloud >= 4.3.0) declares every self job the app
 # registers, and "default_role" (#1554) is the role a new member gets; the base image's SDK
-# (py312-4.9.0) accepts both.
+# (py312-4.10.0) accepts both.
 _TOP_KEYS = {"app", "version", "service_users", "public", "platform_ops", "jobs", "default_role"}
 
 
