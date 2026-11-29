@@ -21,7 +21,7 @@ def make_context(db=None):
     return {"db": db or MagicMock(), "schemas": {}, "settings": MagicMock()}
 
 
-health = make_health_handlers(service_name='{{app-name}}')
+health = make_health_handlers()
 
 
 def test_health_check():
@@ -95,3 +95,15 @@ def test_status_without_db_stats():
     result = health.status(make_event("GET", "/status"), make_context(db=object()))
     assert result["statusCode"] == 200
     assert "cache" not in json.loads(result["body"])
+
+
+def test_no_app_code_names_its_health_service():
+    """Platform standard (#1836): the SDK sets the health "service" to the app's registry id
+    (APP_NAME) from config. The app passes no name, to the handlers or to create_lambda_app."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent / "src"
+    for path in root.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        assert "service_name=" not in text, f"{path} names its health service"
+
