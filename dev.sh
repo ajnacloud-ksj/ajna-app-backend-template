@@ -520,8 +520,14 @@ kit_local() {
 }
 
 # The app name the kit keys belong to: APP_PREFIX (the SDK's kit proof issuer is kit:<APP_PREFIX>).
+# The app's REGISTRY id (the SDK's data_area.app_name rule: APP_NAME, else APP_PREFIX). The kit
+# identity, the install and the data area all use it, as the cockpit does in the cloud. APP_PREFIX
+# alone still names the app's groups and secrets.
 kit_app() {
-  _env_val APP_PREFIX "$BACKEND_ENV" | tr -d ' '
+  local app
+  app=$(_env_val APP_NAME "$BACKEND_ENV" | tr -d ' ')
+  [ -n "$app" ] || app=$(_env_val APP_PREFIX "$BACKEND_ENV" | tr -d ' ')
+  printf '%s\n' "$app"
 }
 
 # Export the local data service's admin key into THIS process only (the compose needs it; it is

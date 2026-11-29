@@ -128,3 +128,17 @@ def test_a_cli_that_exits_1_is_reported_not_a_silent_exit(tmp_path):
     assert "db-setup did not report success" in out.stderr
     assert len(calls) == 1 and not marker.exists()
 
+
+@pytest.mark.parametrize("env_lines, app", [
+    ("TENANT_ID=acme\nAPP_NAME=acmeapp\nAPP_PREFIX=acme-app\n", "acmeapp"),   # the registry id wins
+    ("TENANT_ID=acme\nAPP_PREFIX=acme-app\n", "acme-app"),                     # else the prefix
+])
+def test_the_kit_app_is_the_registry_id(tmp_path, env_lines, app):
+    env_file = tmp_path / ".env"
+    env_file.write_text(env_lines, encoding="utf-8")
+    script = "\n".join(["set -euo pipefail", f'BACKEND_ENV="{env_file}"',
+                        _function("_env_val"), _function("kit_app"), "kit_app"])
+    out = subprocess.run([str(BASH), "-c", script], capture_output=True, text=True, timeout=30,
+                         env={"PATH": str(_bin(tmp_path)), "HOME": str(tmp_path)})
+    assert out.returncode == 0 and out.stdout.strip() == app, out.stdout + out.stderr
+
