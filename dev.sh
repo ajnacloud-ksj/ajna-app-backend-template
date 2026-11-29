@@ -1122,7 +1122,16 @@ cmd_deploy() {
 
 # Wipe local IbexDB data (MinIO warehouse + Iceberg catalog) and rebuild a fresh DB.
 # Local-only — does NOT touch the remote dev cluster. Volumes are named ibex-db-local_*.
+# `reset-db --data-only`: wipe, then start the data service ONLY. A fresh local stack starts in
+# this order: the data service, the cockpit's seed (PLATFORM_BOOTSTRAP), then the apps
+# (./dev.sh start --local). So no kit identities, no app container and no db-setup run here.
 cmd_reset_db() {
+  local data_only=0
+  case "${1:-}" in
+    "") ;;
+    --data-only) data_only=1 ;;
+    *) error "reset-db: unknown option '$1' (only --data-only)"; return 1 ;;
+  esac
   check_docker
   warn "RESET: deleting ALL local IbexDB data: the MinIO warehouse, the Iceberg catalog, and the"
   warn "       data service's side-state (identities, keys, namespace owners in DynamoDB Local)."
@@ -1137,6 +1146,15 @@ cmd_reset_db() {
   done
   [ "$removed" -eq 0 ] && info "no local IbexDB volumes present (already clean)"
   rm -f "$SETUP_MARKER"       # force a fresh db-setup on the next start
+  if [ "$data_only" = "1" ]; then
+    IBEX_MODE=local
+    check_current               # the same checks as a start, before the data service runs
+    kit_admin_key
+    ibex_start
+    info "Local IbexDB reset: the data service runs on empty volumes; no app was started."
+    info "Next: the cockpit's seed (PLATFORM_BOOTSTRAP), then: ./dev.sh start --local"
+    return 0
+  fi
   info "Rebooting local stack on a fresh DB ..."
   cmd_start --local           # recreates the stack + empty volumes, then auto-runs db-setup
   info "Local IbexDB reset complete."
@@ -1157,7 +1175,7 @@ case "$CMD" in
   build)    cmd_build    "${1:-}" ;;
   db-setup) cmd_db_setup ;;
   deploy)   cmd_deploy ;;
-  reset-db) cmd_reset_db ;;
+  reset-db) cmd_reset_db "$@" ;;
   help|*)
     echo ""
     echo "Usage: $0 <command> [service] [--local|--remote]"
@@ -1175,6 +1193,7 @@ case "$CMD" in
     echo "  db-setup           Run database setup (idempotent — safe to re-run)"
     echo "  deploy             Local deploy of the COMMITTED HEAD via the local runner and cockpit"
     echo "  reset-db           Wipe local IbexDB data (volumes) + rebuild fresh — local only"
+    echo "  reset-db --data-only  Wipe, then start ONLY the data service (the cockpit seeds next)"
     echo ""
     echo "IbexDB backend selection (start/restart/update):"
     echo "  --local            Force the local IbexDB stack (auto-clones it if missing)"
