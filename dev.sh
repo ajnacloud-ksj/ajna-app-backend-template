@@ -536,9 +536,12 @@ kit_admin_key() {
   export IBEX_ADMIN_KEY
 }
 
-# Make and register the app's kit keys and install the app for the tenant, then write the app's
-# kit env lines into .env. The key file and the role are NOT written: the compose sets them per
-# service (the backend has only the runtime key, the one-shot deploy service only the deploy key).
+# Make and register the app's kit keys (its runtime and deploy identities; the cockpit installs
+# the app), then write the app's kit settings into .env. Only an ALLOW-LIST of names is written:
+# the key file and the role are set per service by the compose (the backend has only the runtime
+# key, the one-shot deploy service only the deploy key), and no data-service key ever reaches .env,
+# whatever kit_local prints.
+KIT_ENV_NAMES="AJNA_WORKLOAD_PROOF IBEX_CELL_ID APP_NAME"
 kit_setup() {
   local app line
   app="$(kit_app)"
@@ -548,9 +551,18 @@ kit_setup() {
   info "Kit tokens: registering $app's runtime and deploy identities (the cockpit installs the app) ..."
   kit_local identities --app "$app" --api-url "$IBEX_CONTAINER_URL" \
     || { error "kit_local identities failed (is the local data service running with this machine's admin key?)"; return 1; }
+  local name
   while IFS= read -r line; do
-    case "${line%%=*}" in ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE) continue ;; esac
-    _set_env_kv "${line%%=*}" "${line#*=}"
+    name="${line%%=*}"
+    case "$name" in
+      ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE) continue ;;   # per service, set by the compose
+      *_KEY|*SECRET*|*TOKEN*)   # any key (the data service's admin or app key included)
+        error "kit_local printed $name: a key never goes into .env (refused)"; return 1 ;;
+    esac
+    case " $KIT_ENV_NAMES " in
+      *" $name "*) _set_env_kv "$name" "${line#*=}" ;;
+      *) warn "kit_local printed $name, which is not a kit setting: not written to .env" ;;
+    esac
   done < <(kit_local env --app "$app")
 }
 

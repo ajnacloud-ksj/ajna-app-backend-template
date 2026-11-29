@@ -398,6 +398,47 @@ def test_kit_setup_registers_identities_and_never_installs():
     (app_install). dev.sh registers only the app's kit identities."""
     body = _function("kit_setup")
     assert "kit_local identities --app" in body
-    assert "kit_local setup" not in body and "--tenant" not in body
-    assert "PLATFORM_APP_INSTALL" not in DEV_SH.read_text(encoding="utf-8")
+    assert "--tenant" not in body
+    text = DEV_SH.read_text(encoding="utf-8")
+    assert "PLATFORM_APP_INSTALL" not in text
+    assert "kit_local setup" not in text          # anywhere in dev.sh: setup also installs
+    assert "install the app" not in text.lower() or "the cockpit installs the app" in text.lower()
+
+
+def _kit_setup_with(tmp_path, env_output: str):
+    """Run the real kit_setup with a fake kit_local whose `env` prints ``env_output``."""
+    env_file = tmp_path / ".env"
+    env_file.write_text("APP_NAME=acme\n", encoding="utf-8")
+    fake = (f"kit_local() {{ case \"$1\" in identities) echo IDENTITIES;; "
+            f"env) printf '{env_output}';; esac; }}")
+    script = "\n".join([
+        "set -euo pipefail", 'info() { :; }', 'warn() { echo "WARN $*" >&2; }',
+        'error() { echo "ERROR $*" >&2; }', f'BACKEND_ENV="{env_file}"',
+        'IBEX_CONTAINER_URL=http://host.docker.internal:9000', fake,
+        _function("_env_val"), _function("_set_env_kv"), _function("kit_app"),
+        re.search(r"^KIT_ENV_NAMES=.*$", DEV_SH.read_text(encoding="utf-8"), re.M).group(0),
+        _function("kit_setup"),
+        'if kit_setup; then echo RC=0; else echo RC=1; fi',
+    ])
+    out = _bash(script, env={"PATH": "/usr/bin:/bin"})
+    return out, env_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_kit_setup_writes_only_the_kit_settings(tmp_path):
+    out, env = _kit_setup_with(tmp_path, "AJNA_WORKLOAD_PROOF=kit\\nAJNA_KIT_KEY_FILE=/x\\n"
+                                         "AJNA_KIT_ROLE=runtime\\nIBEX_CELL_ID=local:dev:local-1\\n"
+                                         "APP_NAME=acme\\nSOMETHING_ELSE=1\\n")
+    assert "RC=0" in out.stdout, out.stdout + out.stderr
+    assert "AJNA_WORKLOAD_PROOF=kit" in env and "IBEX_CELL_ID=local:dev:local-1" in env
+    assert "AJNA_KIT_KEY_FILE" not in env and "AJNA_KIT_ROLE" not in env
+    assert "SOMETHING_ELSE" not in env and "not a kit setting" in out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("key", ["IBEX_ADMIN_KEY", "IBEX_API_KEY"])
+def test_kit_setup_refuses_a_key_whatever_kit_local_prints(tmp_path, key):
+    out, env = _kit_setup_with(tmp_path, f"AJNA_WORKLOAD_PROOF=kit\\n{key}=ibx_x1\\n")
+    assert "RC=1" in out.stdout and "never goes into .env" in out.stderr
+    assert key not in env and "ibx_x1" not in env
 
