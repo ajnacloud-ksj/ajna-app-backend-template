@@ -41,7 +41,7 @@ def _bin(tmp_path: Path) -> Path:
 
 
 def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_PREFIX=acme-app\n",
-         deploy_key: str = DEPLOY_KEY):
+         deploy_key: str = DEPLOY_KEY, cli_rc: int = 0, plain: bool = False):
     """Run cmd_db_setup. ``answer`` is the provision CLI's JSON line (a dict), or None for none."""
     env_file = tmp_path / ".env"
     env_file.write_text(env_lines, encoding="utf-8")
@@ -54,11 +54,14 @@ def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_PREFIX=ac
         "load_ports() { :; }",
         f'BACKEND_ENV="{env_file}"; SETUP_MARKER="{marker}"',
         # The fake compose call logs its arguments and prints the provision CLI's answer.
-        f"dc() {{ printf '%s\\n' \"$*\" >> \"{calls}\"; printf '%s\\n' '{line}'; }}",
+        f"dc() {{ printf '%s\\n' \"$*\" >> \"{calls}\"; printf '%s\\n' '{line}'; return {cli_rc}; }}",
         # The fake kit tool prints the deploy role's env lines (the real one runs in Docker).
         "kit_local() { [ \"$1 $4 $5\" = 'env --role deploy' ] && "
         f"printf 'AJNA_WORKLOAD_PROOF=kit\\nAJNA_KIT_KEY_FILE=%s\\nAJNA_KIT_ROLE=deploy\\n' '{deploy_key}'; }}",
         _function("_env_val"), _function("kit_app"), _function("cmd_db_setup"),
+        # plain: called as dev.sh calls it (a plain command, so `set -e` is live inside it; an
+        # `if` would switch it off); the process exit code is then the result.
+        'cmd_db_setup; echo "RC=0"' if plain else
         'if cmd_db_setup; then echo "RC=0"; else echo "RC=$?"; fi',
     ])
     out = subprocess.run([str(BASH), "-c", script], capture_output=True, text=True, timeout=30,
@@ -113,3 +116,15 @@ def test_db_setup_never_signs_in_and_never_uses_the_runtime_actor():
     assert "Authorization" not in body and "/auth/" not in body
     assert '"_provision": {' not in body          # the old runtime-actor call
     assert "AJNA_KIT_ROLE=deploy" in body
+
+
+def test_a_cli_that_exits_1_is_reported_not_a_silent_exit(tmp_path):
+    """The provision CLI exits 1 on a failed setup. Under `set -euo pipefail` the answer must
+    still be printed and judged: dev.sh must not end silently in the assignment."""
+    failed = {"status": "error", "error": "db_setup failed: status=200 failures=61"}
+    out, marker, calls = _run(tmp_path, failed, cli_rc=1, plain=True)
+    assert out.returncode == 1 and "RC=0" not in out.stdout, out.stdout + out.stderr
+    assert "failures=61" in out.stdout                  # the answer line was printed
+    assert "db-setup did not report success" in out.stderr
+    assert len(calls) == 1 and not marker.exists()
+

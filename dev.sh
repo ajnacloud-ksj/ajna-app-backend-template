@@ -993,7 +993,9 @@ cmd_db_setup() {
   [ -n "$deploy_key" ] || { error "No deploy kit key: run ./dev.sh start first"; return 1; }
   provision_out=$(dc exec -T -e AJNA_KIT_ROLE=deploy -e AJNA_KIT_KEY_FILE="$deploy_key" backend \
     python -m ajna_cloud.provision_cli --handler src.app:lambda_handler \
-      --tenant "$tenant" --action db_setup 2>/dev/null | tail -1)
+      --tenant "$tenant" --action db_setup 2>/dev/null | tail -1 || true)
+  # `|| true`: the CLI exits 1 on a failed setup, and under pipefail the assignment would end
+  # dev.sh SILENTLY here. The answer line is printed and judged below instead.
   echo "  $provision_out"
 
   # Only mark setup done on a reported success: the marker suppresses the retry on every later
