@@ -687,3 +687,50 @@ def test_compose_gives_the_deploy_service_the_login_settings_only(tmp_path):
     deploy = json.loads(out.stdout)["services"]["deploy"]["environment"]
     assert deploy["AJNA_LOGIN_ADAPTER"] == "oidc"
     assert "AJNA_SECRET_SCHEDULER_DISPATCH_TOKEN" not in deploy
+
+
+# ── reset-db --data-only: wipe + the data service ONLY (a fresh stack's first step) ──────────────
+# A fresh local stack starts in this order: the data service, then the cockpit's seed
+# (PLATFORM_BOOTSTRAP), then the apps. `reset-db --data-only` does the first step and stops: no
+# kit identities, no app container, no db-setup before the bootstrap.
+
+def _reset_db(tmp_path, arg=""):
+    log = tmp_path / "calls.log"
+    stubs = [f'{name}() {{ echo {name} >> "{log}"; }}' for name in
+             ("check_docker", "ibex_stop", "check_current", "kit_admin_key", "ibex_start",
+              "cmd_start", "kit_setup")]
+    script = "\n".join(["set -euo pipefail", 'info() { :; }', 'warn() { :; }',
+                        'error() { echo "ERROR $*" >&2; }',
+                        f'docker() {{ echo "docker $*" >> "{log}"; }}',
+                        f'SETUP_MARKER="{tmp_path}/.db_setup_done"', *stubs,
+                        _function("cmd_reset_db"),
+                        f'if cmd_reset_db {arg}; then echo RC=0; else echo RC=1; fi'])
+    out = _bash(script, env={"PATH": "/usr/bin:/bin"})
+    calls = [line for line in (log.read_text().splitlines() if log.exists() else [])
+             if not line.startswith("docker ")]
+    return out, calls
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_reset_db_data_only_starts_the_data_service_and_nothing_else(tmp_path):
+    out, calls = _reset_db(tmp_path, "--data-only")
+    assert "RC=0" in out.stdout, out.stderr
+    assert calls == ["check_docker", "ibex_stop", "check_current", "kit_admin_key", "ibex_start"]
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_reset_db_without_a_flag_still_restarts_the_app(tmp_path):
+    out, calls = _reset_db(tmp_path)
+    assert "RC=0" in out.stdout, out.stderr
+    assert calls == ["check_docker", "ibex_stop", "cmd_start"]
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_reset_db_refuses_an_unknown_flag_before_it_wipes(tmp_path):
+    out, calls = _reset_db(tmp_path, "--everything")
+    assert "RC=1" in out.stdout and "--everything" in out.stderr
+    assert calls == []        # nothing stopped, nothing wiped
+
+
+def test_the_entry_point_passes_the_reset_db_flag():
+    assert 'reset-db) cmd_reset_db "$@" ;;' in DEV_SH.read_text(encoding="utf-8")
