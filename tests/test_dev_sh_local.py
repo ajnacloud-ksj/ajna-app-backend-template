@@ -1,0 +1,254 @@
+"""The local stack that ./dev.sh starts: no AWS, kit tokens, live libraries, current code, and a
+pull that never touches work it does not own.
+
+The real dev.sh functions are extracted and run in bash, against throwaway git repositories,
+where behaviour matters; the compose and local_start.sh are checked as text.
+"""
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+DEV_SH = ROOT / "dev.sh"
+COMPOSE = ROOT / "docker-compose.local.yml"
+LOCAL_START = ROOT / "local_start.sh"
+BASH = shutil.which("bash") or ""
+GIT = shutil.which("git") or ""
+
+needs_bash_git = pytest.mark.skipif(not BASH or not GIT, reason="needs bash and git")
+
+
+def _function(name: str) -> str:
+    text = DEV_SH.read_text(encoding="utf-8")
+    match = re.search(rf"^{name}\(\) \{{\n.*?^\}}\n", text, re.M | re.S)
+    assert match, f"dev.sh defines no {name}"
+    return match.group(0)
+
+
+def _bash(script: str, env=None):
+    return subprocess.run([str(BASH), "-c", script], capture_output=True, text=True, timeout=60,
+                          env=env)
+
+
+def _git(*args, cwd):
+    subprocess.run([GIT, *args], cwd=cwd, check=True, capture_output=True,
+                   env={"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(cwd),
+                        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test",
+                        "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.test"})
+
+
+def _origin_and_clone(tmp_path: Path, branch: str = "main"):
+    """A bare origin with one commit on ``branch``, and a clone of it."""
+    origin = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    _git("init", "-q", "-b", branch, cwd=seed)
+    (seed / "f.txt").write_text("1\n")
+    _git("add", ".", cwd=seed)
+    _git("commit", "-q", "-m", "one", cwd=seed)
+    _git("clone", "-q", "--bare", str(seed), str(origin), cwd=tmp_path)
+    clone = tmp_path / "clone"
+    _git("clone", "-q", str(origin), str(clone), cwd=tmp_path)
+    return origin, seed, clone
+
+
+def _advance_origin(tmp_path: Path, seed: Path, origin: Path, branch: str = "main"):
+    (seed / "f.txt").write_text("2\n")
+    _git("commit", "-q", "-am", "two", cwd=seed)
+    _git("push", "-q", str(origin), branch, cwd=seed)
+
+
+STUBS = "\n".join([
+    "set -euo pipefail",
+    'info() { echo "INFO $*"; }', 'warn() { echo "WARN $*"; }', 'error() { echo "ERROR $*"; }',
+])
+
+
+# ── pull: fast-forward only, never stash, never switch ─────────────────────────────────────
+
+def _pull(clone: Path, branch: str = "main"):
+    script = "\n".join([STUBS, "_PULL_FAILED=0", _function("pull_repo"),
+                        f'pull_repo "{clone}" {branch}', 'echo "FAILED=$_PULL_FAILED"'])
+    return _bash(script)
+
+
+@needs_bash_git
+def test_pull_fast_forwards_a_clean_clone(tmp_path):
+    origin, seed, clone = _origin_and_clone(tmp_path)
+    _advance_origin(tmp_path, seed, origin)
+    out = _pull(clone)
+    assert "FAILED=0" in out.stdout, out.stdout + out.stderr
+    assert (clone / "f.txt").read_text() == "2\n"
+
+
+@needs_bash_git
+def test_pull_leaves_local_changes_alone_and_never_stashes(tmp_path):
+    origin, seed, clone = _origin_and_clone(tmp_path)
+    _advance_origin(tmp_path, seed, origin)
+    (clone / "f.txt").write_text("my work\n")
+    (clone / ".claude" / "worktrees").mkdir(parents=True)        # untracked: never swept
+    out = _pull(clone)
+    assert "FAILED=1" in out.stdout and "Local changes to tracked files" in out.stdout
+    assert (clone / "f.txt").read_text() == "my work\n"
+    assert (clone / ".claude" / "worktrees").is_dir()
+    stash = subprocess.run([GIT, "stash", "list"], cwd=clone, capture_output=True, text=True)
+    assert stash.stdout == ""
+
+
+@needs_bash_git
+def test_pull_never_switches_branches(tmp_path):
+    origin, seed, clone = _origin_and_clone(tmp_path)
+    _git("checkout", "-q", "-b", "feature", cwd=clone)
+    out = _pull(clone)
+    assert "FAILED=1" in out.stdout and "On branch 'feature', not 'main'" in out.stdout
+    head = subprocess.run([GIT, "symbolic-ref", "--short", "HEAD"], cwd=clone,
+                          capture_output=True, text=True)
+    assert head.stdout.strip() == "feature"
+
+
+@needs_bash_git
+def test_pull_skips_a_detached_head(tmp_path):
+    origin, seed, clone = _origin_and_clone(tmp_path)
+    _git("checkout", "-q", "--detach", cwd=clone)
+    out = _pull(clone)
+    assert "FAILED=1" in out.stdout and "Detached HEAD" in out.stdout
+
+
+def test_dev_sh_never_stashes_anything():
+    assert "stash push" not in DEV_SH.read_text(encoding="utf-8")
+
+
+# ── current code: a stale library stops the start, a stale app only warns ──────────────────
+
+def _check_current(lib: Path, app: Path, branch: str = "main"):
+    script = "\n".join([
+        STUBS,
+        f'IBEX_REPOS=("{lib}|x|{branch}")', f'AJNA_SDK_PATH="{tmp_missing(lib)}"',
+        f'SDK_BRANCH={branch}', f'AJNA_BRICKS_PATH="{tmp_missing(lib)}"', f"BRICKS_BRANCH={branch}",
+        f'UI_DIR="{app}"', f"UI_BRANCH={branch}",
+        f'PLUGINS_DIR="{tmp_missing(lib)}"', f"PLUGINS_BRANCH={branch}",
+        f'SCRIPT_DIR="{tmp_missing(lib)}"', f"SELF_BRANCH={branch}",
+        _function("check_current"), "check_current", 'echo "WENT_ON"',
+    ])
+    return _bash(script)
+
+
+def tmp_missing(near: Path) -> Path:
+    return near.parent / "not-a-repo"
+
+
+@needs_bash_git
+def test_a_library_behind_its_branch_stops_the_start(tmp_path):
+    origin, seed, lib = _origin_and_clone(tmp_path)
+    _advance_origin(tmp_path, seed, origin)
+    (tmp_path / "a").mkdir()
+    _, _, app = _origin_and_clone(tmp_path / "a")
+    out = _check_current(lib, app)
+    assert "WENT_ON" not in out.stdout, out.stdout + out.stderr
+    assert "is 1 commits behind origin/main: run ./dev.sh pull" in out.stdout
+
+
+@needs_bash_git
+def test_an_app_checkout_behind_only_warns(tmp_path):
+    origin, seed, lib = _origin_and_clone(tmp_path)
+    (tmp_path / "a").mkdir()
+    app_origin, app_seed, app = _origin_and_clone(tmp_path / "a")
+    _advance_origin(tmp_path / "a", app_seed, app_origin)
+    out = _check_current(lib, app)
+    assert "WENT_ON" in out.stdout, out.stdout + out.stderr
+    assert "WARN" in out.stdout and "your working copy" in out.stdout
+
+
+# ── .env writes under strict mode ──────────────────────────────────────────────────────────
+
+@needs_bash_git
+def test_set_env_kv_adds_a_new_key_under_strict_mode(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("A=1\n")
+    script = "\n".join([STUBS, f'BACKEND_ENV="{env}"', _function("_env_val"),
+                        _function("_set_env_kv"),
+                        "_set_env_kv B 2", "_set_env_kv A 3", 'echo "DONE $IBEX_ENV_CHANGED"'])
+    out = _bash(script)
+    assert "DONE 1" in out.stdout, out.stdout + out.stderr
+    assert env.read_text() == "A=3\nB=2\n"
+
+
+# ── the compose and the start script ───────────────────────────────────────────────────────
+
+def test_the_backend_mounts_no_aws_credentials():
+    text = COMPOSE.read_text(encoding="utf-8")
+    assert "/.aws" not in re.sub(r"#.*", "", text)
+    assert 'AWS_EC2_METADATA_DISABLED: "true"' in text
+
+
+def test_the_backend_mounts_the_live_libraries_and_the_kit_keys_read_only():
+    text = COMPOSE.read_text(encoding="utf-8")
+    assert "${AJNA_SDK_PATH:?dev.sh sets AJNA_SDK_PATH}:/ajna-cloud-sdk" in text
+    assert "${AJNA_BRICKS_PATH:?dev.sh sets AJNA_BRICKS_PATH}:/ajna-cloud-bricks" in text
+    assert "${AJNA_LOCAL_DIR:?dev.sh sets AJNA_LOCAL_DIR}:/ajna-local:ro" in text
+    assert 'command: ["sh", "/var/task/local_start.sh"]' in text
+
+
+def test_local_start_installs_the_mounts_and_watches_each():
+    text = LOCAL_START.read_text(encoding="utf-8")
+    assert "pip install --quiet --no-deps --no-build-isolation -e /ajna-cloud-sdk" in text
+    assert "-e /ajna-cloud-bricks" in text
+    assert "--reload-dir /var/task/src" in text
+    # The SDK and every brick package it carries itself are watched.
+    assert "for pkg in /ajna-cloud-sdk/ajna_cloud /ajna-cloud-sdk/bricks/*/ajna_brick_*" in text
+    # Every brick package is watched, not only the bricks' own package.
+    assert "for pkg in /ajna-cloud-bricks/ajna_cloud_bricks /ajna-cloud-bricks/bricks/*/ajna_brick_*" in text
+    # A baked copy would hide every edit: the start stops when the SDK or the bricks are not the
+    # mounts.
+    assert '(ajna_cloud, "/ajna-cloud-sdk/")' in text
+    assert '(ajna_brick_secrets_env, "/ajna-cloud-bricks/")' in text and "sys.exit(" in text
+
+
+def test_local_start_refuses_to_start_without_the_bricks():
+    """The local adapters (secrets.env, the oidc login) live in ajna-cloud-bricks, not in the SDK
+    core (it has only ssm): no bricks, no start."""
+    text = LOCAL_START.read_text(encoding="utf-8")
+    block = text[text.index("if [ ! -f /ajna-cloud-bricks/pyproject.toml ]"):]
+    assert block.index("exit 1") < block.index("fi")
+    dev = DEV_SH.read_text(encoding="utf-8")
+    assert "no-bricks" not in dev
+    assert '"$AJNA_BRICKS_PATH|git@github.com:ajnacloud-ksj/ajna-cloud-bricks.git|$BRICKS_BRANCH"' in dev
+    assert "python -m uvicorn" in text   # pip puts console scripts off PATH in the base image
+
+
+@pytest.mark.skipif(shutil.which("sh") is None, reason="needs sh")
+def test_local_start_is_valid_sh():
+    assert subprocess.run(["sh", "-n", str(LOCAL_START)]).returncode == 0
+
+
+# ── the stack: no silent fallback, a whole reset, no friendly fire ─────────────────────────
+
+def test_an_unavailable_or_unhealthy_local_stack_stops_the_start():
+    body = _function("ibex_start")
+    assert "using remote IBEX_API_URL" not in body
+    assert body.count("exit 1") >= 2
+
+
+def test_reset_db_removes_every_volume_of_the_data_service():
+    body = _function("cmd_reset_db")
+    assert 'label=com.docker.compose.project=ibex-db-local' in body
+
+
+def test_preflight_leaves_the_projects_own_running_containers_alone():
+    body = _function("preflight_free_ports")
+    assert '[ "$cproj" = "$PROJECT_NAME" ] && [ "$cstate" = "running" ]' in body
+    assert "continue" in body
+
+
+def test_db_setup_is_the_deploy_actor_and_start_wires_kit_tokens():
+    start = _function("cmd_start")
+    for step in ("check_current", "kit_admin_key", "ibex_start", "kit_setup"):
+        assert step in start, step
+    calls = [m.group(1) for m in re.finditer(r"^\s+(check_current|kit_admin_key|ibex_start|kit_setup)\b",
+                                              start, re.M)]
+    assert calls == ["check_current", "kit_admin_key", "ibex_start", "kit_setup"], calls
+    assert "-m ajna_cloud.kit_local --dir /ajna-local" in _function("kit_local")
+    assert "python -m ajna_cloud.provision_cli" in _function("cmd_db_setup")
