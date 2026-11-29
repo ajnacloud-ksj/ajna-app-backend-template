@@ -79,3 +79,6 @@ secrets.json
 
 # Playwright MCP artifacts
 .playwright-mcp/
+
+# Local-only state made by dev.sh (empty mount points). Never commit.
+.local/
