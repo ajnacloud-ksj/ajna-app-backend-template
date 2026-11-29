@@ -392,3 +392,12 @@ def test_the_reloader_is_watchfiles_never_a_silent_statreload():
     assert "exit 1" in text[check:text.index("exec python -m uvicorn")]
     assert "--reload --reload-delay 1.5 $reload_dirs" in text
 
+
+def test_kit_setup_registers_identities_and_never_installs():
+    """As in the cloud, installing an app into a tenant is the cockpit's tenant provision
+    (app_install). dev.sh registers only the app's kit identities."""
+    body = _function("kit_setup")
+    assert "kit_local identities --app" in body
+    assert "kit_local setup" not in body and "--tenant" not in body
+    assert "PLATFORM_APP_INSTALL" not in DEV_SH.read_text(encoding="utf-8")
+

@@ -519,7 +519,6 @@ kit_local() {
     "$img" -m ajna_cloud.kit_local --dir /ajna-local "$@"
 }
 
-# The app name the kit keys belong to: APP_PREFIX (the SDK's kit proof issuer is kit:<APP_PREFIX>).
 # The app's REGISTRY id (the SDK's data_area.app_name rule: APP_NAME, else APP_PREFIX). The kit
 # identity, the install and the data area all use it, as the cockpit does in the cloud. APP_PREFIX
 # alone still names the app's groups and secrets.
@@ -541,12 +540,14 @@ kit_admin_key() {
 # kit env lines into .env. The key file and the role are NOT written: the compose sets them per
 # service (the backend has only the runtime key, the one-shot deploy service only the deploy key).
 kit_setup() {
-  local app tenant line
-  app="$(kit_app)"; tenant=$(_env_val TENANT_ID "$BACKEND_ENV" | tr -d ' ')
-  [ -n "$app" ] && [ -n "$tenant" ] || { error "APP_PREFIX and TENANT_ID must be set in .env"; return 1; }
-  info "Kit tokens: registering $app's keys and installing it for tenant $tenant ..."
-  kit_local setup --app "$app" --tenant "$tenant" --api-url "$IBEX_CONTAINER_URL" \
-    || { error "kit_local setup failed (is the local data service running with this machine's admin key?)"; return 1; }
+  local app line
+  app="$(kit_app)"
+  [ -n "$app" ] || { error "APP_NAME (the app's registry id) must be set in .env"; return 1; }
+  # ONLY the kit identities. Installing the app into a tenant is the COCKPIT's tenant provision
+  # (app_install), as in the cloud: dev.sh never installs, so the cockpit stays the one installer.
+  info "Kit tokens: registering $app's runtime and deploy identities (the cockpit installs the app) ..."
+  kit_local identities --app "$app" --api-url "$IBEX_CONTAINER_URL" \
+    || { error "kit_local identities failed (is the local data service running with this machine's admin key?)"; return 1; }
   while IFS= read -r line; do
     case "${line%%=*}" in ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE) continue ;; esac
     _set_env_kv "${line%%=*}" "${line#*=}"
