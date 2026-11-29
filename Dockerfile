@@ -70,8 +70,14 @@ COPY ajna.manifest.json ${LAMBDA_TASK_ROOT}/ajna.manifest.json
 #    docker-compose.local.yml (not COPY'd), so edits reload with no rebuild.
 #    Selected via `--target dev`. Never deployed.
 FROM base AS dev
+# watchfiles: uvicorn's event-based reloader (the same version the local data service runs).
+# Without it uvicorn polls every file of each --reload-dir (StatReload), and an edit in the
+# mounted SDK, a large tree, can take more than 30 s to reload. Dev stage only: the shipped
+# image (prod) does not change.
+RUN python -m pip install --no-cache-dir watchfiles==1.3.0
 ENTRYPOINT []
-CMD ["python", "-m", "uvicorn", "local_dev:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--reload-dir", "/var/task/src"]
+# The compose runs local_start.sh (the mounted SDK and bricks, installed editable and watched).
+CMD ["sh", "/var/task/local_start.sh"]
 
 # ── prod: AWS Lambda. LAST stage, so the deploy build (no --target) picks it by
 #    default → the buildspec needs no change. ─────────────────────────────────
