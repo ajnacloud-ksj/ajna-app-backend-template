@@ -538,7 +538,8 @@ kit_admin_key() {
 }
 
 # Make and register the app's kit keys and install the app for the tenant, then write the app's
-# kit env lines into .env (paths are the container's: /ajna-local is mounted read-only).
+# kit env lines into .env. The key file and the role are NOT written: the compose sets them per
+# service (the backend has only the runtime key, the one-shot deploy service only the deploy key).
 kit_setup() {
   local app tenant line
   app="$(kit_app)"; tenant=$(_env_val TENANT_ID "$BACKEND_ENV" | tr -d ' ')
@@ -547,7 +548,8 @@ kit_setup() {
   kit_local setup --app "$app" --tenant "$tenant" --api-url "$IBEX_CONTAINER_URL" \
     || { error "kit_local setup failed (is the local data service running with this machine's admin key?)"; return 1; }
   while IFS= read -r line; do
-    [ -n "$line" ] && _set_env_kv "${line%%=*}" "${line#*=}"
+    case "${line%%=*}" in ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE) continue ;; esac
+    _set_env_kv "${line%%=*}" "${line#*=}"
   done < <(kit_local env --app "$app")
 }
 
@@ -688,7 +690,20 @@ dc() {
   # The local stack's public CA bundle (ajna-cloud-bricks local/), or an empty folder.
   local certs="${AJNA_LOCAL_CERTS:-$AJNA_LOCAL_DIR/certs}"
   [ -s "$certs/ca-bundle.pem" ] || certs="$SCRIPT_DIR/.local/no-certs"
-  AJNA_LOCAL_DIR="$AJNA_LOCAL_DIR" \
+  # One key FILE per service. A key that is not there yet mounts an empty placeholder (the SDK
+  # then stops with a clear error): a bind mount of a missing path would make Docker create a
+  # root-owned directory there, which breaks kit_local.
+  local app runtime_key deploy_key
+  app="$(kit_app)"
+  runtime_key="$AJNA_LOCAL_DIR/kit/$app/runtime.pem"; deploy_key="$AJNA_LOCAL_DIR/kit/$app/deploy.pem"
+  if [ -z "$app" ] || [ ! -f "$runtime_key" ] || [ ! -f "$deploy_key" ]; then
+    [ -f "$SCRIPT_DIR/.local/no-kit-key" ] || { : > "$SCRIPT_DIR/.local/no-kit-key"; chmod 600 "$SCRIPT_DIR/.local/no-kit-key"; }
+    [ -n "$app" ] && [ -f "$runtime_key" ] || runtime_key="$SCRIPT_DIR/.local/no-kit-key"
+    [ -n "$app" ] && [ -f "$deploy_key" ] || deploy_key="$SCRIPT_DIR/.local/no-kit-key"
+  fi
+  APP_IMAGE="$PROJECT_NAME-backend" \
+  AJNA_KIT_RUNTIME_KEY="$runtime_key" \
+  AJNA_KIT_DEPLOY_KEY="$deploy_key" \
   AJNA_LOCAL_CERTS="$certs" \
   AJNA_SDK_PATH="$AJNA_SDK_PATH" \
   AJNA_SDK_VERSION="$(local_pkg_version "$AJNA_SDK_PATH")" \
@@ -1004,11 +1019,11 @@ cmd_db_setup() {
 
   # db-setup is DEPLOY-actor work (contract section 14 (a)): the SDK's provision CLI runs the
   # app's own `_provision` in-process as the deploy actor, the same step the backend build runs.
-  # The deploy key comes from kit_local (the runtime key is never the deploy identity).
-  local provision_out deploy_key
-  deploy_key="$(kit_local env --app "$(kit_app)" --role deploy | sed -n 's/^AJNA_KIT_KEY_FILE=//p')"
-  [ -n "$deploy_key" ] || { error "No deploy kit key: run ./dev.sh start first"; return 1; }
-  provision_out=$(dc exec -T -e AJNA_KIT_ROLE=deploy -e AJNA_KIT_KEY_FILE="$deploy_key" backend \
+  # It runs in the one-shot `deploy` service, which alone has the deploy key: the running
+  # backend has only its runtime key.
+  local provision_out
+  [ -f "$AJNA_LOCAL_DIR/kit/$(kit_app)/deploy.pem" ] || { error "No deploy kit key: run ./dev.sh start first"; return 1; }
+  provision_out=$(dc run --rm --no-deps -T deploy \
     python -m ajna_cloud.provision_cli --handler src.app:lambda_handler \
       --tenant "$tenant" --action db_setup 2>/dev/null | tail -1 || true)
   # `|| true`: the CLI exits 1 on a failed setup, and under pipefail the assignment would end
@@ -1022,6 +1037,39 @@ cmd_db_setup() {
     return 1
   fi
   touch "$SETUP_MARKER"   # mark setup done so it isn't re-run on every restart
+}
+
+# A local DEPLOY, as the cloud's push deploy: the local runner (ajna-cloud-bricks local/, the
+# CodeBuild stand-in) records the build at this checkout's HEAD and tells the local cockpit, which
+# then runs its own deploy path (db_setup, service users, register_jobs) through the runner.
+# COMMITTED code only, as in the cloud: a dirty tree is refused (a local commit is enough, no
+# push). The runner's deploy token stays in its file; it is never echoed or logged.
+LOCAL_RUNNER_URL="${LOCAL_RUNNER_URL:-http://127.0.0.1:8700}"
+cmd_deploy() {
+  load_ports
+  local app dirty token_file answer code
+  app="$(kit_app)"
+  [[ "$app" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { error "APP_NAME must be the app's registry id (got '$app')"; return 1; }
+  dirty="$(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)" || { error "$SCRIPT_DIR is not a git checkout"; return 1; }
+  if [ -n "$dirty" ]; then
+    error "Deploy runs COMMITTED code: commit your changes first (a local commit is enough). Uncommitted:"
+    printf '%s\n' "$dirty" | head -10 >&2
+    return 1
+  fi
+  token_file="$AJNA_LOCAL_DIR/runner_deploy_token"
+  [ -s "$token_file" ] || { error "No local runner token at $token_file (the local stack's gen_local.py makes it)"; return 1; }
+  wait_backend || return 1
+  info "Deploying $app at $(git -C "$SCRIPT_DIR" rev-parse --short HEAD) through the local runner ..."
+  answer="$(curl -sS -m 900 -X POST "$LOCAL_RUNNER_URL/v1/deploy" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$token_file")") \
+    -H 'Content-Type: application/json' -d "{\"app\":\"$app\",\"env\":\"dev\"}" \
+    -w '\n%{http_code}' 2>&1 || true)"
+  code="${answer##*$'\n'}"
+  echo "  ${answer%$'\n'*}"
+  case "$code" in
+    2??) info "Deploy accepted (HTTP $code)." ;;
+    *) error "The local runner refused or failed the deploy (HTTP ${code:-none})."; return 1 ;;
+  esac
 }
 
 # Wipe local IbexDB data (MinIO warehouse + Iceberg catalog) and rebuild a fresh DB.
@@ -1060,6 +1108,7 @@ case "$CMD" in
   status)   cmd_status ;;
   build)    cmd_build    "${1:-}" ;;
   db-setup) cmd_db_setup ;;
+  deploy)   cmd_deploy ;;
   reset-db) cmd_reset_db ;;
   help|*)
     echo ""
@@ -1076,6 +1125,7 @@ case "$CMD" in
     echo "  status             Show running containers and URLs"
     echo "  build  [svc]       Rebuild image(s) without starting"
     echo "  db-setup           Run database setup (idempotent — safe to re-run)"
+    echo "  deploy             Local deploy of the COMMITTED HEAD via the local runner and cockpit"
     echo "  reset-db           Wipe local IbexDB data (volumes) + rebuild fresh — local only"
     echo ""
     echo "IbexDB backend selection (start/restart/update):"

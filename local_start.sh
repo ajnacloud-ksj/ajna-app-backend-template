@@ -5,7 +5,8 @@
 #      the image's baked copy, with the version the host's git gives (dev.sh);
 #   2. stop when the SDK or the bricks are not imported from the mounts: a baked copy would
 #      hide every edit;
-#   3. run uvicorn --reload, watching src, the SDK and every brick package.
+#   3. run uvicorn --reload, watching src, the SDK and every brick package; or, with arguments
+#      (the one-shot deploy service), run them instead, on the same mounted libraries.
 # Local only: the Lambda image never runs this file.
 set -eu
 
@@ -53,5 +54,8 @@ for module, mount in ((ajna_cloud, "/ajna-cloud-sdk/"),
         sys.exit(f"{module.__name__} is not the mounted checkout: {where}")
 PY
 
+if [ "$#" -gt 0 ]; then
+  exec "$@"
+fi
 # shellcheck disable=SC2086  # reload_dirs is a list of flags
 exec python -m uvicorn local_dev:app --host 0.0.0.0 --port 8000 --reload $reload_dirs

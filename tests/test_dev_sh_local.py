@@ -184,12 +184,120 @@ def test_the_backend_mounts_no_aws_credentials():
     assert 'AWS_EC2_METADATA_DISABLED: "true"' in text
 
 
-def test_the_backend_mounts_the_live_libraries_and_the_kit_keys_read_only():
+def _service(name: str) -> str:
+    """One service's block of the compose file (text, from its key to the next service)."""
     text = COMPOSE.read_text(encoding="utf-8")
-    assert "${AJNA_SDK_PATH:?dev.sh sets AJNA_SDK_PATH}:/ajna-cloud-sdk" in text
-    assert "${AJNA_BRICKS_PATH:?dev.sh sets AJNA_BRICKS_PATH}:/ajna-cloud-bricks" in text
-    assert "${AJNA_LOCAL_DIR:?dev.sh sets AJNA_LOCAL_DIR}:/ajna-local:ro" in text
-    assert 'command: ["sh", "/var/task/local_start.sh"]' in text
+    match = re.search(rf"^  {name}:\n(.*?)(?=^  [a-z][\w-]*:\n|^\S)", text, re.M | re.S)
+    assert match, f"the compose has no service {name}"
+    return match.group(1)
+
+
+def test_the_backend_mounts_the_live_libraries_and_only_its_runtime_key():
+    backend = _service("backend")
+    assert "${AJNA_SDK_PATH:?dev.sh sets AJNA_SDK_PATH}:/ajna-cloud-sdk" in backend
+    assert "${AJNA_BRICKS_PATH:?dev.sh sets AJNA_BRICKS_PATH}:/ajna-cloud-bricks" in backend
+    assert "${AJNA_KIT_RUNTIME_KEY:?dev.sh sets AJNA_KIT_RUNTIME_KEY}:/ajna-kit/runtime.pem:ro" in backend
+    assert "AJNA_KIT_ROLE: runtime" in backend and "AJNA_KIT_KEY_FILE: /ajna-kit/runtime.pem" in backend
+    assert 'command: ["sh", "/var/task/local_start.sh"]' in backend
+    # The running app can never act as its deploy identity, nor read the local admin key.
+    for forbidden in ("deploy.pem", "AJNA_KIT_DEPLOY_KEY", "AJNA_LOCAL_DIR", "/ajna-local"):
+        assert forbidden not in backend, forbidden
+
+
+def test_the_one_shot_deploy_service_has_only_the_deploy_key():
+    deploy = _service("deploy")
+    assert 'profiles: ["deploy"]' in deploy           # never started by `up`
+    assert "${AJNA_KIT_DEPLOY_KEY:?dev.sh sets AJNA_KIT_DEPLOY_KEY}:/ajna-kit/deploy.pem:ro" in deploy
+    assert "AJNA_KIT_ROLE: deploy" in deploy and "AJNA_KIT_KEY_FILE: /ajna-kit/deploy.pem" in deploy
+    assert 'entrypoint: ["sh", "/var/task/local_start.sh"]' in deploy   # the mounted libraries
+    for forbidden in ("runtime.pem", "AJNA_KIT_RUNTIME_KEY", "AJNA_LOCAL_DIR", "ports:"):
+        assert forbidden not in deploy, forbidden
+    # The same image the backend built.
+    assert "image: ${APP_IMAGE:?dev.sh sets APP_IMAGE}" in deploy
+    assert "image: ${APP_IMAGE:?dev.sh sets APP_IMAGE}" in _service("backend")
+
+
+def test_local_start_runs_given_arguments_after_the_installs():
+    text = LOCAL_START.read_text(encoding="utf-8")
+    run_args = text.index('exec "$@"')
+    assert text.index("-e /ajna-cloud-bricks") < run_args and text.index("import ajna_cloud") < run_args
+    assert run_args < text.index("exec python -m uvicorn")
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("have_keys", [True, False])
+def test_dc_mounts_one_key_file_per_service_or_an_empty_placeholder(tmp_path, have_keys):
+    """A missing key mounts an empty placeholder FILE: a bind mount of a missing path would make
+    Docker create a root-owned directory there."""
+    local = tmp_path / "local"; app_dir = local / "kit" / "acme"; app_dir.mkdir(parents=True)
+    if have_keys:
+        for role in ("runtime", "deploy"):
+            (app_dir / f"{role}.pem").write_text("k", encoding="utf-8")
+    (tmp_path / ".local").mkdir()
+    script = "\n".join([
+        "set -euo pipefail",
+        f'SCRIPT_DIR="{tmp_path}"; AJNA_LOCAL_DIR="{local}"; PROJECT_NAME=acme; PLUGINS_DIR=/nope; COMPOSE_FILE=c.yml; UI_DIR=/nope; AJNA_SDK_PATH=/s; AJNA_BRICKS_PATH=/b',
+        "load_ports() { PORT_BACKEND=8000; PORT_UI=5173; }",
+        "kit_app() { echo acme; }", "local_pkg_version() { echo 0; }",
+        'docker() { echo "IMG=$APP_IMAGE RT=$AJNA_KIT_RUNTIME_KEY DP=$AJNA_KIT_DEPLOY_KEY"; }',
+        _function("dc"), "dc config",
+    ])
+    out = _bash(script, env={"PATH": "/usr/bin:/bin"})
+    assert out.returncode == 0, out.stderr
+    placeholder = tmp_path / ".local" / "no-kit-key"
+    rt = app_dir / "runtime.pem" if have_keys else placeholder
+    dp = app_dir / "deploy.pem" if have_keys else placeholder
+    assert out.stdout.strip() == f"IMG=acme-backend RT={rt} DP={dp}"
+    if not have_keys:
+        assert placeholder.is_file() and placeholder.stat().st_size == 0
+
+
+def _deploy_script(tmp_path, checkout, curl_rc=0, http="202"):
+    local = tmp_path / "local"; local.mkdir(exist_ok=True)
+    (local / "runner_deploy_token").write_text("TOKEN-SHOULD-NOT-SHOW", encoding="utf-8")
+    calls = tmp_path / "curl.log"
+    return calls, "\n".join([
+        "set -euo pipefail",
+        'info() { echo "INFO $*"; }', 'error() { echo "ERROR $*" >&2; }',
+        f'SCRIPT_DIR="{checkout}"; AJNA_LOCAL_DIR="{local}"; LOCAL_RUNNER_URL=http://127.0.0.1:8700',
+        "load_ports() { :; }", "kit_app() { echo acme; }", "wait_backend() { :; }",
+        # The fake curl logs its ARGUMENTS (the token must not be among them) and what the
+        # header file holds, then answers.
+        f'curl() {{ printf "%s\\n" "$*" >> "{calls}"; for a in "$@"; do case "$a" in @*) cat "${{a#@}}" >> "{calls}.hdr";; esac; done; '
+        f'printf \'{{"ok":true}}\\n{http}\'; return {curl_rc}; }}',
+        _function("cmd_deploy"),
+        'if cmd_deploy; then echo "RC=0"; else echo "RC=$?"; fi',
+    ])
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+def test_deploy_refuses_a_dirty_tree_and_calls_nothing(tmp_path):
+    checkout = tmp_path / "co"; checkout.mkdir()
+    _git("init", "-q", cwd=checkout)
+    (checkout / "a.txt").write_text("x", encoding="utf-8")
+    _git("add", "a.txt", cwd=checkout); _git("commit", "-qm", "c", cwd=checkout)
+    (checkout / "a.txt").write_text("changed", encoding="utf-8")
+    calls, script = _deploy_script(tmp_path, checkout)
+    out = _bash(script, env={"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(tmp_path)})
+    assert "RC=1" in out.stdout and "COMMITTED code" in out.stderr and "a.txt" in out.stderr
+    assert not calls.exists()
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+@pytest.mark.parametrize("http, rc", [("202", "RC=0"), ("409", "RC=1")])
+def test_deploy_posts_the_app_with_the_token_in_a_header_file_never_an_argument(tmp_path, http, rc):
+    checkout = tmp_path / "co"; checkout.mkdir()
+    _git("init", "-q", cwd=checkout)
+    (checkout / "a.txt").write_text("x", encoding="utf-8")
+    _git("add", "a.txt", cwd=checkout); _git("commit", "-qm", "c", cwd=checkout)
+    calls, script = _deploy_script(tmp_path, checkout, http=http)
+    out = _bash(script, env={"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(tmp_path)})
+    assert rc in out.stdout, out.stdout + out.stderr
+    args = calls.read_text(encoding="utf-8")
+    assert "http://127.0.0.1:8700/v1/deploy" in args and '{"app":"acme","env":"dev"}' in args
+    assert "TOKEN-SHOULD-NOT-SHOW" not in args + out.stdout + out.stderr
+    assert (tmp_path / "curl.log.hdr").read_text(encoding="utf-8").strip() == \
+        "Authorization: Bearer TOKEN-SHOULD-NOT-SHOW"
 
 
 def test_local_start_installs_the_mounts_and_watches_each():

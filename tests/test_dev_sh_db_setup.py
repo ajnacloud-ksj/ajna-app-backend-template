@@ -1,8 +1,8 @@
 """`./dev.sh db-setup` (cmd_db_setup) under `set -euo pipefail`.
 
 db-setup is DEPLOY-actor work (contract section 14 (a)): the SDK's provision CLI runs the app's own
-`_provision` in-process as the deploy actor, with the app's deploy kit key, in the backend
-container. The runtime actor is never used (the SDK refuses it in token-only mode), there is no
+`_provision` in-process as the deploy actor, in the ONE-SHOT compose service `deploy`, which alone
+mounts the app's deploy kit key (the running backend has only its runtime key). The runtime actor is never used (the SDK refuses it in token-only mode), there is no
 sign-in, and setup is marked done ONLY on a reported `"status": "ok"`.
 
 The real functions are extracted from dev.sh and run in bash with a fake `dc` (the compose call)
@@ -22,7 +22,6 @@ TOOLS = ("grep", "head", "cut", "tr", "sed", "tail", "touch", "cat")
 
 pytestmark = pytest.mark.skipif(BASH is None, reason="needs bash")
 
-DEPLOY_KEY = "/ajna-local/kit/acme-app/deploy.pem"
 
 
 def _function(name: str) -> str:
@@ -41,7 +40,7 @@ def _bin(tmp_path: Path) -> Path:
 
 
 def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_PREFIX=acme-app\n",
-         deploy_key: str = DEPLOY_KEY, cli_rc: int = 0, plain: bool = False,
+         deploy_key: bool = True, cli_rc: int = 0, plain: bool = False,
          healthy: bool = True):
     """Run cmd_db_setup. ``answer`` is the provision CLI's JSON line (a dict), or None for none."""
     env_file = tmp_path / ".env"
@@ -49,18 +48,19 @@ def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_PREFIX=ac
     marker = tmp_path / ".db_setup_done"
     calls = tmp_path / "dc.log"
     line = json.dumps(answer) if answer is not None else ""
+    local = tmp_path / "local"
+    (local / "kit" / "acme-app").mkdir(parents=True)
+    if deploy_key:
+        (local / "kit" / "acme-app" / "deploy.pem").write_text("k", encoding="utf-8")
     script = "\n".join([
         "set -euo pipefail",
         'info() { echo "INFO $*"; }', 'warn() { echo "WARN $*"; }', 'error() { echo "ERROR $*" >&2; }',
         "load_ports() { :; }", "PORT_BACKEND=8000; BACKEND_WAIT_S=2; sleep() { :; }",
         # The fake backend health check (curl): healthy or never healthy.
         f"curl() {{ return {0 if healthy else 7}; }}",
-        f'BACKEND_ENV="{env_file}"; SETUP_MARKER="{marker}"',
+        f'BACKEND_ENV="{env_file}"; SETUP_MARKER="{marker}"; AJNA_LOCAL_DIR="{local}"',
         # The fake compose call logs its arguments and prints the provision CLI's answer.
         f"dc() {{ printf '%s\\n' \"$*\" >> \"{calls}\"; printf '%s\\n' '{line}'; return {cli_rc}; }}",
-        # The fake kit tool prints the deploy role's env lines (the real one runs in Docker).
-        "kit_local() { [ \"$1 $4 $5\" = 'env --role deploy' ] && "
-        f"printf 'AJNA_WORKLOAD_PROOF=kit\\nAJNA_KIT_KEY_FILE=%s\\nAJNA_KIT_ROLE=deploy\\n' '{deploy_key}'; }}",
         _function("_env_val"), _function("kit_app"), _function("wait_backend"),
         _function("cmd_db_setup"),
         # plain: called as dev.sh calls it (a plain command, so `set -e` is live inside it; an
@@ -77,16 +77,13 @@ def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_PREFIX=ac
 OK = {"status": "ok", "tenant": "acme", "tables_total": 30, "result": {"failed_tables": []}}
 
 
-def test_success_runs_the_provision_cli_as_the_deploy_actor_and_marks_setup_done(tmp_path):
+def test_success_runs_the_provision_cli_in_the_one_shot_deploy_service(tmp_path):
     out, marker, calls = _run(tmp_path, OK)
     assert "RC=0" in out.stdout, out.stdout + out.stderr
     assert marker.exists()
     assert len(calls) == 1, calls
-    call = calls[0]
-    assert "exec -T" in call and call.endswith(
-        "backend python -m ajna_cloud.provision_cli --handler src.app:lambda_handler "
-        "--tenant acme --action db_setup"), call
-    assert "-e AJNA_KIT_ROLE=deploy" in call and f"-e AJNA_KIT_KEY_FILE={DEPLOY_KEY}" in call
+    assert calls[0] == ("run --rm --no-deps -T deploy python -m ajna_cloud.provision_cli "
+                        "--handler src.app:lambda_handler --tenant acme --action db_setup")
 
 
 @pytest.mark.parametrize("answer", [
@@ -102,7 +99,7 @@ def test_a_failed_setup_is_loud_and_leaves_no_marker(tmp_path, answer):
 
 
 def test_no_deploy_key_is_an_error_and_runs_nothing(tmp_path):
-    out, marker, calls = _run(tmp_path, OK, deploy_key="")
+    out, marker, calls = _run(tmp_path, OK, deploy_key=False)
     assert "RC=1" in out.stdout, out.stdout + out.stderr
     assert "No deploy kit key" in out.stderr
     assert calls == [] and not marker.exists()
@@ -119,7 +116,7 @@ def test_db_setup_never_signs_in_and_never_uses_the_runtime_actor():
     body = _function("cmd_db_setup")
     assert "Authorization" not in body and "/auth/" not in body
     assert '"_provision": {' not in body          # the old runtime-actor call
-    assert "AJNA_KIT_ROLE=deploy" in body
+    assert "run --rm --no-deps -T deploy" in body and " exec " not in body   # never the backend
 
 
 def test_a_cli_that_exits_1_is_reported_not_a_silent_exit(tmp_path):

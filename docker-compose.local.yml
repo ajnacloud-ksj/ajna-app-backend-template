@@ -13,6 +13,9 @@
 services:
   # ── Backend: the prod Dockerfile, run as uvicorn (hot-reload) instead of Lambda ──
   backend:
+    # dev.sh names the image (<project>-backend), so the one-shot deploy service below runs
+    # exactly what the backend built.
+    image: ${APP_IMAGE:?dev.sh sets APP_IMAGE}
     build:
       context: .
       dockerfile: Dockerfile
@@ -44,6 +47,8 @@ services:
       # No AWS on a developer machine (freelancers have GitHub only): nothing may fall back to
       # the instance metadata service or a ~/.aws profile.
       AWS_EC2_METADATA_DISABLED: "true"
+      AJNA_KIT_ROLE: runtime
+      AJNA_KIT_KEY_FILE: /ajna-kit/runtime.pem
     volumes:
       # Hot-reload: bind-mount over the Dockerfile's baked COPY so edits reflect immediately.
       - ./src:/var/task/src:ro
@@ -53,9 +58,10 @@ services:
       # each tree (both repos gitignore *.egg-info/ and build/).
       - ${AJNA_SDK_PATH:?dev.sh sets AJNA_SDK_PATH}:/ajna-cloud-sdk
       - ${AJNA_BRICKS_PATH:?dev.sh sets AJNA_BRICKS_PATH}:/ajna-cloud-bricks
-      # The developer's kit keys (ajna_cloud.kit_local; owner-only, outside every repo), read-only.
-      # .env names the runtime key file under /ajna-local; db-setup uses the deploy key.
-      - ${AJNA_LOCAL_DIR:?dev.sh sets AJNA_LOCAL_DIR}:/ajna-local:ro
+      # The app's RUNTIME kit key ONLY (ajna_cloud.kit_local; owner-only, outside every repo).
+      # Never the deploy key or the local admin key: the running app must not be able to act
+      # as its deploy identity (the cloud's runtime role is not the deploy role either).
+      - ${AJNA_KIT_RUNTIME_KEY:?dev.sh sets AJNA_KIT_RUNTIME_KEY}:/ajna-kit/runtime.pem:ro
       # The local stack's public CA bundle (system roots + the local CA; ajna-cloud-bricks
       # local/scripts/gen_local.py). local_start.sh trusts it only when it is there.
       - ${AJNA_LOCAL_CERTS:?dev.sh sets AJNA_LOCAL_CERTS}:/certs:ro
@@ -75,6 +81,32 @@ services:
       retries: 5
       # Generous grace for a cold first build (new deps like pyarrow/duckdb can be slow).
       start_period: 120s
+
+  # ── Deploy steps (db-setup): one-shot, the app's DEPLOY identity, nothing else ──
+  # `./dev.sh db-setup` runs `docker compose run --rm deploy ...` (the cloud: a backend BUILD as
+  # the deploy role). Only the deploy key is mounted; the container ends with the step.
+  deploy:
+    image: ${APP_IMAGE:?dev.sh sets APP_IMAGE}
+    profiles: ["deploy"]
+    entrypoint: ["sh", "/var/task/local_start.sh"]
+    env_file:
+      - .env
+    environment:
+      ENVIRONMENT: development
+      AJNA_SDK_VERSION: ${AJNA_SDK_VERSION:-0.0.0+local}
+      AJNA_BRICKS_VERSION: ${AJNA_BRICKS_VERSION:-0.0.0+local}
+      AWS_EC2_METADATA_DISABLED: "true"
+      AJNA_KIT_ROLE: deploy
+      AJNA_KIT_KEY_FILE: /ajna-kit/deploy.pem
+    volumes:
+      - ./src:/var/task/src:ro
+      - ./local_dev.py:/var/task/local_dev.py:ro
+      - ./local_start.sh:/var/task/local_start.sh:ro
+      - ${AJNA_SDK_PATH:?dev.sh sets AJNA_SDK_PATH}:/ajna-cloud-sdk
+      - ${AJNA_BRICKS_PATH:?dev.sh sets AJNA_BRICKS_PATH}:/ajna-cloud-bricks
+      - ${AJNA_KIT_DEPLOY_KEY:?dev.sh sets AJNA_KIT_DEPLOY_KEY}:/ajna-kit/deploy.pem:ro
+      - ${AJNA_LOCAL_CERTS:?dev.sh sets AJNA_LOCAL_CERTS}:/certs:ro
+    restart: "no"
 
   # ── UI (Vite + React) — the ${PROJECT_NAME}-ui repo, cloned as a sibling by dev.sh ──
   ui:
