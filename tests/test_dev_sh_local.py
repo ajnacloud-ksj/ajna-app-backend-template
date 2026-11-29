@@ -610,6 +610,8 @@ KIT_RUNTIME_ENV = (
     "AJNA_LOGIN_OIDC_ISSUER=https://cockpit.localtest.me/v1/oidc\n"
     "AJNA_LOGIN_OIDC_AUDIENCE=acme\n"
     "AJNA_LOGIN_OIDC_CLIENT_SECRET=s3\n"
+    "AJNA_LOGIN_SIGNING_KEY=k1\n"
+    "COCKPIT_SSO_TOKEN=t1\n"
     "COCKPIT_SSO_ISSUER=ajna-cockpit-sso\n"
     "COCKPIT_SSO_JWKS_URL=https://cockpit.localtest.me/v1/portal/handoff/jwks\n"
 )
@@ -618,7 +620,7 @@ KIT_RUNTIME_ENV = (
 def _kit_deploy_env(tmp_path, runtime_env=KIT_RUNTIME_ENV):
     local, root = tmp_path / "local", tmp_path / "app"
     (local / "kit" / "acme").mkdir(parents=True)
-    root.mkdir()
+    root.mkdir(exist_ok=True)
     if runtime_env is not None:
         (local / "kit" / "acme" / "runtime.env").write_text(runtime_env, encoding="utf-8")
     script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
@@ -644,6 +646,19 @@ def test_the_deploy_env_has_only_the_login_settings(tmp_path):
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")
+def test_the_deploy_env_replaces_an_old_file(tmp_path):
+    old = tmp_path / "app" / ".local" / "kit-deploy.env"
+    old.parent.mkdir(parents=True)
+    old.write_text("AJNA_LOGIN_ADAPTER=cognito\nSTALE=1\n", encoding="utf-8")
+    old.chmod(0o644)
+    out, f = _kit_deploy_env(tmp_path)
+    assert "RC=0" in out.stdout, out.stderr
+    assert "STALE" not in f.read_text(encoding="utf-8")
+    assert "AJNA_LOGIN_ADAPTER=oidc" in f.read_text(encoding="utf-8")
+    assert (f.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
 def test_the_deploy_env_is_empty_without_a_kit(tmp_path):
     out, f = _kit_deploy_env(tmp_path, runtime_env=None)
     assert "RC=0" in out.stdout, out.stderr
@@ -651,6 +666,7 @@ def test_the_deploy_env_is_empty_without_a_kit(tmp_path):
 
 
 def test_the_deploy_service_takes_the_deploy_env_and_db_setup_writes_it():
+    assert 'rm -f "$out"' in _function("kit_deploy_env")
     deploy = _service("deploy")
     assert "- path: ${AJNA_KIT_DEPLOY_ENV:?dev.sh sets AJNA_KIT_DEPLOY_ENV}" in deploy
     assert "AJNA_KIT_DEPLOY_ENV" not in _service("backend")     # the backend has runtime.env

@@ -595,11 +595,13 @@ kit_runtime_env() {
 # service builds the app in-process (provision_cli), and the SDK needs them to build it; the cloud
 # deploy build reads the same from the app's runtime config. Never the scheduler's dispatch token
 # or any *SECRET*/*TOKEN*/*KEY* name: the deploy identity runs no jobs. No kit: an empty file.
+# The KEY filter also drops a *KEYCLOAK* name: none is a login setting the SDK needs to build.
 kit_deploy_env() {
   local src out
   src="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
   out="$SCRIPT_DIR/.local/kit-deploy.env"
   mkdir -p "$SCRIPT_DIR/.local"
+  rm -f "$out"   # a fresh 0600 file every time, never an old one with other mode bits
   (
     umask 077
     { grep -E '^(AJNA_LOGIN_[A-Z0-9_]*|COCKPIT_SSO_[A-Z0-9_]*)=' "$src" 2>/dev/null \
