@@ -889,11 +889,6 @@ cmd_start() {
   # marker, so subsequent restarts skip this.
   if [ "${_FIRST_START:-0}" = "1" ]; then
     info "First start (no db-setup marker) — running database setup ..."
-    # Wait for backend to be healthy before hitting setup
-    local retries=0
-    until curl -sf "http://localhost:$PORT_BACKEND/v1/health" &>/dev/null || [ $retries -ge 15 ]; do
-      sleep 1; retries=$((retries+1))
-    done
     # The containers are up either way; a failed setup is reported (and retried on the
     # next start, since no marker is written) instead of aborting `start` under set -e.
     if cmd_db_setup; then
@@ -981,8 +976,24 @@ cmd_build() {
   fi
 }
 
+# Wait until the backend answers GET /health (the app's own route). A restart returns before
+# local_start.sh has installed the SDK and the bricks, so a command run at once would use the
+# image's baked copies. Not healthy in time is an error, never a silent go-ahead.
+BACKEND_WAIT_S="${BACKEND_WAIT_S:-90}"
+wait_backend() {
+  local waited=0
+  until curl -sf "http://localhost:$PORT_BACKEND/health" &>/dev/null; do
+    if [ "$waited" -ge "$BACKEND_WAIT_S" ]; then
+      error "The backend is not healthy on http://localhost:$PORT_BACKEND/health after ${BACKEND_WAIT_S}s. Check: ./dev.sh logs backend"
+      return 1
+    fi
+    sleep 1; waited=$((waited+1))
+  done
+}
+
 cmd_db_setup() {
   load_ports
+  wait_backend || return 1
   local tenant
   tenant=$(_env_val TENANT_ID "$BACKEND_ENV" | tr -d ' ')
   if [ -z "$tenant" ]; then

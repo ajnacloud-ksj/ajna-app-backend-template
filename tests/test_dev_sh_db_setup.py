@@ -41,7 +41,8 @@ def _bin(tmp_path: Path) -> Path:
 
 
 def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_PREFIX=acme-app\n",
-         deploy_key: str = DEPLOY_KEY, cli_rc: int = 0, plain: bool = False):
+         deploy_key: str = DEPLOY_KEY, cli_rc: int = 0, plain: bool = False,
+         healthy: bool = True):
     """Run cmd_db_setup. ``answer`` is the provision CLI's JSON line (a dict), or None for none."""
     env_file = tmp_path / ".env"
     env_file.write_text(env_lines, encoding="utf-8")
@@ -51,14 +52,17 @@ def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_PREFIX=ac
     script = "\n".join([
         "set -euo pipefail",
         'info() { echo "INFO $*"; }', 'warn() { echo "WARN $*"; }', 'error() { echo "ERROR $*" >&2; }',
-        "load_ports() { :; }",
+        "load_ports() { :; }", "PORT_BACKEND=8000; BACKEND_WAIT_S=2; sleep() { :; }",
+        # The fake backend health check (curl): healthy or never healthy.
+        f"curl() {{ return {0 if healthy else 7}; }}",
         f'BACKEND_ENV="{env_file}"; SETUP_MARKER="{marker}"',
         # The fake compose call logs its arguments and prints the provision CLI's answer.
         f"dc() {{ printf '%s\\n' \"$*\" >> \"{calls}\"; printf '%s\\n' '{line}'; return {cli_rc}; }}",
         # The fake kit tool prints the deploy role's env lines (the real one runs in Docker).
         "kit_local() { [ \"$1 $4 $5\" = 'env --role deploy' ] && "
         f"printf 'AJNA_WORKLOAD_PROOF=kit\\nAJNA_KIT_KEY_FILE=%s\\nAJNA_KIT_ROLE=deploy\\n' '{deploy_key}'; }}",
-        _function("_env_val"), _function("kit_app"), _function("cmd_db_setup"),
+        _function("_env_val"), _function("kit_app"), _function("wait_backend"),
+        _function("cmd_db_setup"),
         # plain: called as dev.sh calls it (a plain command, so `set -e` is live inside it; an
         # `if` would switch it off); the process exit code is then the result.
         'cmd_db_setup; echo "RC=0"' if plain else
@@ -141,4 +145,19 @@ def test_the_kit_app_is_the_registry_id(tmp_path, env_lines, app):
     out = subprocess.run([str(BASH), "-c", script], capture_output=True, text=True, timeout=30,
                          env={"PATH": str(_bin(tmp_path)), "HOME": str(tmp_path)})
     assert out.returncode == 0 and out.stdout.strip() == app, out.stdout + out.stderr
+
+
+def test_db_setup_waits_for_the_backend_and_an_unhealthy_one_is_an_error(tmp_path):
+    """A restart returns before local_start.sh has installed the SDK and the bricks; db-setup
+    must wait for GET /health, and a backend that never answers stops it (no CLI call)."""
+    out, marker, calls = _run(tmp_path, OK, healthy=False)
+    assert "RC=1" in out.stdout, out.stdout + out.stderr
+    assert "not healthy on http://localhost:8000/health after 2s" in out.stderr
+    assert calls == [] and not marker.exists()
+
+
+def test_the_backend_wait_uses_the_apps_own_health_route():
+    body = _function("wait_backend")
+    assert '"http://localhost:$PORT_BACKEND/health"' in body
+    assert "/v1/health" not in DEV_SH.read_text(encoding="utf-8")   # the route no app serves
 
