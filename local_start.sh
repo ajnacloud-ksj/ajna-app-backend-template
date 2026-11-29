@@ -1,34 +1,52 @@
 #!/bin/sh
 # The local backend's start (docker-compose.local.yml `command`). Hot reload for the app AND
 # the platform libraries:
-#   1. install the mounted ajna-cloud-sdk (and ajna-cloud-bricks, when mounted) editable over
+#   1. install the mounted ajna-cloud-sdk and ajna-cloud-bricks (both required) editable over
 #      the image's baked copy, with the version the host's git gives (dev.sh);
-#   2. stop when ajna_cloud is not imported from the mount: a baked copy would hide SDK edits;
-#   3. run uvicorn --reload, watching src and each mounted package.
+#   2. stop when the SDK or the bricks are not imported from the mounts: a baked copy would
+#      hide every edit;
+#   3. run uvicorn --reload, watching src, the SDK and every brick package.
 # Local only: the Lambda image never runs this file.
 set -eu
 
 reload_dirs="--reload-dir /var/task/src"
 
+# The local CA (the stack's TLS proxy: https://cockpit.localtest.me and the doors). Set only when
+# the bundle is there and not empty: a set-but-missing CA path makes every TLS client fail
+# (botocore included), so an app without the local stack keeps the system roots.
+if [ -s /certs/ca-bundle.pem ]; then
+  export REQUESTS_CA_BUNDLE=/certs/ca-bundle.pem SSL_CERT_FILE=/certs/ca-bundle.pem
+fi
+
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AJNA_CLOUD="${AJNA_SDK_VERSION:-0.0.0+local}" \
   pip install --quiet --no-deps --no-build-isolation -e /ajna-cloud-sdk
 reload_dirs="$reload_dirs --reload-dir /ajna-cloud-sdk/ajna_cloud"
 
-if [ -f /ajna-cloud-bricks/pyproject.toml ]; then
-  SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AJNA_CLOUD_BRICKS="${AJNA_BRICKS_VERSION:-0.0.0+local}" \
-    pip install --quiet --no-deps --no-build-isolation -e /ajna-cloud-bricks
-  reload_dirs="$reload_dirs --reload-dir /ajna-cloud-bricks/ajna_cloud_bricks"
+# The bricks are REQUIRED: the local adapters (secrets.env, the oidc login, ...) live there, not
+# in the SDK core (it has only ssm). A start without them would fall back to AWS adapters.
+if [ ! -f /ajna-cloud-bricks/pyproject.toml ]; then
+  echo "ajna-cloud-bricks is not mounted at /ajna-cloud-bricks (set AJNA_BRICKS_PATH, or ./dev.sh setup)" >&2
+  exit 1
 fi
+SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AJNA_CLOUD_BRICKS="${AJNA_BRICKS_VERSION:-0.0.0+local}" \
+  pip install --quiet --no-deps --no-build-isolation -e /ajna-cloud-bricks
+# Watch the bricks' own package and EVERY brick package (bricks/<name>/ajna_brick_*).
+for pkg in /ajna-cloud-bricks/ajna_cloud_bricks /ajna-cloud-bricks/bricks/*/ajna_brick_*; do
+  [ -d "$pkg" ] && reload_dirs="$reload_dirs --reload-dir $pkg"
+done
 
 python - <<'PY'
 import sys
 
 import ajna_cloud
+import ajna_brick_secrets_env
 
-where = ajna_cloud.__file__
-print("ajna_cloud from", where, flush=True)
-if not where.startswith("/ajna-cloud-sdk/"):
-    sys.exit("ajna_cloud is not the mounted SDK: " + where)
+for module, mount in ((ajna_cloud, "/ajna-cloud-sdk/"),
+                      (ajna_brick_secrets_env, "/ajna-cloud-bricks/")):
+    where = module.__file__
+    print(module.__name__, "from", where, flush=True)
+    if not where.startswith(mount):
+        sys.exit(f"{module.__name__} is not the mounted checkout: {where}")
 PY
 
 # shellcheck disable=SC2086  # reload_dirs is a list of flags

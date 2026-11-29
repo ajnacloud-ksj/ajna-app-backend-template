@@ -60,10 +60,9 @@ if [ -z "${AJNA_SDK_PATH:-}" ]; then
   fi
 fi
 
-# ajna-cloud-bricks: mounted for hot reload like the SDK (AJNA_BRICKS_PATH, else
-# $IBEX_BASE/ajna-cloud-bricks). Empty when absent: the compose then mounts an empty folder.
+# ajna-cloud-bricks: REQUIRED and mounted for hot reload like the SDK (AJNA_BRICKS_PATH, else
+# $IBEX_BASE/ajna-cloud-bricks). The local adapters live there (secrets.env, the oidc login).
 AJNA_BRICKS_PATH="${AJNA_BRICKS_PATH:-$IBEX_BASE/ajna-cloud-bricks}"
-[ -d "$AJNA_BRICKS_PATH" ] || AJNA_BRICKS_PATH=""
 
 # Read the FastAPI host port directly from ibex-db-lambda's compose file (e.g. "9000:8000" → 9000)
 # Falls back to 9000 if the compose file is absent or the pattern isn't found.
@@ -98,6 +97,7 @@ resolve_ibex_paths
 # policy lib) are released from main. ibex-db-lambda is a deployed SERVICE: local runs develop,
 # which is what the dev cells run (main is what prod runs).
 SDK_BRANCH="${SDK_BRANCH:-main}"
+BRICKS_BRANCH="${BRICKS_BRANCH:-main}"
 IBEX_DB_BRANCH="${IBEX_DB_BRANCH:-develop}"
 IBEX_POLICY_BRANCH="${IBEX_POLICY_BRANCH:-main}"
 IBEX_QE_BRANCH="${IBEX_QE_BRANCH:-main}"
@@ -123,6 +123,7 @@ IBEX_REPOS=(
 #   SDK is bind-mounted into the backend (editable install); UI is its own service.
 APP_REPOS=(
   "$AJNA_SDK_PATH|git@github.com:ajnacloud-ksj/ajna-cloud-sdk.git|$SDK_BRANCH"
+  "$AJNA_BRICKS_PATH|git@github.com:ajnacloud-ksj/ajna-cloud-bricks.git|$BRICKS_BRANCH"
   "$UI_DIR|git@github.com:ajnacloud-ksj/${PROJECT_NAME}-ui.git|$UI_BRANCH"
   # Per-app tenant-plugins repo ({app}-plugins, SSH like the others — it is private, derived from PROJECT_NAME → generic).
   # Bind-mounted into the backend as /app/local-plugins for hot-reloaded local dev;
@@ -553,6 +554,7 @@ kit_setup() {
 check_current() {
   local entry repo_path remote branch kind name behind stale=0
   for entry in "${IBEX_REPOS[@]/%/|lib}" "$AJNA_SDK_PATH|x|$SDK_BRANCH|lib" \
+               "$AJNA_BRICKS_PATH|x|$BRICKS_BRANCH|lib" \
                "$UI_DIR|x|$UI_BRANCH|app" "$PLUGINS_DIR|x|$PLUGINS_BRANCH|app" \
                "$SCRIPT_DIR|x|$SELF_BRANCH|app"; do
     IFS='|' read -r repo_path remote branch kind <<< "$entry"
@@ -676,12 +678,16 @@ dc() {
   # fall back to the in-repo ./local-plugins if the plugins repo isn't cloned.
   local lp="$PLUGINS_DIR"
   [ -d "$lp" ] && lp="$(cd "$lp" && pwd)" || lp="./local-plugins"
-  mkdir -p "$SCRIPT_DIR/.local/no-bricks"
+  mkdir -p "$SCRIPT_DIR/.local/no-certs"
+  # The local stack's public CA bundle (ajna-cloud-bricks local/), or an empty folder.
+  local certs="${AJNA_LOCAL_CERTS:-$AJNA_LOCAL_DIR/certs}"
+  [ -s "$certs/ca-bundle.pem" ] || certs="$SCRIPT_DIR/.local/no-certs"
   AJNA_LOCAL_DIR="$AJNA_LOCAL_DIR" \
+  AJNA_LOCAL_CERTS="$certs" \
   AJNA_SDK_PATH="$AJNA_SDK_PATH" \
   AJNA_SDK_VERSION="$(local_pkg_version "$AJNA_SDK_PATH")" \
-  AJNA_BRICKS_PATH="${AJNA_BRICKS_PATH:-$SCRIPT_DIR/.local/no-bricks}" \
-  AJNA_BRICKS_VERSION="$(local_pkg_version "${AJNA_BRICKS_PATH:-}")" \
+  AJNA_BRICKS_PATH="$AJNA_BRICKS_PATH" \
+  AJNA_BRICKS_VERSION="$(local_pkg_version "$AJNA_BRICKS_PATH")" \
   LOCAL_PLUGINS_DIR="$lp" \
   UI_DIR="$UI_DIR" \
   PORT_BACKEND=$PORT_BACKEND \

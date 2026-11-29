@@ -127,7 +127,8 @@ def _check_current(lib: Path, app: Path, branch: str = "main"):
     script = "\n".join([
         STUBS,
         f'IBEX_REPOS=("{lib}|x|{branch}")', f'AJNA_SDK_PATH="{tmp_missing(lib)}"',
-        f'SDK_BRANCH={branch}', f'UI_DIR="{app}"', f"UI_BRANCH={branch}",
+        f'SDK_BRANCH={branch}', f'AJNA_BRICKS_PATH="{tmp_missing(lib)}"', f"BRICKS_BRANCH={branch}",
+        f'UI_DIR="{app}"', f"UI_BRANCH={branch}",
         f'PLUGINS_DIR="{tmp_missing(lib)}"', f"PLUGINS_BRANCH={branch}",
         f'SCRIPT_DIR="{tmp_missing(lib)}"', f"SELF_BRANCH={branch}",
         _function("check_current"), "check_current", 'echo "WENT_ON"',
@@ -195,10 +196,25 @@ def test_local_start_installs_the_mounts_and_watches_each():
     text = LOCAL_START.read_text(encoding="utf-8")
     assert "pip install --quiet --no-deps --no-build-isolation -e /ajna-cloud-sdk" in text
     assert "-e /ajna-cloud-bricks" in text
-    for path in ("/var/task/src", "/ajna-cloud-sdk/ajna_cloud", "/ajna-cloud-bricks/ajna_cloud_bricks"):
+    for path in ("/var/task/src", "/ajna-cloud-sdk/ajna_cloud"):
         assert f"--reload-dir {path}" in text
-    # A baked copy would hide every SDK edit: the start stops when the import is not the mount.
-    assert 'startswith("/ajna-cloud-sdk/")' in text and "sys.exit(" in text
+    # Every brick package is watched, not only the bricks' own package.
+    assert "for pkg in /ajna-cloud-bricks/ajna_cloud_bricks /ajna-cloud-bricks/bricks/*/ajna_brick_*" in text
+    # A baked copy would hide every edit: the start stops when the SDK or the bricks are not the
+    # mounts.
+    assert '(ajna_cloud, "/ajna-cloud-sdk/")' in text
+    assert '(ajna_brick_secrets_env, "/ajna-cloud-bricks/")' in text and "sys.exit(" in text
+
+
+def test_local_start_refuses_to_start_without_the_bricks():
+    """The local adapters (secrets.env, the oidc login) live in ajna-cloud-bricks, not in the SDK
+    core (it has only ssm): no bricks, no start."""
+    text = LOCAL_START.read_text(encoding="utf-8")
+    block = text[text.index("if [ ! -f /ajna-cloud-bricks/pyproject.toml ]"):]
+    assert block.index("exit 1") < block.index("fi")
+    dev = DEV_SH.read_text(encoding="utf-8")
+    assert "no-bricks" not in dev
+    assert '"$AJNA_BRICKS_PATH|git@github.com:ajnacloud-ksj/ajna-cloud-bricks.git|$BRICKS_BRANCH"' in dev
     assert "python -m uvicorn" in text   # pip puts console scripts off PATH in the base image
 
 
