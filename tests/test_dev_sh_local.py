@@ -436,9 +436,12 @@ def test_kit_setup_writes_only_the_kit_settings(tmp_path):
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")
-@pytest.mark.parametrize("key", ["IBEX_ADMIN_KEY", "IBEX_API_KEY"])
+@pytest.mark.parametrize("key", ["IBEX_ADMIN_KEY", "IBEX_API_KEY", "AJNA_SCHEDULER_SECRET",
+                                 "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN", "SOME_TOKEN_VALUE"])
 def test_kit_setup_refuses_a_key_whatever_kit_local_prints(tmp_path, key):
-    out, env = _kit_setup_with(tmp_path, f"AJNA_WORKLOAD_PROOF=kit\\n{key}=ibx_x1\\n")
+    """An ALLOWED line printed BEFORE the refused name is not written either: .env stays exactly
+    as it was (kit_setup checks every name before it writes)."""
+    out, env = _kit_setup_with(tmp_path, f"AJNA_WORKLOAD_PROOF=kit\\nIBEX_CELL_ID=c1\\n{key}=ibx_x1\\n")
     assert "RC=1" in out.stdout and "never goes into .env" in out.stderr
-    assert key not in env and "ibx_x1" not in env
+    assert env == "APP_NAME=acme\n", env              # unchanged: nothing half-written
 

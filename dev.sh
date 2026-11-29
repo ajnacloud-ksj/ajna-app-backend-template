@@ -551,19 +551,25 @@ kit_setup() {
   info "Kit tokens: registering $app's runtime and deploy identities (the cockpit installs the app) ..."
   kit_local identities --app "$app" --api-url "$IBEX_CONTAINER_URL" \
     || { error "kit_local identities failed (is the local data service running with this machine's admin key?)"; return 1; }
-  local name
+  # Read ALL of kit_local's output first and check every name; write only when none is refused,
+  # so a refused run leaves .env exactly as it was (no half-written settings).
+  local out name
+  out="$(kit_local env --app "$app")" || { error "kit_local env failed"; return 1; }
   while IFS= read -r line; do
     name="${line%%=*}"
     case "$name" in
-      ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE) continue ;;   # per service, set by the compose
       *_KEY|*SECRET*|*TOKEN*)   # any key (the data service's admin or app key included)
-        error "kit_local printed $name: a key never goes into .env (refused)"; return 1 ;;
+        error "kit_local printed $name: a key never goes into .env (refused; .env unchanged)"; return 1 ;;
     esac
+  done <<< "$out"
+  while IFS= read -r line; do
+    name="${line%%=*}"
+    case "$name" in ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE) continue ;; esac   # per service (compose)
     case " $KIT_ENV_NAMES " in
       *" $name "*) _set_env_kv "$name" "${line#*=}" ;;
       *) warn "kit_local printed $name, which is not a kit setting: not written to .env" ;;
     esac
-  done < <(kit_local env --app "$app")
+  done <<< "$out"
 }
 
 # ── Current code ──────────────────────────────────────────────────────────────
