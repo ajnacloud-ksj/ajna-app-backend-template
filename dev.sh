@@ -572,6 +572,20 @@ kit_setup() {
   done <<< "$out"
 }
 
+# The app's runtime env from the local kit: the scheduler's dispatch token for the app's job
+# receiver, in the kit's own 0600 file (ajna-cloud-bricks local/ gen_local writes it). dev.sh never
+# reads or writes the token; it checks the file is there and owner-only, so a start never runs
+# without it (no fallback) and never with a file another user can read.
+kit_runtime_env() {
+  local file
+  file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  [ -f "$file" ] || { error "No $file: run the local stack's gen_local (ajna-cloud-bricks local/), which writes the app's scheduler token"; return 1; }
+  case "$(stat -f %Lp "$file" 2>/dev/null || stat -c %a "$file")" in
+    600|400) ;;
+    *) error "$file must be owner-only (chmod 600): it holds the scheduler's dispatch token"; return 1 ;;
+  esac
+}
+
 # ── Current code ──────────────────────────────────────────────────────────────
 # A stale checkout of a platform library runs old code that nobody tests (a month-old data
 # service, an engine without a module the service needs). So: a LIBRARY or SERVICE checkout that
@@ -695,6 +709,7 @@ dc() {
     [ -n "$app" ] && [ -f "$deploy_key" ] || deploy_key="$SCRIPT_DIR/.local/no-kit-key"
   fi
   APP_IMAGE="$PROJECT_NAME-backend" \
+  AJNA_KIT_RUNTIME_ENV="$AJNA_LOCAL_DIR/kit/$app/runtime.env" \
   AJNA_KIT_RUNTIME_KEY="$runtime_key" \
   AJNA_KIT_DEPLOY_KEY="$deploy_key" \
   AJNA_LOCAL_CERTS="$certs" \
@@ -853,6 +868,7 @@ cmd_start() {
       ibex_start        # auto-clones + boots the stack; refuses to go on without it
       ibex_inject_env   # points IBEX_API_URL at the local stack
       kit_setup         # the app's kit keys and env (token only: no key ever goes to the app)
+      kit_runtime_env   # the kit's runtime env file (the scheduler's dispatch token) is there
     else
       info "IBEX_MODE=remote — using remote IbexDB from .env"
       ibex_restore_env  # ensure .env points at the remote dev cluster

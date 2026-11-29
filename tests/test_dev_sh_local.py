@@ -445,3 +445,54 @@ def test_kit_setup_refuses_a_key_whatever_kit_local_prints(tmp_path, key):
     assert "RC=1" in out.stdout and "never goes into .env" in out.stderr
     assert env == "APP_NAME=acme\n", env              # unchanged: nothing half-written
 
+
+TOKEN = "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN"
+
+
+def test_the_scheduler_token_comes_only_from_the_kit_file_on_the_backend():
+    """The dispatch token reaches the backend ONLY through the kit's own 0600 file (env_file); the
+    compose interpolates only its PATH, never the token, and .env never holds it."""
+    backend, deploy = _service("backend"), _service("deploy")
+    assert "- ${AJNA_KIT_RUNTIME_ENV:?dev.sh sets AJNA_KIT_RUNTIME_ENV}" in backend
+    assert "AJNA_KIT_RUNTIME_ENV" not in deploy                 # the deploy step runs no jobs
+    compose = COMPOSE.read_text(encoding="utf-8")
+    assert "${" + TOKEN not in compose and TOKEN + ":" not in compose
+    assert TOKEN not in DEV_SH.read_text(encoding="utf-8")      # dev.sh never reads or writes it
+    for name in (".env.example",):
+        path = ROOT / name
+        if path.exists():
+            assert TOKEN not in path.read_text(encoding="utf-8"), name
+    assert 'AJNA_KIT_RUNTIME_ENV="$AJNA_LOCAL_DIR/kit/$app/runtime.env"' in _function("dc")
+
+
+def _runtime_env_check(tmp_path, mode=None):
+    local = tmp_path / "local"
+    (local / "kit" / "acme").mkdir(parents=True)
+    if mode is not None:
+        f = local / "kit" / "acme" / "runtime.env"
+        f.write_text("X=1\n", encoding="utf-8")
+        f.chmod(mode)
+    script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
+                        f'AJNA_LOCAL_DIR="{local}"', "kit_app() { echo acme; }",
+                        _function("kit_runtime_env"),
+                        "if kit_runtime_env; then echo RC=0; else echo RC=1; fi"])
+    return _bash(script, env={"PATH": "/usr/bin:/bin"})
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_a_start_without_the_kit_runtime_env_is_refused(tmp_path):
+    out = _runtime_env_check(tmp_path)
+    assert "RC=1" in out.stdout and "gen_local" in out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("mode, rc", [(0o600, "RC=0"), (0o400, "RC=0"), (0o644, "RC=1")])
+def test_the_kit_runtime_env_must_be_owner_only(tmp_path, mode, rc):
+    out = _runtime_env_check(tmp_path, mode)
+    assert rc in out.stdout, out.stdout + out.stderr
+
+
+def test_start_checks_the_kit_runtime_env_after_the_kit_setup():
+    text = DEV_SH.read_text(encoding="utf-8")
+    assert text.index("      kit_setup ") < text.index("      kit_runtime_env ")
+
