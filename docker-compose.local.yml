@@ -116,7 +116,12 @@ services:
       - "${PORT_UI:-5173}:5173"
     environment:
       NODE_ENV: development
-      VITE_API_URL: "http://localhost:${PORT_BACKEND:-8000}/v1"
+      # The cloud's shape: the page calls its OWN host at /api/v1 (CloudFront, and the local
+      # stack's door, route /api/* to the backend and strip /api). On the plain dev port the Vite
+      # server does the same: it proxies /api/* to the backend on this compose network. No UI
+      # .env edit, no backend port in the page.
+      VITE_API_URL: "/api/v1"
+      VITE_BACKEND_URL: "http://backend:8000"
       # The page is served on 443 by the local stack's door (https://<org>.<app>.localtest.me):
       # the HMR socket uses the page's port, not this container's.
       VITE_HMR_CLIENT_PORT: "443"

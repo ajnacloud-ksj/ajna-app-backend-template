@@ -360,3 +360,22 @@ def test_db_setup_is_the_deploy_actor_and_start_wires_kit_tokens():
     assert calls == ["check_current", "kit_admin_key", "ibex_start", "kit_setup"], calls
     assert "-m ajna_cloud.kit_local --dir /ajna-local" in _function("kit_local")
     assert "python -m ajna_cloud.provision_cli" in _function("cmd_db_setup")
+
+
+def test_the_ui_calls_its_own_host_at_api_v1_as_in_the_cloud():
+    """The cloud's shape: the page calls its OWN host at /api/v1 (CloudFront and the local door
+    route /api/* to the backend). The Vite server proxies /api/* to the backend on the compose
+    network, so the plain dev port works the same way. No backend port in the page."""
+    ui = _service("ui")
+    assert 'VITE_API_URL: "/api/v1"' in ui
+    assert 'VITE_BACKEND_URL: "http://backend:8000"' in ui
+    assert "localhost:${PORT_BACKEND" not in ui
+
+
+def test_dev_sh_never_edits_the_ui_repos_env():
+    """A per-developer edit of the UI's .env (the old ui_sync_api_url) is gone: the compose sets
+    the UI's API base for every developer alike."""
+    text = DEV_SH.read_text(encoding="utf-8")
+    assert "ui_sync_api_url" not in text
+    assert 'VITE_API_URL=' not in text
+

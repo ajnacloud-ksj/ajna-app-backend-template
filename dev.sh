@@ -633,32 +633,6 @@ ibex_restore_env() {
   _unset_env_kv IBEX_API_KEY
 }
 
-# Keep the UI's VITE_API_URL pointed at the ACTUAL backend port. dev.sh shifts the backend
-# off :8000 when it's busy, so without this the UI would call a dead port. Runs on every
-# start so switching ports/modes needs no manual .env edits.
-ui_sync_api_url() {
-  [ -f "$UI_ENV" ] || return 0
-  local base="http://localhost:${PORT_BACKEND}"
-  if grep -q "^VITE_API_URL=" "$UI_ENV" 2>/dev/null; then
-    local cur suffix want
-    cur=$(_env_val VITE_API_URL "$UI_ENV")
-    # Preserve whatever path suffix the app expects (e.g. "/v1" or "") — only
-    # swap the host:port. Some UIs put /v1 in baseURL, others put it
-    # in each request path (green-box-telemetry) → never assume a suffix here.
-    suffix=$(printf '%s' "$cur" | sed -E 's#^https?://[^/]+##')
-    want="${base}${suffix}"
-    [ "$cur" = "$want" ] && return 0
-    sed -i.bak "s|^VITE_API_URL=.*|VITE_API_URL=$want|" "$UI_ENV" && rm -f "$UI_ENV.bak"
-    info "UI VITE_API_URL → $want (synced to backend port)"
-  else
-    # Ensure the file ends with a newline before appending — otherwise the new
-    # line glues onto the last entry (e.g. VITE_AWS_REGION) and corrupts both.
-    [ -n "$(tail -c1 "$UI_ENV" 2>/dev/null)" ] && echo >> "$UI_ENV"
-    echo "VITE_API_URL=${base}/v1" >> "$UI_ENV"
-    info "UI VITE_API_URL → ${base}/v1 (synced to backend port)"
-  fi
-}
-
 # Local UI URL INCLUDING the tenant subdomain. The app derives the tenant from the first
 # host label (resolveTenant), so plain localhost:PORT won't resolve a tenant — devs must
 # open {tenant}.{app}.localhost. *.localhost resolves to 127.0.0.1 automatically.
@@ -865,8 +839,6 @@ cmd_start() {
       ibex_restore_env  # ensure .env points at the remote dev cluster
     fi
   fi
-
-  ui_sync_api_url   # point the UI at the actual backend port (no manual .env edits)
 
   preflight_free_ports "$svc"   # clear STALE containers holding the ports being started
 
