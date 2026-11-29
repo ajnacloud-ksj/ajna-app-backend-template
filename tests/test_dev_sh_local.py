@@ -553,7 +553,7 @@ def test_compose_takes_the_token_from_the_kit_file_when_present(tmp_path):
     assert "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN" not in (services.get("deploy", {}).get("environment") or {})
 
 
-LOGIN_NAMES = re.compile(r"(?m)^\s*(export\s+)?(AUTH_MODE|AJNA_LOGIN_\w*|AJNA_USER_ADMIN_\w*|COGNITO_\w*)\s*=")
+LOGIN_NAMES = re.compile(r"(?m)^\s*(export\s+)?(AUTH_MODE|AJNA_LOGIN_\w*|AJNA_USER_ADMIN_\w*|COGNITO_\w*|COCKPIT_SSO_\w*)\s*=")
 
 
 def test_env_example_has_no_login_or_cognito_settings():
@@ -576,7 +576,8 @@ def _login_check(tmp_path, env_text: str):
 @pytest.mark.skipif(not BASH, reason="needs bash")
 @pytest.mark.parametrize("line", ["AUTH_MODE=cognito", "COGNITO_USER_POOL_ID=ap-south-1_x",
                                   "export COGNITO_CLIENT_ID=abc", "AJNA_LOGIN_ADAPTER=oidc",
-                                  "  AJNA_USER_ADMIN_ADAPTER = keycloak"])
+                                  "  AJNA_USER_ADMIN_ADAPTER = keycloak",
+                                  "COCKPIT_SSO_ISSUER=https://cockpit.localtest.me"])
 def test_a_local_start_refuses_login_settings_in_env(tmp_path, line):
     out = _login_check(tmp_path, f"APP_NAME=acme\n{line}\nTENANT_ID=t\n")
     assert "RC=1" in out.stdout and "from the local kit" in out.stderr, out.stdout + out.stderr
