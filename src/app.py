@@ -63,6 +63,11 @@ _tenant_config = make_tenant_config_handlers(
     app_name='{{app-name}}',
 )
 
+# Sign-in is a platform feature: the SDK switch (password_sign_in=False in handlers/auth.py and
+# handlers/users.py, SDK >= 4.9.0) closes every SDK password route in this table (sign-in keys,
+# change-password, the users reset-password and password-policy of ajna-cloud-sdk#647): each
+# answers 410, and /v1/auth/config says the password door is off. tests/test_password_door_closed.py
+# walks the live table, so a route added later that names a password fails until it is closed.
 router = Router({
     # ── Health ─────────────────────────────────────────────────────────────────
     ('GET',  '/health'):  health.check,
@@ -73,13 +78,11 @@ router = Router({
     ('GET',  '/v1/public/tenant/{slug}/config'):  _tenant_config.get_config,
 
     # ── Auth ───────────────────────────────────────────────────────────────────
-    # The SDK's canonical map (login, refresh, logout, mfa, me, permissions, ...).
+    # The SDK's canonical map: the org-door sign-in (oidc/*), logout, me, permissions and
+    # config; its password keys answer 410 (SDK switch in handlers/auth.py).
     # Never hand-list /v1/auth routes: a route advertised public at the edge but
     # missing here 404s, and logout then leaves the token valid. See handlers/auth.py.
     **auth.routes,
-
-    # ── User Sync ──────────────────────────────────────────────────────────────
-    ('POST', '/v1/admin/users/sync'):  users.sync_users,
 
     # ── Database Admin ─────────────────────────────────────────────────────────
     ('POST',   '/v1/admin/database/setup'):        _db_admin.setup_database,
@@ -104,14 +107,10 @@ router = Router({
     ('GET',    '/v1/admin/rbac/roles'):                  admin.list_roles,
     ('POST',   '/v1/admin/rbac/roles/{role_id}/assign'): admin.assign_role,
 
-    # ── User Management (tenant-scoped) ────────────────────────────────────────
-    ('GET',    '/v1/users'):                          users.list_users,
-    ('POST',   '/v1/users/invite'):                   users.invite_user,
-    ('PUT',    '/v1/users/{username}/role'):           users.update_user_role,
-    ('POST',   '/v1/users/{username}/lock'):           users.lock_user,
-    ('POST',   '/v1/users/{username}/unlock'):         users.unlock_user,
-    ('POST',   '/v1/users/{username}/reset-password'): users.reset_password,
-    ('DELETE', '/v1/users/{username}'):               users.remove_user,
+    # ── User Management (tenant-scoped) + user sync ────────────────────────────
+    # The SDK's canonical map (handlers/users.py): never hand-list these. No route sets or
+    # resets a sign-in here: the platform portal owns sign-in (#647).
+    **users.routes,
 
     # ── Field Config (per-tenant custom fields) ────────────────────────────────
     ('GET',    '/v1/field-config/{entity_type}'):              field_config.get_field_config,
@@ -132,10 +131,6 @@ router = Router({
     ('POST', '/v1/storage/upload-url'):   storage.get_upload_url,
     ('POST', '/v1/storage/download-url'): storage.get_download_url,
 })
-
-# Invite/reset forms read the pool's password rule from here (SDK >= email-invites release).
-if users.password_policy is not None:
-    router.add('GET', '/v1/users/password-policy', users.password_policy)
 
 # ── Schema-aware CRUD (validates required fields + enforces write roles) ───────
 _CRUD_METHODS = ('list', 'create', 'get', 'update', 'delete')
