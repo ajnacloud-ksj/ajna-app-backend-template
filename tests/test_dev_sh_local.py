@@ -503,7 +503,7 @@ def test_start_checks_the_kit_runtime_env_after_the_kit_setup():
 DOCKER = shutil.which("docker") or ""
 
 
-def _compose_config(tmp_path, runtime_env: Path):
+def _compose_config(tmp_path, runtime_env: Path, deploy_env: Path = None):
     """`docker compose config` of the real compose with dev.sh's variables, or None when no
     docker compose is available."""
     if not DOCKER or subprocess.run([DOCKER, "compose", "version"], capture_output=True).returncode:
@@ -519,10 +519,11 @@ def _compose_config(tmp_path, runtime_env: Path):
     # The real HOME: the compose plugin lives under ~/.docker/cli-plugins.
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", ""),
            "APP_IMAGE": "acme-backend", "AJNA_KIT_RUNTIME_ENV": str(runtime_env),
+           "AJNA_KIT_DEPLOY_ENV": str(deploy_env or tmp_path / "missing" / "kit-deploy.env"),
            "AJNA_KIT_RUNTIME_KEY": str(key), "AJNA_KIT_DEPLOY_KEY": str(key),
            "AJNA_LOCAL_CERTS": str(tmp_path), "AJNA_SDK_PATH": str(tmp_path),
            "AJNA_BRICKS_PATH": str(tmp_path)}
-    return subprocess.run([DOCKER, "compose", "-p", "acme", "-f",
+    return subprocess.run([DOCKER, "compose", "-p", "acme", "--profile", "deploy", "-f",
                            str(project / "docker-compose.local.yml"), "--env-file", os.devnull,
                            "config", "--format", "json"], capture_output=True, text=True,
                           env=env, timeout=60, cwd=str(project))
@@ -552,3 +553,137 @@ def test_compose_takes_the_token_from_the_kit_file_when_present(tmp_path):
         "secret_ref:scheduler_dispatch_token"
     assert "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN" not in (services.get("deploy", {}).get("environment") or {})
 
+
+LOGIN_NAMES = re.compile(r"(?m)^\s*(export\s+)?(AUTH_MODE|AJNA_LOGIN_\w*|AJNA_USER_ADMIN_\w*|COGNITO_\w*|COCKPIT_SSO_\w*)\s*=")
+
+
+def test_env_example_has_no_login_or_cognito_settings():
+    """Locally the kit selects the login and user-admin bricks (Keycloak); in the cloud the runtime
+    config does (Cognito). The app's .env.example names neither: no AUTH_MODE, AJNA_LOGIN_*,
+    AJNA_USER_ADMIN_* or COGNITO_* assignment."""
+    text = (ROOT / ".env.example").read_text(encoding="utf-8")
+    assert not LOGIN_NAMES.search(text), LOGIN_NAMES.findall(text)
+
+
+def _login_check(tmp_path, env_text: str):
+    env = tmp_path / ".env"
+    env.write_text(env_text, encoding="utf-8")
+    script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
+                        f'BACKEND_ENV="{env}"', _function("local_login_env_check"),
+                        "if local_login_env_check; then echo RC=0; else echo RC=1; fi"])
+    return _bash(script, env={"PATH": "/usr/bin:/bin"})
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("line", ["AUTH_MODE=cognito", "COGNITO_USER_POOL_ID=ap-south-1_x",
+                                  "export COGNITO_CLIENT_ID=abc", "AJNA_LOGIN_ADAPTER=oidc",
+                                  "  AJNA_USER_ADMIN_ADAPTER = keycloak",
+                                  "COCKPIT_SSO_ISSUER=https://cockpit.localtest.me"])
+def test_a_local_start_refuses_login_settings_in_env(tmp_path, line):
+    out = _login_check(tmp_path, f"APP_NAME=acme\n{line}\nTENANT_ID=t\n")
+    assert "RC=1" in out.stdout and "from the local kit" in out.stderr, out.stdout + out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_a_local_start_takes_an_env_without_login_settings(tmp_path):
+    out = _login_check(tmp_path, "APP_NAME=acme\n# COGNITO_USER_POOL_ID=x (a comment)\nTENANT_ID=t\n")
+    assert "RC=0" in out.stdout, out.stdout + out.stderr
+
+
+def test_start_checks_the_login_settings_in_local_mode():
+    text = DEV_SH.read_text(encoding="utf-8")
+    assert text.index("      kit_runtime_env ") < text.index("      local_login_env_check ")
+
+
+
+# ── The deploy step's login settings (kit_deploy_env) ──────────────────────────────────────────
+# The one-shot deploy service builds the app in-process (provision_cli), and the SDK needs the
+# login brick's settings to build it. In the cloud the deploy build reads them from the app's
+# runtime config; locally they are in the kit's runtime.env, next to the scheduler's dispatch
+# token. So dev.sh copies ONLY the login lines into a deploy-only 0600 file.
+
+KIT_RUNTIME_ENV = (
+    "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN=secret_ref:scheduler_dispatch_token\n"
+    "AJNA_SECRET_SCHEDULER_DISPATCH_TOKEN=abc123\n"
+    "IBEX_SCHEDULER_URL=https://scheduler.localtest.me\n"
+    "AJNA_LOGIN_ADAPTER=oidc\n"
+    "AJNA_LOGIN_OIDC_ISSUER=https://cockpit.localtest.me/v1/oidc\n"
+    "AJNA_LOGIN_OIDC_AUDIENCE=acme\n"
+    "AJNA_LOGIN_OIDC_CLIENT_SECRET=s3\n"
+    "AJNA_LOGIN_SIGNING_KEY=k1\n"
+    "COCKPIT_SSO_TOKEN=t1\n"
+    "COCKPIT_SSO_ISSUER=ajna-cockpit-sso\n"
+    "COCKPIT_SSO_JWKS_URL=https://cockpit.localtest.me/v1/portal/handoff/jwks\n"
+)
+
+
+def _kit_deploy_env(tmp_path, runtime_env=KIT_RUNTIME_ENV):
+    local, root = tmp_path / "local", tmp_path / "app"
+    (local / "kit" / "acme").mkdir(parents=True)
+    root.mkdir(exist_ok=True)
+    if runtime_env is not None:
+        (local / "kit" / "acme" / "runtime.env").write_text(runtime_env, encoding="utf-8")
+    script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
+                        f'AJNA_LOCAL_DIR="{local}"', f'SCRIPT_DIR="{root}"',
+                        "kit_app() { echo acme; }", _function("kit_deploy_env"),
+                        "if kit_deploy_env; then echo RC=0; else echo RC=1; fi"])
+    out = _bash(script, env={"PATH": "/usr/bin:/bin"})
+    return out, root / ".local" / "kit-deploy.env"
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_the_deploy_env_has_only_the_login_settings(tmp_path):
+    out, f = _kit_deploy_env(tmp_path)
+    assert "RC=0" in out.stdout, out.stderr
+    assert f.read_text(encoding="utf-8").splitlines() == [
+        "AJNA_LOGIN_ADAPTER=oidc",
+        "AJNA_LOGIN_OIDC_ISSUER=https://cockpit.localtest.me/v1/oidc",
+        "AJNA_LOGIN_OIDC_AUDIENCE=acme",
+        "COCKPIT_SSO_ISSUER=ajna-cockpit-sso",
+        "COCKPIT_SSO_JWKS_URL=https://cockpit.localtest.me/v1/portal/handoff/jwks",
+    ]      # never the dispatch token, the scheduler, or a SECRET/TOKEN/KEY name
+    assert (f.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_the_deploy_env_replaces_an_old_file(tmp_path):
+    old = tmp_path / "app" / ".local" / "kit-deploy.env"
+    old.parent.mkdir(parents=True)
+    old.write_text("AJNA_LOGIN_ADAPTER=cognito\nSTALE=1\n", encoding="utf-8")
+    old.chmod(0o644)
+    out, f = _kit_deploy_env(tmp_path)
+    assert "RC=0" in out.stdout, out.stderr
+    assert "STALE" not in f.read_text(encoding="utf-8")
+    assert "AJNA_LOGIN_ADAPTER=oidc" in f.read_text(encoding="utf-8")
+    assert (f.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_the_deploy_env_is_empty_without_a_kit(tmp_path):
+    out, f = _kit_deploy_env(tmp_path, runtime_env=None)
+    assert "RC=0" in out.stdout, out.stderr
+    assert f.read_text(encoding="utf-8") == ""
+
+
+def test_the_deploy_service_takes_the_deploy_env_and_db_setup_writes_it():
+    assert 'rm -f "$out"' in _function("kit_deploy_env")
+    deploy = _service("deploy")
+    assert "- path: ${AJNA_KIT_DEPLOY_ENV:?dev.sh sets AJNA_KIT_DEPLOY_ENV}" in deploy
+    assert "AJNA_KIT_DEPLOY_ENV" not in _service("backend")     # the backend has runtime.env
+    assert 'AJNA_KIT_DEPLOY_ENV="$SCRIPT_DIR/.local/kit-deploy.env"' in _function("dc")
+    body = _function("cmd_db_setup")
+    assert body.index("kit_deploy_env") < body.index("dc run")
+
+
+def test_compose_gives_the_deploy_service_the_login_settings_only(tmp_path):
+    runtime_env = tmp_path / "runtime.env"
+    runtime_env.write_text(KIT_RUNTIME_ENV, encoding="utf-8")
+    deploy_env = tmp_path / "kit-deploy.env"
+    deploy_env.write_text("AJNA_LOGIN_ADAPTER=oidc\n", encoding="utf-8")
+    out = _compose_config(tmp_path, runtime_env, deploy_env)
+    if out is None:
+        pytest.skip("needs docker compose")
+    assert out.returncode == 0, out.stderr[-400:]
+    deploy = json.loads(out.stdout)["services"]["deploy"]["environment"]
+    assert deploy["AJNA_LOGIN_ADAPTER"] == "oidc"
+    assert "AJNA_SECRET_SCHEDULER_DISPATCH_TOKEN" not in deploy

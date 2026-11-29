@@ -590,6 +590,40 @@ kit_runtime_env() {
   esac
 }
 
+# The deploy step's share of the kit's runtime.env: the login brick's settings ONLY (the adapter,
+# the cockpit issuer, the audience, the SSO JWKS URL; none is a secret). The one-shot deploy
+# service builds the app in-process (provision_cli), and the SDK needs them to build it; the cloud
+# deploy build reads the same from the app's runtime config. Never the scheduler's dispatch token
+# or any *SECRET*/*TOKEN*/*KEY* name: the deploy identity runs no jobs. No kit: an empty file.
+# The KEY filter also drops a *KEYCLOAK* name: none is a login setting the SDK needs to build.
+kit_deploy_env() {
+  local src out
+  src="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  out="$SCRIPT_DIR/.local/kit-deploy.env"
+  mkdir -p "$SCRIPT_DIR/.local"
+  rm -f "$out"   # a fresh 0600 file every time, never an old one with other mode bits
+  (
+    umask 077
+    { grep -E '^(AJNA_LOGIN_[A-Z0-9_]*|COCKPIT_SSO_[A-Z0-9_]*)=' "$src" 2>/dev/null \
+        | grep -vE '^[A-Z0-9_]*(SECRET|TOKEN|KEY)[A-Z0-9_]*=' || true; } > "$out"
+  )
+  chmod 600 "$out"
+}
+
+# The login and user-admin bricks come from the KIT locally (runtime.env: Keycloak behind the
+# portal), as the runtime config does in the cloud. An app .env that still selects or configures
+# them (AUTH_MODE, AJNA_LOGIN_*, AJNA_USER_ADMIN_*, COGNITO_*, COCKPIT_SSO_*) would point a local app at another
+# provider (cloud Cognito) or conflict with the kit's choice, so a local start refuses it.
+local_login_env_check() {
+  local found
+  found="$(grep -E '^[[:space:]]*(export[[:space:]]+)?(AUTH_MODE|AJNA_LOGIN_[A-Z0-9_]*|AJNA_USER_ADMIN_[A-Z0-9_]*|COGNITO_[A-Z0-9_]*|COCKPIT_SSO_[A-Z0-9_]*)[[:space:]]*=' "$BACKEND_ENV" 2>/dev/null \
+            | sed -E 's/^[[:space:]]*(export[[:space:]]+)?([A-Z0-9_]+).*/\2/' | sort -u | tr '\n' ' ')"
+  if [ -n "$found" ]; then
+    error "$BACKEND_ENV sets ${found% }: locally the login and user-admin bricks come from the local kit (Keycloak), never from .env. Remove those lines."
+    return 1
+  fi
+}
+
 # ── Current code ──────────────────────────────────────────────────────────────
 # A stale checkout of a platform library runs old code that nobody tests (a month-old data
 # service, an engine without a module the service needs). So: a LIBRARY or SERVICE checkout that
@@ -714,6 +748,7 @@ dc() {
   fi
   APP_IMAGE="$PROJECT_NAME-backend" \
   AJNA_KIT_RUNTIME_ENV="$AJNA_LOCAL_DIR/kit/$app/runtime.env" \
+  AJNA_KIT_DEPLOY_ENV="$SCRIPT_DIR/.local/kit-deploy.env" \
   AJNA_KIT_RUNTIME_KEY="$runtime_key" \
   AJNA_KIT_DEPLOY_KEY="$deploy_key" \
   AJNA_LOCAL_CERTS="$certs" \
@@ -873,6 +908,7 @@ cmd_start() {
       ibex_inject_env   # points IBEX_API_URL at the local stack
       kit_setup         # the app's kit keys and env (token only: no key ever goes to the app)
       kit_runtime_env   # the kit's runtime env file (the scheduler's dispatch token) is there
+      local_login_env_check   # no login/user-admin brick settings in .env (the kit gives them)
     else
       info "IBEX_MODE=remote — using remote IbexDB from .env"
       ibex_restore_env  # ensure .env points at the remote dev cluster
@@ -1034,6 +1070,7 @@ cmd_db_setup() {
   # backend has only its runtime key.
   local provision_out
   [ -f "$AJNA_LOCAL_DIR/kit/$(kit_app)/deploy.pem" ] || { error "No deploy kit key: run ./dev.sh start first"; return 1; }
+  kit_deploy_env   # the login brick's settings for the deploy step (never the dispatch token)
   provision_out=$(dc run --rm --no-deps -T deploy \
     python -m ajna_cloud.provision_cli --handler src.app:lambda_handler \
       --tenant "$tenant" --action db_setup 2>/dev/null | tail -1 || true)
