@@ -520,8 +520,14 @@ kit_local() {
 }
 
 # The app name the kit keys belong to: APP_PREFIX (the SDK's kit proof issuer is kit:<APP_PREFIX>).
+# The app's REGISTRY id (the SDK's data_area.app_name rule: APP_NAME, else APP_PREFIX). The kit
+# identity, the install and the data area all use it, as the cockpit does in the cloud. APP_PREFIX
+# alone still names the app's groups and secrets.
 kit_app() {
-  _env_val APP_PREFIX "$BACKEND_ENV" | tr -d ' '
+  local app
+  app=$(_env_val APP_NAME "$BACKEND_ENV" | tr -d ' ')
+  [ -n "$app" ] || app=$(_env_val APP_PREFIX "$BACKEND_ENV" | tr -d ' ')
+  printf '%s\n' "$app"
 }
 
 # Export the local data service's admin key into THIS process only (the compose needs it; it is
@@ -883,11 +889,6 @@ cmd_start() {
   # marker, so subsequent restarts skip this.
   if [ "${_FIRST_START:-0}" = "1" ]; then
     info "First start (no db-setup marker) — running database setup ..."
-    # Wait for backend to be healthy before hitting setup
-    local retries=0
-    until curl -sf "http://localhost:$PORT_BACKEND/v1/health" &>/dev/null || [ $retries -ge 15 ]; do
-      sleep 1; retries=$((retries+1))
-    done
     # The containers are up either way; a failed setup is reported (and retried on the
     # next start, since no marker is written) instead of aborting `start` under set -e.
     if cmd_db_setup; then
@@ -975,8 +976,24 @@ cmd_build() {
   fi
 }
 
+# Wait until the backend answers GET /health (the app's own route). A restart returns before
+# local_start.sh has installed the SDK and the bricks, so a command run at once would use the
+# image's baked copies. Not healthy in time is an error, never a silent go-ahead.
+BACKEND_WAIT_S="${BACKEND_WAIT_S:-90}"
+wait_backend() {
+  local waited=0
+  until curl -sf "http://localhost:$PORT_BACKEND/health" &>/dev/null; do
+    if [ "$waited" -ge "$BACKEND_WAIT_S" ]; then
+      error "The backend is not healthy on http://localhost:$PORT_BACKEND/health after ${BACKEND_WAIT_S}s. Check: ./dev.sh logs backend"
+      return 1
+    fi
+    sleep 1; waited=$((waited+1))
+  done
+}
+
 cmd_db_setup() {
   load_ports
+  wait_backend || return 1
   local tenant
   tenant=$(_env_val TENANT_ID "$BACKEND_ENV" | tr -d ' ')
   if [ -z "$tenant" ]; then
@@ -993,7 +1010,9 @@ cmd_db_setup() {
   [ -n "$deploy_key" ] || { error "No deploy kit key: run ./dev.sh start first"; return 1; }
   provision_out=$(dc exec -T -e AJNA_KIT_ROLE=deploy -e AJNA_KIT_KEY_FILE="$deploy_key" backend \
     python -m ajna_cloud.provision_cli --handler src.app:lambda_handler \
-      --tenant "$tenant" --action db_setup 2>/dev/null | tail -1)
+      --tenant "$tenant" --action db_setup 2>/dev/null | tail -1 || true)
+  # `|| true`: the CLI exits 1 on a failed setup, and under pipefail the assignment would end
+  # dev.sh SILENTLY here. The answer line is printed and judged below instead.
   echo "  $provision_out"
 
   # Only mark setup done on a reported success: the marker suppresses the retry on every later
