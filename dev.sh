@@ -519,7 +519,6 @@ kit_local() {
     "$img" -m ajna_cloud.kit_local --dir /ajna-local "$@"
 }
 
-# The app name the kit keys belong to: APP_PREFIX (the SDK's kit proof issuer is kit:<APP_PREFIX>).
 # The app's REGISTRY id (the SDK's data_area.app_name rule: APP_NAME, else APP_PREFIX). The kit
 # identity, the install and the data area all use it, as the cockpit does in the cloud. APP_PREFIX
 # alone still names the app's groups and secrets.
@@ -537,20 +536,58 @@ kit_admin_key() {
   export IBEX_ADMIN_KEY
 }
 
-# Make and register the app's kit keys and install the app for the tenant, then write the app's
-# kit env lines into .env. The key file and the role are NOT written: the compose sets them per
-# service (the backend has only the runtime key, the one-shot deploy service only the deploy key).
+# Make and register the app's kit keys (its runtime and deploy identities; the cockpit installs
+# the app), then write the app's kit settings into .env. Only an ALLOW-LIST of names is written:
+# the key file and the role are set per service by the compose (the backend has only the runtime
+# key, the one-shot deploy service only the deploy key), and no data-service key ever reaches .env,
+# whatever kit_local prints.
+KIT_ENV_NAMES="AJNA_WORKLOAD_PROOF IBEX_CELL_ID APP_NAME"
 kit_setup() {
-  local app tenant line
-  app="$(kit_app)"; tenant=$(_env_val TENANT_ID "$BACKEND_ENV" | tr -d ' ')
-  [ -n "$app" ] && [ -n "$tenant" ] || { error "APP_PREFIX and TENANT_ID must be set in .env"; return 1; }
-  info "Kit tokens: registering $app's keys and installing it for tenant $tenant ..."
-  kit_local setup --app "$app" --tenant "$tenant" --api-url "$IBEX_CONTAINER_URL" \
-    || { error "kit_local setup failed (is the local data service running with this machine's admin key?)"; return 1; }
+  local app line
+  app="$(kit_app)"
+  [ -n "$app" ] || { error "APP_NAME (the app's registry id) must be set in .env"; return 1; }
+  # ONLY the kit identities. Installing the app into a tenant is the COCKPIT's tenant provision
+  # (app_install), as in the cloud: dev.sh never installs, so the cockpit stays the one installer.
+  info "Kit tokens: registering $app's runtime and deploy identities (the cockpit installs the app) ..."
+  kit_local identities --app "$app" --api-url "$IBEX_CONTAINER_URL" \
+    || { error "kit_local identities failed (is the local data service running with this machine's admin key?)"; return 1; }
+  # Read ALL of kit_local's output first and check every name; write only when none is refused,
+  # so a refused run leaves .env exactly as it was (no half-written settings).
+  local out name
+  out="$(kit_local env --app "$app")" || { error "kit_local env failed"; return 1; }
   while IFS= read -r line; do
-    case "${line%%=*}" in ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE) continue ;; esac
-    _set_env_kv "${line%%=*}" "${line#*=}"
-  done < <(kit_local env --app "$app")
+    name="${line%%=*}"
+    case "$name" in
+      *_KEY|*SECRET*|*TOKEN*)   # any key (the data service's admin or app key included)
+        error "kit_local printed $name: a key never goes into .env (refused; .env unchanged)"; return 1 ;;
+    esac
+  done <<< "$out"
+  while IFS= read -r line; do
+    name="${line%%=*}"
+    case "$name" in ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE) continue ;; esac   # per service (compose)
+    case " $KIT_ENV_NAMES " in
+      *" $name "*) _set_env_kv "$name" "${line#*=}" ;;
+      *) warn "kit_local printed $name, which is not a kit setting: not written to .env" ;;
+    esac
+  done <<< "$out"
+}
+
+# The app's runtime env from the local kit: the scheduler's dispatch token for the app's job
+# receiver, in the kit's own 0600 file (ajna-cloud-bricks local/ gen_local writes it). dev.sh never
+# reads or writes the token; it checks the file is there and owner-only, so a start never runs
+# without it (no fallback) and never with a file another user can read.
+kit_runtime_env() {
+  local file
+  file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  [ -f "$file" ] || { error "No $file: run the local stack's gen_local (ajna-cloud-bricks local/), which writes the app's scheduler token"; return 1; }
+  # The mode bits, portably: GNU stat first (-c %a; BSD stat has no -c and fails), then BSD
+  # (-f %Lp). Not the other order: GNU `stat -f` succeeds and prints file-SYSTEM data.
+  local mode
+  mode="$(stat -c %a "$file" 2>/dev/null)" || mode="$(stat -f %Lp "$file")"
+  case "$mode" in
+    600|400) ;;
+    *) error "$file must be owner-only (chmod 600): it holds the scheduler's dispatch token"; return 1 ;;
+  esac
 }
 
 # ── Current code ──────────────────────────────────────────────────────────────
@@ -676,6 +713,7 @@ dc() {
     [ -n "$app" ] && [ -f "$deploy_key" ] || deploy_key="$SCRIPT_DIR/.local/no-kit-key"
   fi
   APP_IMAGE="$PROJECT_NAME-backend" \
+  AJNA_KIT_RUNTIME_ENV="$AJNA_LOCAL_DIR/kit/$app/runtime.env" \
   AJNA_KIT_RUNTIME_KEY="$runtime_key" \
   AJNA_KIT_DEPLOY_KEY="$deploy_key" \
   AJNA_LOCAL_CERTS="$certs" \
@@ -834,6 +872,7 @@ cmd_start() {
       ibex_start        # auto-clones + boots the stack; refuses to go on without it
       ibex_inject_env   # points IBEX_API_URL at the local stack
       kit_setup         # the app's kit keys and env (token only: no key ever goes to the app)
+      kit_runtime_env   # the kit's runtime env file (the scheduler's dispatch token) is there
     else
       info "IBEX_MODE=remote — using remote IbexDB from .env"
       ibex_restore_env  # ensure .env points at the remote dev cluster

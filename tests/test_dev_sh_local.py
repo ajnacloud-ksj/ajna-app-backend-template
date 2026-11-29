@@ -5,6 +5,8 @@ The real dev.sh functions are extracted and run in bash, against throwaway git r
 where behaviour matters; the compose and local_start.sh are checked as text.
 """
 import re
+import json
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -391,4 +393,162 @@ def test_the_reloader_is_watchfiles_never_a_silent_statreload():
     assert check < text.index("exec python -m uvicorn")
     assert "exit 1" in text[check:text.index("exec python -m uvicorn")]
     assert "--reload --reload-delay 1.5 $reload_dirs" in text
+
+
+def test_kit_setup_registers_identities_and_never_installs():
+    """As in the cloud, installing an app into a tenant is the cockpit's tenant provision
+    (app_install). dev.sh registers only the app's kit identities."""
+    body = _function("kit_setup")
+    assert "kit_local identities --app" in body
+    assert "--tenant" not in body
+    text = DEV_SH.read_text(encoding="utf-8")
+    assert "PLATFORM_APP_INSTALL" not in text
+    assert "kit_local setup" not in text          # anywhere in dev.sh: setup also installs
+    assert "install the app" not in text.lower() or "the cockpit installs the app" in text.lower()
+
+
+def _kit_setup_with(tmp_path, env_output: str):
+    """Run the real kit_setup with a fake kit_local whose `env` prints ``env_output``."""
+    env_file = tmp_path / ".env"
+    env_file.write_text("APP_NAME=acme\n", encoding="utf-8")
+    fake = (f"kit_local() {{ case \"$1\" in identities) echo IDENTITIES;; "
+            f"env) printf '{env_output}';; esac; }}")
+    script = "\n".join([
+        "set -euo pipefail", 'info() { :; }', 'warn() { echo "WARN $*" >&2; }',
+        'error() { echo "ERROR $*" >&2; }', f'BACKEND_ENV="{env_file}"',
+        'IBEX_CONTAINER_URL=http://host.docker.internal:9000', fake,
+        _function("_env_val"), _function("_set_env_kv"), _function("kit_app"),
+        re.search(r"^KIT_ENV_NAMES=.*$", DEV_SH.read_text(encoding="utf-8"), re.M).group(0),
+        _function("kit_setup"),
+        'if kit_setup; then echo RC=0; else echo RC=1; fi',
+    ])
+    out = _bash(script, env={"PATH": "/usr/bin:/bin"})
+    return out, env_file.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_kit_setup_writes_only_the_kit_settings(tmp_path):
+    out, env = _kit_setup_with(tmp_path, "AJNA_WORKLOAD_PROOF=kit\\nAJNA_KIT_KEY_FILE=/x\\n"
+                                         "AJNA_KIT_ROLE=runtime\\nIBEX_CELL_ID=local:dev:local-1\\n"
+                                         "APP_NAME=acme\\nSOMETHING_ELSE=1\\n")
+    assert "RC=0" in out.stdout, out.stdout + out.stderr
+    assert "AJNA_WORKLOAD_PROOF=kit" in env and "IBEX_CELL_ID=local:dev:local-1" in env
+    assert "AJNA_KIT_KEY_FILE" not in env and "AJNA_KIT_ROLE" not in env
+    assert "SOMETHING_ELSE" not in env and "not a kit setting" in out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("key", ["IBEX_ADMIN_KEY", "IBEX_API_KEY", "AJNA_SCHEDULER_SECRET",
+                                 "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN", "SOME_TOKEN_VALUE"])
+def test_kit_setup_refuses_a_key_whatever_kit_local_prints(tmp_path, key):
+    """An ALLOWED line printed BEFORE the refused name is not written either: .env stays exactly
+    as it was (kit_setup checks every name before it writes)."""
+    out, env = _kit_setup_with(tmp_path, f"AJNA_WORKLOAD_PROOF=kit\\nIBEX_CELL_ID=c1\\n{key}=ibx_x1\\n")
+    assert "RC=1" in out.stdout and "never goes into .env" in out.stderr
+    assert env == "APP_NAME=acme\n", env              # unchanged: nothing half-written
+
+
+TOKEN = "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN"
+
+
+def test_the_scheduler_token_comes_only_from_the_kit_file_on_the_backend():
+    """The dispatch token reaches the backend ONLY through the kit's own 0600 file (env_file); the
+    compose interpolates only its PATH, never the token, and .env never holds it."""
+    backend, deploy = _service("backend"), _service("deploy")
+    assert "- path: ${AJNA_KIT_RUNTIME_ENV:?dev.sh sets AJNA_KIT_RUNTIME_ENV}" in backend
+    assert "required: false" in backend   # remote mode: no local kit, compose must not fail
+    assert "AJNA_KIT_RUNTIME_ENV" not in deploy                 # the deploy step runs no jobs
+    compose = COMPOSE.read_text(encoding="utf-8")
+    assert "${" + TOKEN not in compose and TOKEN + ":" not in compose
+    assert TOKEN not in DEV_SH.read_text(encoding="utf-8")      # dev.sh never reads or writes it
+    for name in (".env.example",):
+        path = ROOT / name
+        if path.exists():
+            assert TOKEN not in path.read_text(encoding="utf-8"), name
+    assert 'AJNA_KIT_RUNTIME_ENV="$AJNA_LOCAL_DIR/kit/$app/runtime.env"' in _function("dc")
+
+
+def _runtime_env_check(tmp_path, mode=None):
+    local = tmp_path / "local"
+    (local / "kit" / "acme").mkdir(parents=True)
+    if mode is not None:
+        f = local / "kit" / "acme" / "runtime.env"
+        f.write_text("X=1\n", encoding="utf-8")
+        f.chmod(mode)
+    script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
+                        f'AJNA_LOCAL_DIR="{local}"', "kit_app() { echo acme; }",
+                        _function("kit_runtime_env"),
+                        "if kit_runtime_env; then echo RC=0; else echo RC=1; fi"])
+    return _bash(script, env={"PATH": "/usr/bin:/bin"})
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_a_start_without_the_kit_runtime_env_is_refused(tmp_path):
+    out = _runtime_env_check(tmp_path)
+    assert "RC=1" in out.stdout and "gen_local" in out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("mode, rc", [(0o600, "RC=0"), (0o400, "RC=0"), (0o644, "RC=1")])
+def test_the_kit_runtime_env_must_be_owner_only(tmp_path, mode, rc):
+    out = _runtime_env_check(tmp_path, mode)
+    assert rc in out.stdout, out.stdout + out.stderr
+
+
+def test_start_checks_the_kit_runtime_env_after_the_kit_setup():
+    text = DEV_SH.read_text(encoding="utf-8")
+    assert text.index("      kit_setup ") < text.index("      kit_runtime_env ")
+
+
+DOCKER = shutil.which("docker") or ""
+
+
+def _compose_config(tmp_path, runtime_env: Path):
+    """`docker compose config` of the real compose with dev.sh's variables, or None when no
+    docker compose is available."""
+    if not DOCKER or subprocess.run([DOCKER, "compose", "version"], capture_output=True).returncode:
+        return None
+    key = tmp_path / "k.pem"
+    key.write_text("k", encoding="utf-8")
+    # The compose in its own folder with an (empty) app .env, as a developer checkout has.
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "docker-compose.local.yml").write_text(COMPOSE.read_text(encoding="utf-8"),
+                                                      encoding="utf-8")
+    (project / ".env").write_text("", encoding="utf-8")
+    # The real HOME: the compose plugin lives under ~/.docker/cli-plugins.
+    env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "HOME": os.environ.get("HOME", ""),
+           "APP_IMAGE": "acme-backend", "AJNA_KIT_RUNTIME_ENV": str(runtime_env),
+           "AJNA_KIT_RUNTIME_KEY": str(key), "AJNA_KIT_DEPLOY_KEY": str(key),
+           "AJNA_LOCAL_CERTS": str(tmp_path), "AJNA_SDK_PATH": str(tmp_path),
+           "AJNA_BRICKS_PATH": str(tmp_path)}
+    return subprocess.run([DOCKER, "compose", "-p", "acme", "-f",
+                           str(project / "docker-compose.local.yml"), "--env-file", os.devnull,
+                           "config", "--format", "json"], capture_output=True, text=True,
+                          env=env, timeout=60, cwd=str(project))
+
+
+def test_compose_does_not_fail_when_the_kit_runtime_env_is_absent(tmp_path):
+    """IBEX_MODE=remote: no local kit, so the runtime env file does not exist; compose must still
+    load (dev.sh refuses a LOCAL start without it, test_a_start_without_the_kit_runtime_env_...)."""
+    out = _compose_config(tmp_path, tmp_path / "missing" / "runtime.env")
+    if out is None:
+        pytest.skip("needs docker compose")
+    assert out.returncode == 0, out.stderr[-400:]
+    backend = json.loads(out.stdout)["services"]["backend"]
+    assert "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN" not in (backend.get("environment") or {})
+
+
+def test_compose_takes_the_token_from_the_kit_file_when_present(tmp_path):
+    runtime_env = tmp_path / "runtime.env"
+    runtime_env.write_text("AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN=secret_ref:scheduler_dispatch_token\n",
+                           encoding="utf-8")
+    out = _compose_config(tmp_path, runtime_env)
+    if out is None:
+        pytest.skip("needs docker compose")
+    assert out.returncode == 0, out.stderr[-400:]
+    services = json.loads(out.stdout)["services"]
+    assert services["backend"]["environment"]["AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN"] == \
+        "secret_ref:scheduler_dispatch_token"
+    assert "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN" not in (services.get("deploy", {}).get("environment") or {})
 
