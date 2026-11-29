@@ -381,3 +381,14 @@ def test_dev_sh_never_edits_the_ui_repos_env():
     assert "ui_sync_api_url" not in text
     assert 'VITE_API_URL=' not in text
 
+
+def test_the_reloader_is_watchfiles_never_a_silent_statreload():
+    """StatReload (uvicorn's fallback without watchfiles) polls every watched file over the bind
+    mounts: ~25% of a core per idle backend. local_start.sh stops when watchfiles is missing,
+    and the uvicorn line sets the check interval."""
+    text = LOCAL_START.read_text(encoding="utf-8")
+    check = text.index('python -c "import watchfiles"')
+    assert check < text.index("exec python -m uvicorn")
+    assert "exit 1" in text[check:text.index("exec python -m uvicorn")]
+    assert "--reload --reload-delay 1.5 $reload_dirs" in text
+

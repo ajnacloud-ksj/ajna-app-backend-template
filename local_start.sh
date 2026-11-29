@@ -57,5 +57,15 @@ PY
 if [ "$#" -gt 0 ]; then
   exec "$@"
 fi
+# The reloader must be WatchFiles (event-based). Without the watchfiles package uvicorn falls back,
+# silently, to StatReload, which stats every watched .py file every 0.25 s over the macOS bind
+# mounts: ~25% of a core per idle backend, enough with a few apps to slow the shared local stack.
+# So a missing watchfiles stops the start: the image's `dev` stage installs it (Dockerfile).
+if ! python -c "import watchfiles" 2>/dev/null; then
+  echo "watchfiles is not installed: build the image's dev stage (the Dockerfile's 'FROM base AS dev' installs watchfiles==1.3.0)" >&2
+  exit 1
+fi
+
+# --reload-delay 1.5: the reloader's check interval (a change still reloads within 1.5 s).
 # shellcheck disable=SC2086  # reload_dirs is a list of flags
-exec python -m uvicorn local_dev:app --host 0.0.0.0 --port 8000 --reload $reload_dirs
+exec python -m uvicorn local_dev:app --host 0.0.0.0 --port 8000 --reload --reload-delay 1.5 $reload_dirs
