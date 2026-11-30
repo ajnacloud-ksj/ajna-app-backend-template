@@ -1142,7 +1142,9 @@ cmd_reset_db() {
   local removed=0 v held="" holders vols
   # Every volume of the data service's compose project (minio, catalog, DynamoDB, the KEK; the
   # KEK is made again by kek-init at start), by label, so a new volume is never missed.
-  vols="$(docker volume ls -q --filter "label=com.docker.compose.project=ibex-db-local" 2>/dev/null || true)"
+  # A failed listing is an error, never "already clean".
+  vols="$(docker volume ls -q --filter "label=com.docker.compose.project=ibex-db-local")" \
+    || { error "reset-db: could not list the local IbexDB volumes (is Docker up?); nothing was removed"; return 1; }
   # A container of ANOTHER project can mount one of these volumes (the local kit's scheduler
   # mounts ibex_kek): Docker then refuses the removal. Name every holder BEFORE anything is
   # removed, so a reset is all or nothing (never a partial wipe that calls itself complete).

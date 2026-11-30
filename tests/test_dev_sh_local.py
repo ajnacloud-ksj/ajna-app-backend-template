@@ -694,7 +694,8 @@ def test_compose_gives_the_deploy_service_the_login_settings_only(tmp_path):
 # (PLATFORM_BOOTSTRAP), then the apps. `reset-db --data-only` does the first step and stops: no
 # kit identities, no app container, no db-setup before the bootstrap.
 
-def _reset_db(tmp_path, arg="", volumes=("ibex-db-local_minio_data",), holders=None):
+def _reset_db(tmp_path, arg="", volumes=("ibex-db-local_minio_data",), holders=None,
+              list_fails=False):
     """cmd_reset_db with stubs. ``ibex_start`` READS $PORT_BACKEND under `set -u`, as the real
     one does (its port-squat check), so a path that skips load_ports fails here as it failed in
     the reset window. ``holders`` maps a volume to the container names that still hold it."""
@@ -707,11 +708,13 @@ def _reset_db(tmp_path, arg="", volumes=("ibex-db-local_minio_data",), holders=N
     stubs.append(f'ibex_start() {{ : "$PORT_BACKEND"; echo ibex_start >> "{log}"; }}')
     cases = "".join(f'      *"volume={v}"*) printf "%s\\n" {" ".join(h)} ;;\n'
                     for v, h in holders.items())
+    ls_line = ('    "volume ls") return 1 ;;\n' if list_fails else
+               f'    "volume ls") printf "%s\\n" {" ".join(volumes)} ;;\n')
     docker = (
         "docker() {\n"
         f'  echo "docker $*" >> "{log}"\n'
         '  case "$1 $2" in\n'
-        f'    "volume ls") printf "%s\\n" {" ".join(volumes)} ;;\n'
+        + ls_line +
         '    "ps -a") case "$*" in\n'
         f"{cases}"
         "      esac ;;\n"
@@ -780,3 +783,10 @@ def test_every_volume_is_removed_when_none_is_held(tmp_path):
     out, calls, removed = _reset_db(tmp_path, "--data-only", volumes=vols)
     assert "RC=0" in out.stdout, out.stderr
     assert removed == list(vols)
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_a_failed_volume_listing_stops_the_reset_never_already_clean(tmp_path):
+    out, calls, removed = _reset_db(tmp_path, "--data-only", list_fails=True)
+    assert "RC=1" in out.stdout and "could not list" in out.stderr
+    assert removed == [] and "ibex_start" not in calls
