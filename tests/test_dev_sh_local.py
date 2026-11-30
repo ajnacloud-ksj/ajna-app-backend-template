@@ -790,3 +790,58 @@ def test_a_failed_volume_listing_stops_the_reset_never_already_clean(tmp_path):
     out, calls, removed = _reset_db(tmp_path, "--data-only", list_fails=True)
     assert "RC=1" in out.stdout and "could not list" in out.stderr
     assert removed == [] and "ibex_start" not in calls
+
+
+# ── ibex_start: the bucket step's exit code and no swallowed `up` (platform-5d, #541) ──────────
+# minio-init is a one-shot that now EXITS NON-ZERO when a bucket command fails; `compose up -d`
+# does not report a one-shot's exit code, so the start waits for it (`compose wait`, whose own
+# status IS the service's exit code) and stops on a non-zero one. The data service's health
+# alone would otherwise pass a start whose buckets were never made.
+
+def _ibex_start(tmp_path, init_code=0, squatter=""):
+    log, up = tmp_path / "calls.log", tmp_path / "up.marker"
+    script = "\n".join([
+        "set -euo pipefail",
+        'info() { :; }', 'warn() { echo "WARN $*" >&2; }', 'error() { echo "ERROR $*" >&2; }',
+        "sleep() { :; }", "ibex_clone_if_missing() { :; }", "ibex_available() { return 0; }",
+        'IBEX_LOCAL_URL="http://localhost:9000"; PORT_BACKEND=8000; PORT_UI=5173',
+        # healthy only after `up` ran (a fresh start, not the reuse shortcut)
+        f'curl() {{ [ -f "{up}" ]; }}',
+        f'docker() {{ echo "docker $*" >> "{log}";'
+        f' case "$1" in ps) [ -n "{squatter}" ] && echo "{squatter} 0.0.0.0:8000->8000/tcp"; ;; esac; return 0; }}',
+        f'dc_ibex() {{ echo "dc_ibex $*" >> "{log}";'
+        f' case "$1" in up) : > "{up}" ;;'
+        f' wait) echo "container x exited with status code {init_code}"; return {init_code} ;; esac; }}',
+        _function("ibex_start"),
+        'if ( ibex_start ); then echo RC=0; else echo RC=1; fi',
+    ])
+    out = _bash(script, env={"PATH": "/usr/bin:/bin"})
+    calls = log.read_text().splitlines() if log.exists() else []
+    return out, calls
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_the_start_waits_for_the_bucket_step_and_passes_on_exit_0(tmp_path):
+    out, calls = _ibex_start(tmp_path, init_code=0)
+    assert "RC=0" in out.stdout, out.stderr
+    ups = [c for c in calls if c.startswith("dc_ibex up")]
+    assert len(ups) == 1 and "minio-init" in ups[0]
+    assert "dc_ibex wait minio-init" in calls
+    assert calls.index(ups[0]) < calls.index("dc_ibex wait minio-init")
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_a_failed_bucket_step_stops_the_start_with_its_exit_code(tmp_path):
+    out, calls = _ibex_start(tmp_path, init_code=5)
+    assert "RC=1" in out.stdout
+    assert "minio-init" in out.stderr and "5" in out.stderr, out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_an_evicted_squatter_is_recreated_by_the_one_checked_up_never_a_swallowed_one(tmp_path):
+    out, calls = _ibex_start(tmp_path, squatter="ibex-local-dynamodb")
+    assert "RC=0" in out.stdout, out.stderr
+    assert any(c.startswith("docker rm -f") and "ibex-local-dynamodb" in c for c in calls)
+    assert len([c for c in calls if c.startswith("dc_ibex up")]) == 1
+    assert ">/dev/null 2>&1 || true" not in [l for l in _function("ibex_start").splitlines()
+                                             if "dc_ibex up" in l][0]
