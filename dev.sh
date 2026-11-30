@@ -650,10 +650,18 @@ kit_deploy_env() {
 # them (AUTH_MODE, AJNA_LOGIN_*, AJNA_USER_ADMIN_*, COGNITO_*, COCKPIT_SSO_*) would point a local app at another
 # provider (cloud Cognito) or conflict with the kit's choice, so a local start refuses it.
 local_login_env_check() {
-  local found
-  found="$(grep -E '^[[:space:]]*(export[[:space:]]+)?(AUTH_MODE|AJNA_LOGIN_[A-Z0-9_]*|AJNA_USER_ADMIN_[A-Z0-9_]*|COGNITO_[A-Z0-9_]*|COCKPIT_SSO_[A-Z0-9_]*)[[:space:]]*=' "$BACKEND_ENV" 2>/dev/null \
-            | sed -E 's/^[[:space:]]*(export[[:space:]]+)?([A-Z0-9_]+).*/\2/' | sort -u | tr '\n' ' ')"
-  if [ -n "$found" ]; then
+  local lines rc=0 found
+  # grep's exit 1 means "no such line" (the intended, clean case) and passes; 2 or more means the
+  # .env could not be read, an error. Under `set -euo pipefail` a grep inside a pipeline in an
+  # assignment would end dev.sh SILENTLY on the clean case (the reset window's step 3).
+  lines="$(grep -E '^[[:space:]]*(export[[:space:]]+)?(AUTH_MODE|AJNA_LOGIN_[A-Z0-9_]*|AJNA_USER_ADMIN_[A-Z0-9_]*|COGNITO_[A-Z0-9_]*|COCKPIT_SSO_[A-Z0-9_]*)[[:space:]]*=' "$BACKEND_ENV")" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    error "Could not read $BACKEND_ENV to check its login settings"
+    return 1
+  fi
+  found="$(printf '%s\n' "$lines" | sed -E 's/^[[:space:]]*(export[[:space:]]+)?([A-Z0-9_]+).*/\2/' | sort -u | tr '\n' ' ')"
+  found="${found# }"
+  if [ -n "${found// /}" ]; then
     error "$BACKEND_ENV sets ${found% }: locally the login and user-admin bricks come from the local kit (Keycloak), never from .env. Remove those lines."
     return 1
   fi

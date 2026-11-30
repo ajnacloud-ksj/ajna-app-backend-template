@@ -270,7 +270,7 @@ def _deploy_script(tmp_path, checkout, curl_rc=0, http="202"):
         f'curl() {{ printf "%s\\n" "$*" >> "{calls}"; for a in "$@"; do case "$a" in @*) cat "${{a#@}}" >> "{calls}.hdr";; esac; done; '
         f'printf \'{{"ok":true}}\\n{http}\'; return {curl_rc}; }}',
         _function("cmd_deploy"),
-        'if cmd_deploy; then echo "RC=0"; else echo "RC=$?"; fi',
+        'cmd_deploy', 'echo "RC=0"',
     ])
 
 
@@ -283,7 +283,7 @@ def test_deploy_refuses_a_dirty_tree_and_calls_nothing(tmp_path):
     (checkout / "a.txt").write_text("changed", encoding="utf-8")
     calls, script = _deploy_script(tmp_path, checkout)
     out = _bash(script, env={"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(tmp_path)})
-    assert "RC=1" in out.stdout and "COMMITTED code" in out.stderr and "a.txt" in out.stderr
+    assert "RC=0" not in out.stdout and "COMMITTED code" in out.stderr and "a.txt" in out.stderr
     assert not calls.exists()
 
 
@@ -296,7 +296,9 @@ def test_deploy_posts_the_app_with_the_token_in_a_header_file_never_an_argument(
     _git("add", "a.txt", cwd=checkout); _git("commit", "-qm", "c", cwd=checkout)
     calls, script = _deploy_script(tmp_path, checkout, http=http)
     out = _bash(script, env={"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(tmp_path)})
-    assert rc in out.stdout, out.stdout + out.stderr
+    # a failure stops the script (as dev.sh does): no RC=0 and a non-zero exit
+    assert (("RC=0" in out.stdout) == (rc == "RC=0")) and ((out.returncode == 0) == (rc == "RC=0")), \
+        out.stdout + out.stderr
     args = calls.read_text(encoding="utf-8")
     assert "http://127.0.0.1:8700/v1/deploy" in args and '{"app":"acme","env":"dev"}' in args
     assert "TOKEN-SHOULD-NOT-SHOW" not in args + out.stdout + out.stderr
@@ -420,7 +422,7 @@ def _kit_setup_with(tmp_path, env_output: str):
         _function("_env_val"), _function("_set_env_kv"), _function("kit_app"),
         re.search(r"^KIT_ENV_NAMES=.*$", DEV_SH.read_text(encoding="utf-8"), re.M).group(0),
         _function("kit_setup"),
-        'if kit_setup; then echo RC=0; else echo RC=1; fi',
+        'kit_setup', 'echo RC=0',
     ])
     out = _bash(script, env={"PATH": "/usr/bin:/bin"})
     return out, env_file.read_text(encoding="utf-8")
@@ -444,7 +446,7 @@ def test_kit_setup_refuses_a_key_whatever_kit_local_prints(tmp_path, key):
     """An ALLOWED line printed BEFORE the refused name is not written either: .env stays exactly
     as it was (kit_setup checks every name before it writes)."""
     out, env = _kit_setup_with(tmp_path, f"AJNA_WORKLOAD_PROOF=kit\\nIBEX_CELL_ID=c1\\n{key}=ibx_x1\\n")
-    assert "RC=1" in out.stdout and "never goes into .env" in out.stderr
+    assert "RC=0" not in out.stdout and "never goes into .env" in out.stderr
     assert env == "APP_NAME=acme\n", env              # unchanged: nothing half-written
 
 
@@ -478,21 +480,22 @@ def _runtime_env_check(tmp_path, mode=None):
     script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
                         f'AJNA_LOCAL_DIR="{local}"', "kit_app() { echo acme; }",
                         _function("kit_runtime_env"),
-                        "if kit_runtime_env; then echo RC=0; else echo RC=1; fi"])
+                        "kit_runtime_env", "echo RC=0"])
     return _bash(script, env={"PATH": "/usr/bin:/bin"})
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")
 def test_a_start_without_the_kit_runtime_env_is_refused(tmp_path):
     out = _runtime_env_check(tmp_path)
-    assert "RC=1" in out.stdout and "gen_local" in out.stderr
+    assert "RC=0" not in out.stdout and "gen_local" in out.stderr
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")
 @pytest.mark.parametrize("mode, rc", [(0o600, "RC=0"), (0o400, "RC=0"), (0o644, "RC=1")])
 def test_the_kit_runtime_env_must_be_owner_only(tmp_path, mode, rc):
     out = _runtime_env_check(tmp_path, mode)
-    assert rc in out.stdout, out.stdout + out.stderr
+    assert (("RC=0" in out.stdout) == (rc == "RC=0")) and ((out.returncode == 0) == (rc == "RC=0")), \
+        out.stdout + out.stderr
 
 
 def test_start_checks_the_kit_runtime_env_after_the_kit_setup():
@@ -565,12 +568,18 @@ def test_env_example_has_no_login_or_cognito_settings():
     assert not LOGIN_NAMES.search(text), LOGIN_NAMES.findall(text)
 
 
-def _login_check(tmp_path, env_text: str):
+def _login_check(tmp_path, env_text=None):
+    """The REAL check, called as dev.sh calls it: a PLAIN command under `set -euo pipefail`
+    (inside an `if`, bash switches `set -e` off, which hid a silent exit on a clean .env).
+    ``env_text`` None: the .env cannot be read."""
     env = tmp_path / ".env"
-    env.write_text(env_text, encoding="utf-8")
+    if env_text is None:
+        env.mkdir()                     # a directory: grep cannot read it (exit 2)
+    else:
+        env.write_text(env_text, encoding="utf-8")
     script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
                         f'BACKEND_ENV="{env}"', _function("local_login_env_check"),
-                        "if local_login_env_check; then echo RC=0; else echo RC=1; fi"])
+                        "local_login_env_check", "echo RC=0"])
     return _bash(script, env={"PATH": "/usr/bin:/bin"})
 
 
@@ -581,13 +590,23 @@ def _login_check(tmp_path, env_text: str):
                                   "COCKPIT_SSO_ISSUER=https://cockpit.localtest.me"])
 def test_a_local_start_refuses_login_settings_in_env(tmp_path, line):
     out = _login_check(tmp_path, f"APP_NAME=acme\n{line}\nTENANT_ID=t\n")
-    assert "RC=1" in out.stdout and "from the local kit" in out.stderr, out.stdout + out.stderr
+    assert out.returncode != 0 and "RC=0" not in out.stdout
+    assert "from the local kit" in out.stderr, out.stdout + out.stderr
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")
 def test_a_local_start_takes_an_env_without_login_settings(tmp_path):
     out = _login_check(tmp_path, "APP_NAME=acme\n# COGNITO_USER_POOL_ID=x (a comment)\nTENANT_ID=t\n")
-    assert "RC=0" in out.stdout, out.stdout + out.stderr
+    # The reset window's step 3: a CLEAN .env ended dev.sh with no message (grep's "no match"
+    # exit 1 failed the assignment under pipefail).
+    assert "RC=0" in out.stdout and out.returncode == 0, out.stdout + out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_an_unreadable_env_is_an_error_never_a_pass(tmp_path):
+    out = _login_check(tmp_path, None)
+    assert out.returncode != 0 and "RC=0" not in out.stdout
+    assert "could not read" in out.stderr.lower(), out.stdout + out.stderr
 
 
 def test_start_checks_the_login_settings_in_local_mode():
@@ -626,7 +645,7 @@ def _kit_deploy_env(tmp_path, runtime_env=KIT_RUNTIME_ENV):
     script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
                         f'AJNA_LOCAL_DIR="{local}"', f'SCRIPT_DIR="{root}"',
                         "kit_app() { echo acme; }", _function("kit_deploy_env"),
-                        "if kit_deploy_env; then echo RC=0; else echo RC=1; fi"])
+                        "kit_deploy_env", "echo RC=0"])
     out = _bash(script, env={"PATH": "/usr/bin:/bin"})
     return out, root / ".local" / "kit-deploy.env"
 
@@ -725,7 +744,7 @@ def _reset_db(tmp_path, arg="", volumes=("ibex-db-local_minio_data",), holders=N
                         'error() { echo "ERROR $*" >&2; }', docker,
                         f'SETUP_MARKER="{tmp_path}/.db_setup_done"', *stubs,
                         _function("cmd_reset_db"),
-                        f'if cmd_reset_db {arg}; then echo RC=0; else echo RC=1; fi'])
+                        f'cmd_reset_db {arg}', 'echo RC=0'])
     out = _bash(script, env={"PATH": "/usr/bin:/bin"})
     lines = log.read_text().splitlines() if log.exists() else []
     calls = [line for line in lines if not line.startswith("docker ")]
@@ -753,7 +772,7 @@ def test_reset_db_without_a_flag_still_restarts_the_app(tmp_path):
 @pytest.mark.skipif(not BASH, reason="needs bash")
 def test_reset_db_refuses_an_unknown_flag_before_it_wipes(tmp_path):
     out, calls, _ = _reset_db(tmp_path, "--everything")
-    assert "RC=1" in out.stdout and "--everything" in out.stderr
+    assert "RC=0" not in out.stdout and "--everything" in out.stderr
     assert calls == []        # nothing stopped, nothing wiped
 
 
@@ -769,7 +788,7 @@ def test_a_volume_still_held_by_a_container_stops_the_reset_before_anything_is_r
     vols = ("ibex-db-local_minio_data", "ibex-db-local_ibex_kek")
     out, calls, removed = _reset_db(tmp_path, "--data-only", volumes=vols,
                                     holders={"ibex-db-local_ibex_kek": ["ajna-local-scheduler-1"]})
-    assert "RC=1" in out.stdout
+    assert "RC=0" not in out.stdout
     assert "ibex-db-local_ibex_kek" in out.stderr and "ajna-local-scheduler-1" in out.stderr
     assert "docker rm" in out.stderr                  # the exact way to free it
     assert removed == []                              # nothing wiped
@@ -788,7 +807,7 @@ def test_every_volume_is_removed_when_none_is_held(tmp_path):
 @pytest.mark.skipif(not BASH, reason="needs bash")
 def test_a_failed_volume_listing_stops_the_reset_never_already_clean(tmp_path):
     out, calls, removed = _reset_db(tmp_path, "--data-only", list_fails=True)
-    assert "RC=1" in out.stdout and "could not list" in out.stderr
+    assert "RC=0" not in out.stdout and "could not list" in out.stderr
     assert removed == [] and "ibex_start" not in calls
 
 
@@ -836,7 +855,7 @@ def _ibex_start(tmp_path, init_code=0, squatter="", no_init=0, containers=None,
         f' ps) [ "{no_init}" = 1 ] || echo {ids} ;;'
         f' wait) echo "no containers for project"; return 1 ;; esac; }}',
         _function("ibex_start"),
-        'if ( ibex_start ); then echo RC=0; else echo RC=1; fi',
+        'ibex_start', 'echo RC=0',
     ])
     out = _bash(script, env={"PATH": "/usr/bin:/bin"})
     calls = log.read_text().splitlines() if log.exists() else []
@@ -858,7 +877,7 @@ def test_the_start_waits_for_the_bucket_step_and_passes_on_exit_0(tmp_path):
 @pytest.mark.skipif(not BASH, reason="needs bash")
 def test_a_failed_bucket_step_stops_the_start_with_its_exit_code(tmp_path):
     out, calls = _ibex_start(tmp_path, init_code=5)
-    assert "RC=1" in out.stdout
+    assert "RC=0" not in out.stdout
     assert "minio-init" in out.stderr and "5" in out.stderr, out.stderr
 
 
@@ -875,7 +894,7 @@ def test_an_evicted_squatter_is_recreated_by_the_one_checked_up_never_a_swallowe
 @pytest.mark.skipif(not BASH, reason="needs bash")
 def test_no_bucket_step_container_after_up_stops_the_start(tmp_path):
     out, calls = _ibex_start(tmp_path, no_init=1)
-    assert "RC=1" in out.stdout and "no bucket step" in out.stderr
+    assert "RC=0" not in out.stdout and "no bucket step" in out.stderr
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")
@@ -883,7 +902,7 @@ def test_only_the_newest_bucket_step_container_counts(tmp_path):
     """An older exited one-shot (exit 0) is still listed; the NEWEST one failed: a FAIL."""
     out, calls = _ibex_start(tmp_path, containers=[("cid-old", "2026-11-29T10:00:00Z", 0),
                                                    ("cid-new", "2026-11-30T04:27:00Z", 7)])
-    assert "RC=1" in out.stdout and "exited 7" in out.stderr, out.stderr
+    assert "RC=0" not in out.stdout and "exited 7" in out.stderr, out.stderr
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")
@@ -895,4 +914,4 @@ def test_the_bucket_step_is_waited_for_until_it_exits(tmp_path):
 @pytest.mark.skipif(not BASH, reason="needs bash")
 def test_a_bucket_step_that_never_finishes_stops_at_the_bound(tmp_path):
     out, calls = _ibex_start(tmp_path, states=("running",), wait_s=3)
-    assert "RC=1" in out.stdout and "did not finish in 3s" in out.stderr, out.stderr
+    assert "RC=0" not in out.stdout and "did not finish in 3s" in out.stderr, out.stderr

@@ -67,7 +67,7 @@ def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_PREFIX=ac
         # plain: called as dev.sh calls it (a plain command, so `set -e` is live inside it; an
         # `if` would switch it off); the process exit code is then the result.
         'cmd_db_setup; echo "RC=0"' if plain else
-        'if cmd_db_setup; then echo "RC=0"; else echo "RC=$?"; fi',
+        'cmd_db_setup', 'echo "RC=0"',
     ])
     out = subprocess.run([str(BASH), "-c", script], capture_output=True, text=True, timeout=30,
                          env={"PATH": str(_bin(tmp_path)), "HOME": str(tmp_path)})
@@ -94,21 +94,21 @@ def test_success_runs_the_provision_cli_in_the_one_shot_deploy_service(tmp_path)
 ])
 def test_a_failed_setup_is_loud_and_leaves_no_marker(tmp_path, answer):
     out, marker, _ = _run(tmp_path, answer)
-    assert "RC=1" in out.stdout, out.stdout + out.stderr
+    assert "RC=0" not in out.stdout, out.stdout + out.stderr
     assert "db-setup did not report success" in out.stderr
     assert not marker.exists()
 
 
 def test_no_deploy_key_is_an_error_and_runs_nothing(tmp_path):
     out, marker, calls = _run(tmp_path, OK, deploy_key=False)
-    assert "RC=1" in out.stdout, out.stdout + out.stderr
+    assert "RC=0" not in out.stdout, out.stdout + out.stderr
     assert "No deploy kit key" in out.stderr
     assert calls == [] and not marker.exists()
 
 
 def test_a_missing_tenant_is_named_and_runs_nothing(tmp_path):
     out, marker, calls = _run(tmp_path, OK, env_lines="APP_PREFIX=acme-app\n")
-    assert "RC=1" in out.stdout, out.stdout + out.stderr
+    assert "RC=0" not in out.stdout, out.stdout + out.stderr
     assert "TENANT_ID not set" in out.stdout
     assert calls == [] and not marker.exists()
 
@@ -149,7 +149,7 @@ def test_db_setup_waits_for_the_backend_and_an_unhealthy_one_is_an_error(tmp_pat
     """A restart returns before local_start.sh has installed the SDK and the bricks; db-setup
     must wait for GET /health, and a backend that never answers stops it (no CLI call)."""
     out, marker, calls = _run(tmp_path, OK, healthy=False)
-    assert "RC=1" in out.stdout, out.stdout + out.stderr
+    assert "RC=0" not in out.stdout, out.stdout + out.stderr
     assert "not healthy on http://localhost:8000/health after 2s" in out.stderr
     assert calls == [] and not marker.exists()
 
