@@ -611,6 +611,28 @@ kit_setup() {
 # receiver, in the kit's own 0600 file (ajna-cloud-bricks local/ gen_local writes it). dev.sh never
 # reads or writes the token; it checks the file is there and owner-only, so a start never runs
 # without it (no fallback) and never with a file another user can read.
+# A SHA-256 of stdin, hex only (GNU sha256sum, or macOS shasum).
+_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi
+}
+
+# What the app backend runs against, as one hash: the local data service's container id and the
+# kit's runtime key and runtime env (its identity and scheduler token). When it differs from the
+# last start's, start recreates the backend: a reset or recreated data service, or a new key after
+# a re-seed, must never meet an old container that still caches a token or an install from
+# before. Only the hash is printed or stored, never a key. An unreadable input is an error.
+backend_runtime_fingerprint() {
+  local app data_id key env_file
+  app="$(kit_app)"
+  data_id="$(docker inspect -f '{{.Id}}' ibex-local-fastapi)" \
+    || { error "Could not read the local data service's container id (ibex-local-fastapi)"; return 1; }
+  [ -n "$data_id" ] || { error "The local data service (ibex-local-fastapi) has no container id"; return 1; }
+  key="$AJNA_LOCAL_DIR/kit/$app/runtime.pem"; env_file="$AJNA_LOCAL_DIR/kit/$app/runtime.env"
+  [ -r "$key" ] && [ -r "$env_file" ] \
+    || { error "Could not read the kit's runtime key or runtime env for $app"; return 1; }
+  { printf '%s\n' "$data_id"; _sha256 < "$key"; _sha256 < "$env_file"; } | _sha256
+}
+
 kit_runtime_env() {
   local file
   file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
@@ -952,6 +974,7 @@ cmd_start() {
       kit_setup         # the app's kit keys and env (token only: no key ever goes to the app)
       kit_runtime_env   # the kit's runtime env file (the scheduler's dispatch token) is there
       local_login_env_check   # no login/user-admin brick settings in .env (the kit gives them)
+      BACKEND_FP="$(backend_runtime_fingerprint)"   # what the backend runs against (see there)
     else
       info "IBEX_MODE=remote — using remote IbexDB from .env"
       ibex_restore_env  # ensure .env points at the remote dev cluster
@@ -965,12 +988,25 @@ cmd_start() {
 
   # Force-recreate so the backend picks up an .env that ibex_inject/restore just changed
   # (Docker Compose does NOT recreate a running container when only env_file contents change).
-  local recreate=""
+  local recreate="" old_fp=""
+  local BACKEND_FP_FILE="$SCRIPT_DIR/.local/backend-runtime.fp"
   [ "${IBEX_ENV_CHANGED:-0}" = "1" ] && { recreate="--force-recreate"; info "IbexDB env changed — recreating backend to apply it"; }
+  if [ -n "${BACKEND_FP:-}" ]; then
+    [ -f "$BACKEND_FP_FILE" ] && old_fp="$(cat "$BACKEND_FP_FILE")"
+    if [ "$old_fp" != "$BACKEND_FP" ]; then
+      recreate="--force-recreate"
+      info "The data service or the kit's runtime identity changed — recreating the backend"
+    fi
+  fi
   if [ -n "$svc" ]; then
     dc up -d --build $recreate "$svc"
   else
     dc up -d --build $recreate
+  fi
+  # Recorded only after a successful up: a failed start recreates again next time.
+  if [ -n "${BACKEND_FP:-}" ]; then
+    mkdir -p "$SCRIPT_DIR/.local"
+    ( umask 077; printf '%s\n' "$BACKEND_FP" > "$BACKEND_FP_FILE" )
   fi
 
   echo ""
