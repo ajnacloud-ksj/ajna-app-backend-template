@@ -518,13 +518,19 @@ ibex_start() {
 
 ibex_stop() {
   info "Stopping IbexDB local stack ..."
-  ibex_available && dc_ibex down --remove-orphans 2>/dev/null || true
-  # Belt-and-suspenders: remove any ibex-local-* containers even if they were started
-  # outside this compose project (fixed container_names otherwise linger and block the
-  # next start). This is what makes `stop` then `start --local` switch cleanly.
-  local stale
-  stale=$(docker ps -aq --filter "name=ibex-local-" 2>/dev/null || true)
-  [ -n "$stale" ] && docker rm -f $stale >/dev/null 2>&1 || true
+  # Every container of the data service's compose project, by its label (the one-shots
+  # kek-init and minio-init included), and any ibex-local-* container started outside it.
+  # Not `compose down`: it must interpolate the stack's settings (its admin key), which a
+  # reset loads only after this stop, and its failure was hidden (2>/dev/null || true), so the
+  # one-shots kept holding the KEK volume. A failed listing or removal is an error.
+  local ids
+  ids="$( { docker ps -aq --filter "label=com.docker.compose.project=ibex-db-local" \
+            && docker ps -aq --filter "name=ibex-local-"; } | sort -u )" \
+    || { error "Could not list the local IbexDB containers (is Docker up?)"; return 1; }
+  [ -n "$ids" ] || return 0
+  # shellcheck disable=SC2086  # one id per word
+  docker rm -f $ids >/dev/null \
+    || { error "Could not remove the local IbexDB containers: $(echo $ids)"; return 1; }
 }
 
 # Point the backend at the local ibex stack by overriding IBEX_API_URL in .env.
