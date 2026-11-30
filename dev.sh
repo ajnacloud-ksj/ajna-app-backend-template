@@ -428,6 +428,9 @@ ibex_clone_if_missing() {
   [ "${_CLONED:-0}" -gt 0 ] && resolve_ibex_paths || true
 }
 
+#: The bucket step (minio-init) must finish within this; past it, the start is a FAIL.
+INIT_WAIT_S="${INIT_WAIT_S:-120}"
+
 ibex_start() {
   # Auto-clone the stack first so a fresh checkout "just works" (request: like SDK/UI).
   ibex_clone_if_missing
@@ -468,12 +471,35 @@ ibex_start() {
   info "Starting IbexDB local stack (MinIO + Iceberg + FastAPI) ..."
   dc_ibex up -d --build fastapi minio minio-init iceberg-rest
   # The bucket step is a one-shot: `up -d` does not report its exit code, and it now exits
-  # non-zero when a bucket command fails (ibex-db-lambda #541). `compose wait`'s own status IS
-  # that exit code, so a failed bucket step stops the start (the data service's health alone
-  # would pass a stack whose buckets were never made).
-  local init_code=0
-  dc_ibex wait minio-init >/dev/null || init_code=$?
-  if [ "$init_code" -ne 0 ]; then
+  # non-zero when a bucket command fails (ibex-db-lambda #541). Read the REAL exit code of its
+  # container once it has exited (`docker inspect`). Not `compose wait`: it answers 1 "no
+  # containers" for a one-shot that has already exited, whatever its code. The data service's
+  # health alone would pass a stack whose buckets were never made.
+  local init_cid init_state="" init_code waited=0
+  # The NEWEST container of the service: an older exited one-shot (an earlier run or restart)
+  # can still be listed next to it.
+  init_cid="$(dc_ibex ps -a -q minio-init)" \
+    || { error "IbexDB local stack: could not list the bucket step (minio-init)"; exit 1; }
+  [ -n "$init_cid" ] || { error "IbexDB local stack: no bucket step (minio-init) container after up"; exit 1; }
+  init_cid="$(docker inspect -f '{{.Created}} {{.Id}}' $init_cid | sort | tail -1 | cut -d' ' -f2)"
+  # Bounded: a container that never starts would block `docker wait` forever.
+  while :; do
+    init_state="$(docker inspect -f '{{.State.Status}}' "$init_cid")" \
+      || { error "IbexDB local stack: could not read the bucket step's (minio-init) state"; exit 1; }
+    case "$init_state" in
+      exited) break ;;
+      created|running|restarting) ;;
+      *) error "IbexDB local stack: the bucket step (minio-init) is '$init_state'"; exit 1 ;;
+    esac
+    if [ "$waited" -ge "$INIT_WAIT_S" ]; then
+      error "IbexDB local stack: the bucket step (minio-init) did not finish in ${INIT_WAIT_S}s (state: $init_state)"
+      exit 1
+    fi
+    sleep 1; waited=$((waited+1))
+  done
+  init_code="$(docker inspect -f '{{.State.ExitCode}}' "$init_cid")" \
+    || { error "IbexDB local stack: could not read the bucket step's (minio-init) exit code"; exit 1; }
+  if [ "$init_code" != "0" ]; then
     error "IbexDB local stack: the bucket step (minio-init) exited $init_code — see: docker compose -p ibex-db-local logs minio-init"
     exit 1
   fi
