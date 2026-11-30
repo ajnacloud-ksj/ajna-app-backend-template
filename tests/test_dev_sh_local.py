@@ -798,20 +798,43 @@ def test_a_failed_volume_listing_stops_the_reset_never_already_clean(tmp_path):
 # status IS the service's exit code) and stops on a non-zero one. The data service's health
 # alone would otherwise pass a start whose buckets were never made.
 
-def _ibex_start(tmp_path, init_code=0, squatter=""):
-    log, up = tmp_path / "calls.log", tmp_path / "up.marker"
+def _ibex_start(tmp_path, init_code=0, squatter="", no_init=0, containers=None,
+                states=("exited",), wait_s=120):
+    """The REAL ibex_start with stubs. ``containers``: (id, created, exit code) of minio-init's
+    containers (default one exited container with ``init_code``); ``states``: what
+    `docker inspect .State.Status` answers on each poll (the last one repeats)."""
+    log, up, polls = tmp_path / "calls.log", tmp_path / "up.marker", tmp_path / "polls"
+    containers = containers or [("cid-new", "2026-11-30T04:27:00Z", init_code)]
+    ids = " ".join(c[0] for c in containers)
+    created = "".join(f'{c[1]} {c[0]}\\n' for c in containers)
+    codes = "".join(f' {c[0]}) echo {c[2]} ;;' for c in containers)
+    state_list = " ".join(states)
     script = "\n".join([
         "set -euo pipefail",
         'info() { :; }', 'warn() { echo "WARN $*" >&2; }', 'error() { echo "ERROR $*" >&2; }',
         "sleep() { :; }", "ibex_clone_if_missing() { :; }", "ibex_available() { return 0; }",
         'IBEX_LOCAL_URL="http://localhost:9000"; PORT_BACKEND=8000; PORT_UI=5173',
-        # healthy only after `up` ran (a fresh start, not the reuse shortcut)
+        f"INIT_WAIT_S={wait_s}",
         f'curl() {{ [ -f "{up}" ]; }}',
-        f'docker() {{ echo "docker $*" >> "{log}";'
-        f' case "$1" in ps) [ -n "{squatter}" ] && echo "{squatter} 0.0.0.0:8000->8000/tcp"; ;; esac; return 0; }}',
+        # docker: ps (squatter), rm, and inspect (created+id, the state per poll, the exit code)
+        "docker() {",
+        f'  echo "docker $*" >> "{log}"',
+        '  case "$1" in',
+        f'    ps) [ -n "{squatter}" ] && echo "{squatter} 0.0.0.0:8000->8000/tcp"; return 0 ;;',
+        "    inspect)",
+        '      case "$3" in',
+        f"        '{{{{.Created}}}} {{{{.Id}}}}') printf '{created}' ;;",
+        f"        '{{{{.State.Status}}}}') n=$(cat \"{polls}\" 2>/dev/null || echo 0); echo $((n+1)) > \"{polls}\";"
+        f" set -- {state_list}; i=$((n+1)); [ $i -gt $# ] && i=$#; eval echo \\${{$i}} ;;",
+        f"        '{{{{.State.ExitCode}}}}') case \"$4\" in{codes} esac ;;",
+        "      esac ;;",
+        "  esac",
+        "  return 0",
+        "}",
         f'dc_ibex() {{ echo "dc_ibex $*" >> "{log}";'
         f' case "$1" in up) : > "{up}" ;;'
-        f' wait) echo "container x exited with status code {init_code}"; return {init_code} ;; esac; }}',
+        f' ps) [ "{no_init}" = 1 ] || echo {ids} ;;'
+        f' wait) echo "no containers for project"; return 1 ;; esac; }}',
         _function("ibex_start"),
         'if ( ibex_start ); then echo RC=0; else echo RC=1; fi',
     ])
@@ -826,8 +849,10 @@ def test_the_start_waits_for_the_bucket_step_and_passes_on_exit_0(tmp_path):
     assert "RC=0" in out.stdout, out.stderr
     ups = [c for c in calls if c.startswith("dc_ibex up")]
     assert len(ups) == 1 and "minio-init" in ups[0]
-    assert "dc_ibex wait minio-init" in calls
-    assert calls.index(ups[0]) < calls.index("dc_ibex wait minio-init")
+    # the REAL exit code of the (already exited) container, never `compose wait`
+    assert "dc_ibex ps -a -q minio-init" in calls
+    assert any(c.startswith("docker inspect -f {{.State.ExitCode}} cid-new") for c in calls)
+    assert not any(c.startswith("dc_ibex wait") for c in calls)
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")
@@ -845,3 +870,29 @@ def test_an_evicted_squatter_is_recreated_by_the_one_checked_up_never_a_swallowe
     assert len([c for c in calls if c.startswith("dc_ibex up")]) == 1
     assert ">/dev/null 2>&1 || true" not in [l for l in _function("ibex_start").splitlines()
                                              if "dc_ibex up" in l][0]
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_no_bucket_step_container_after_up_stops_the_start(tmp_path):
+    out, calls = _ibex_start(tmp_path, no_init=1)
+    assert "RC=1" in out.stdout and "no bucket step" in out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_only_the_newest_bucket_step_container_counts(tmp_path):
+    """An older exited one-shot (exit 0) is still listed; the NEWEST one failed: a FAIL."""
+    out, calls = _ibex_start(tmp_path, containers=[("cid-old", "2026-11-29T10:00:00Z", 0),
+                                                   ("cid-new", "2026-11-30T04:27:00Z", 7)])
+    assert "RC=1" in out.stdout and "exited 7" in out.stderr, out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_the_bucket_step_is_waited_for_until_it_exits(tmp_path):
+    out, calls = _ibex_start(tmp_path, states=("created", "running", "exited"))
+    assert "RC=0" in out.stdout, out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_a_bucket_step_that_never_finishes_stops_at_the_bound(tmp_path):
+    out, calls = _ibex_start(tmp_path, states=("running",), wait_s=3)
+    assert "RC=1" in out.stdout and "did not finish in 3s" in out.stderr, out.stderr
