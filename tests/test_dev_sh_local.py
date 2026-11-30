@@ -915,3 +915,56 @@ def test_the_bucket_step_is_waited_for_until_it_exits(tmp_path):
 def test_a_bucket_step_that_never_finishes_stops_at_the_bound(tmp_path):
     out, calls = _ibex_start(tmp_path, states=("running",), wait_s=3)
     assert "RC=0" not in out.stdout and "did not finish in 3s" in out.stderr, out.stderr
+
+
+# ── The backend is recreated when what it runs against changes (the reset window, step 3) ──────
+# After a data reset the old app container stayed (Compose recreates only on a config change, and
+# a reset changes no .env line), holding state from the wiped store. Now start hashes what the
+# backend depends on (the data service's container id, the kit's runtime key and runtime env)
+# and force-recreates the backend whenever that fingerprint differs from the last start's.
+
+def _fingerprint(tmp_path, data_id="cid-1", key="KEY-A", env="TOKEN=a", data_fails=False):
+    local = tmp_path / "local"
+    (local / "kit" / "acme").mkdir(parents=True, exist_ok=True)
+    if key is not None:
+        (local / "kit" / "acme" / "runtime.pem").write_text(key, encoding="utf-8")
+    if env is not None:
+        (local / "kit" / "acme" / "runtime.env").write_text(env, encoding="utf-8")
+    script = "\n".join([
+        "set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
+        f'AJNA_LOCAL_DIR="{local}"', "kit_app() { echo acme; }",
+        f'docker() {{ {"return 1" if data_fails else f"echo {data_id}"}; }}',
+        _function("_sha256"), _function("backend_runtime_fingerprint"),
+        "backend_runtime_fingerprint",
+    ])
+    return _bash(script, env={"PATH": "/usr/bin:/bin"})
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_the_fingerprint_is_stable_for_the_same_inputs(tmp_path):
+    a, b = _fingerprint(tmp_path), _fingerprint(tmp_path)
+    assert a.returncode == 0 and len(a.stdout.strip()) == 64 and a.stdout == b.stdout, a.stderr
+    assert "KEY-A" not in a.stdout and "TOKEN=a" not in a.stdout      # a hash, never the content
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("change", [{"data_id": "cid-2"}, {"key": "KEY-B"}, {"env": "TOKEN=b"}])
+def test_the_fingerprint_changes_with_the_data_service_the_key_or_the_env(tmp_path, change):
+    base = _fingerprint(tmp_path).stdout
+    assert _fingerprint(tmp_path, **change).stdout != base, change
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("broken", [{"data_fails": True}, {"key": None}, {"env": None}])
+def test_an_unreadable_input_is_an_error_never_a_fingerprint(tmp_path, broken):
+    out = _fingerprint(tmp_path / "x", **broken)
+    assert out.returncode != 0 and out.stdout.strip() == "" and "ERROR" in out.stderr, out
+
+
+def test_start_force_recreates_the_backend_when_the_fingerprint_changed():
+    start = _function("cmd_start")
+    assert "backend_runtime_fingerprint" in start
+    assert start.index("backend_runtime_fingerprint") < start.index("dc up -d")
+    assert "BACKEND_FP_FILE" in start and '--force-recreate' in start
+    # recorded only AFTER a successful up (a failed start recreates again next time)
+    assert start.index("dc up -d") < start.rindex('> "$BACKEND_FP_FILE"')
