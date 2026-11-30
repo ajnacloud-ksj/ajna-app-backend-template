@@ -451,9 +451,8 @@ ibex_start() {
   done
   _squat=$(echo $_squat | xargs 2>/dev/null)
   if [ -n "$_squat" ]; then
-    warn "IbexDB container(s) on an app port: $_squat — evicting + recreating on their own ports ..."
-    docker rm -f $_squat >/dev/null 2>&1 || true
-    dc_ibex up -d fastapi minio minio-init iceberg-rest dynamodb-local >/dev/null 2>&1 || true
+    warn "IbexDB container(s) on an app port: $_squat — evicting; the start below recreates them on their own ports ..."
+    docker rm -f $_squat >/dev/null
   fi
   # Idempotent: if the stack is already healthy, reuse it as-is. Recreating the
   # fixed-name containers (container_name in the compose) would otherwise conflict.
@@ -468,6 +467,16 @@ ibex_start() {
   [ -n "$stale" ] && docker rm -f $stale >/dev/null 2>&1 || true
   info "Starting IbexDB local stack (MinIO + Iceberg + FastAPI) ..."
   dc_ibex up -d --build fastapi minio minio-init iceberg-rest
+  # The bucket step is a one-shot: `up -d` does not report its exit code, and it now exits
+  # non-zero when a bucket command fails (ibex-db-lambda #541). `compose wait`'s own status IS
+  # that exit code, so a failed bucket step stops the start (the data service's health alone
+  # would pass a stack whose buckets were never made).
+  local init_code=0
+  dc_ibex wait minio-init >/dev/null || init_code=$?
+  if [ "$init_code" -ne 0 ]; then
+    error "IbexDB local stack: the bucket step (minio-init) exited $init_code — see: docker compose -p ibex-db-local logs minio-init"
+    exit 1
+  fi
   # Wait for FastAPI to be healthy
   local retries=0
   until curl -sf "$IBEX_LOCAL_URL/health" &>/dev/null || [ $retries -ge 30 ]; do
