@@ -1133,16 +1133,31 @@ cmd_reset_db() {
     *) error "reset-db: unknown option '$1' (only --data-only)"; return 1 ;;
   esac
   check_docker
+  load_ports   # the data service's start reads the app's ports (its port-squat check)
   warn "RESET: deleting ALL local IbexDB data: the MinIO warehouse, the Iceberg catalog, and the"
   warn "       data service's side-state (identities, keys, namespace owners in DynamoDB Local)."
   warn "       A partial reset would leave side-state that names tables that no longer exist."
   warn "       This is local-only — the remote dev cluster is untouched."
   ibex_stop   # frees the volumes
-  local removed=0 v
+  local removed=0 v held="" holders vols
   # Every volume of the data service's compose project (minio, catalog, DynamoDB, the KEK; the
   # KEK is made again by kek-init at start), by label, so a new volume is never missed.
-  for v in $(docker volume ls -q --filter "label=com.docker.compose.project=ibex-db-local" 2>/dev/null); do
-    if docker volume rm "$v" >/dev/null 2>&1; then info "removed volume $v"; removed=$((removed+1)); fi
+  vols="$(docker volume ls -q --filter "label=com.docker.compose.project=ibex-db-local" 2>/dev/null || true)"
+  # A container of ANOTHER project can mount one of these volumes (the local kit's scheduler
+  # mounts ibex_kek): Docker then refuses the removal. Name every holder BEFORE anything is
+  # removed, so a reset is all or nothing (never a partial wipe that calls itself complete).
+  for v in $vols; do
+    holders="$(docker ps -a --filter "volume=$v" --format '{{.Names}}' 2>/dev/null | tr '\n' ' ')"
+    [ -n "${holders// /}" ] && held="$held $v (held by: ${holders% })"
+  done
+  if [ -n "$held" ]; then
+    error "reset-db: these volumes are still held by containers, so nothing was removed:$held"
+    error "  Remove those containers first (docker rm <name>; a running one: stop it first), then reset again."
+    return 1
+  fi
+  for v in $vols; do
+    docker volume rm "$v" >/dev/null || { error "reset-db: could not remove volume $v; the reset stopped"; return 1; }
+    info "removed volume $v"; removed=$((removed+1))
   done
   [ "$removed" -eq 0 ] && info "no local IbexDB volumes present (already clean)"
   rm -f "$SETUP_MARKER"       # force a fresh db-setup on the next start

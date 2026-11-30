@@ -694,43 +694,89 @@ def test_compose_gives_the_deploy_service_the_login_settings_only(tmp_path):
 # (PLATFORM_BOOTSTRAP), then the apps. `reset-db --data-only` does the first step and stops: no
 # kit identities, no app container, no db-setup before the bootstrap.
 
-def _reset_db(tmp_path, arg=""):
+def _reset_db(tmp_path, arg="", volumes=("ibex-db-local_minio_data",), holders=None):
+    """cmd_reset_db with stubs. ``ibex_start`` READS $PORT_BACKEND under `set -u`, as the real
+    one does (its port-squat check), so a path that skips load_ports fails here as it failed in
+    the reset window. ``holders`` maps a volume to the container names that still hold it."""
     log = tmp_path / "calls.log"
+    holders = holders or {}
     stubs = [f'{name}() {{ echo {name} >> "{log}"; }}' for name in
-             ("check_docker", "ibex_stop", "check_current", "kit_admin_key", "ibex_start",
-              "cmd_start", "kit_setup")]
+             ("check_docker", "ibex_stop", "check_current", "kit_admin_key", "cmd_start",
+              "kit_setup")]
+    stubs.append(f'load_ports() {{ echo load_ports >> "{log}"; PORT_BACKEND=8000; PORT_UI=5173; }}')
+    stubs.append(f'ibex_start() {{ : "$PORT_BACKEND"; echo ibex_start >> "{log}"; }}')
+    cases = "".join(f'      *"volume={v}"*) printf "%s\\n" {" ".join(h)} ;;\n'
+                    for v, h in holders.items())
+    docker = (
+        "docker() {\n"
+        f'  echo "docker $*" >> "{log}"\n'
+        '  case "$1 $2" in\n'
+        f'    "volume ls") printf "%s\\n" {" ".join(volumes)} ;;\n'
+        '    "ps -a") case "$*" in\n'
+        f"{cases}"
+        "      esac ;;\n"
+        "  esac\n"
+        "}"
+    )
     script = "\n".join(["set -euo pipefail", 'info() { :; }', 'warn() { :; }',
-                        'error() { echo "ERROR $*" >&2; }',
-                        f'docker() {{ echo "docker $*" >> "{log}"; }}',
+                        'error() { echo "ERROR $*" >&2; }', docker,
                         f'SETUP_MARKER="{tmp_path}/.db_setup_done"', *stubs,
                         _function("cmd_reset_db"),
                         f'if cmd_reset_db {arg}; then echo RC=0; else echo RC=1; fi'])
     out = _bash(script, env={"PATH": "/usr/bin:/bin"})
-    calls = [line for line in (log.read_text().splitlines() if log.exists() else [])
-             if not line.startswith("docker ")]
-    return out, calls
+    lines = log.read_text().splitlines() if log.exists() else []
+    calls = [line for line in lines if not line.startswith("docker ")]
+    removed = [line.split()[-1] for line in lines if line.startswith("docker volume rm")]
+    return out, calls, removed
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")
 def test_reset_db_data_only_starts_the_data_service_and_nothing_else(tmp_path):
-    out, calls = _reset_db(tmp_path, "--data-only")
+    out, calls, removed = _reset_db(tmp_path, "--data-only")
     assert "RC=0" in out.stdout, out.stderr
-    assert calls == ["check_docker", "ibex_stop", "check_current", "kit_admin_key", "ibex_start"]
+    # load_ports FIRST: ibex_start reads PORT_BACKEND (the reset window's step 1 failed here).
+    assert calls == ["check_docker", "load_ports", "ibex_stop", "check_current", "kit_admin_key",
+                     "ibex_start"]
+    assert removed == ["ibex-db-local_minio_data"]
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")
 def test_reset_db_without_a_flag_still_restarts_the_app(tmp_path):
-    out, calls = _reset_db(tmp_path)
+    out, calls, _ = _reset_db(tmp_path)
     assert "RC=0" in out.stdout, out.stderr
-    assert calls == ["check_docker", "ibex_stop", "cmd_start"]
+    assert calls == ["check_docker", "load_ports", "ibex_stop", "cmd_start"]
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")
 def test_reset_db_refuses_an_unknown_flag_before_it_wipes(tmp_path):
-    out, calls = _reset_db(tmp_path, "--everything")
+    out, calls, _ = _reset_db(tmp_path, "--everything")
     assert "RC=1" in out.stdout and "--everything" in out.stderr
     assert calls == []        # nothing stopped, nothing wiped
 
 
 def test_the_entry_point_passes_the_reset_db_flag():
     assert 'reset-db) cmd_reset_db "$@" ;;' in DEV_SH.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_a_volume_still_held_by_a_container_stops_the_reset_before_anything_is_removed(tmp_path):
+    """The reset window: the kit's stopped scheduler still held ibex-db-local_ibex_kek, its rm
+    failed SILENTLY and the reset called itself complete. Now every holder is named first, and
+    NOTHING is removed or started: no partial wipe, no retry."""
+    vols = ("ibex-db-local_minio_data", "ibex-db-local_ibex_kek")
+    out, calls, removed = _reset_db(tmp_path, "--data-only", volumes=vols,
+                                    holders={"ibex-db-local_ibex_kek": ["ajna-local-scheduler-1"]})
+    assert "RC=1" in out.stdout
+    assert "ibex-db-local_ibex_kek" in out.stderr and "ajna-local-scheduler-1" in out.stderr
+    assert "docker rm" in out.stderr                  # the exact way to free it
+    assert removed == []                              # nothing wiped
+    assert "ibex_start" not in calls and "cmd_start" not in calls
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_every_volume_is_removed_when_none_is_held(tmp_path):
+    vols = ("ibex-db-local_minio_data", "ibex-db-local_iceberg_catalog",
+            "ibex-db-local_dynamodb_data", "ibex-db-local_ibex_kek")
+    out, calls, removed = _reset_db(tmp_path, "--data-only", volumes=vols)
+    assert "RC=0" in out.stdout, out.stderr
+    assert removed == list(vols)
