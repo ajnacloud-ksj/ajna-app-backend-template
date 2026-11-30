@@ -968,3 +968,57 @@ def test_start_force_recreates_the_backend_when_the_fingerprint_changed():
     assert "BACKEND_FP_FILE" in start and '--force-recreate' in start
     # recorded only AFTER a successful up (a failed start recreates again next time)
     assert start.index("dc up -d") < start.rindex('> "$BACKEND_FP_FILE"')
+
+
+# ── ibex_stop: every container of the data service's project, by label; nothing swallowed ────
+# The reset window: `dc_ibex down ... 2>/dev/null || true` failed SILENTLY (compose could not
+# interpolate the stack's IBEX_ADMIN_KEY, which reset-db loads only later), and the fallback
+# removed only ibex-local-* names: the one-shots (ibex-db-local-kek-init-1, -minio-init-1) kept
+# holding ibex_kek. Now every container of the project goes, by label, without compose.
+
+def _ibex_stop(tmp_path, project_ids=(), named_ids=(), rm_fails=False):
+    log = tmp_path / "calls.log"
+    script = "\n".join([
+        "set -euo pipefail",
+        'info() { :; }', 'warn() { :; }', 'error() { echo "ERROR $*" >&2; }',
+        "ibex_available() { return 0; }",
+        f'dc_ibex() {{ echo "dc_ibex $*" >> "{log}"; return 1; }}',
+        "docker() {",
+        f'  echo "docker $*" >> "{log}"',
+        '  case "$*" in',
+        f'    *"label=com.docker.compose.project=ibex-db-local"*) printf "%s\\n" {" ".join(project_ids)} ;;',
+        f'    *"name=ibex-local-"*) printf "%s\\n" {" ".join(named_ids)} ;;',
+        f'    "rm -f"*) return {1 if rm_fails else 0} ;;',
+        "  esac",
+        "}",
+        _function("ibex_stop"),
+        'ibex_stop', 'echo RC=0',
+    ])
+    out = _bash(script, env={"PATH": "/usr/bin:/bin"})
+    return out, (log.read_text().splitlines() if log.exists() else [])
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_ibex_stop_removes_every_container_of_the_project_one_shots_included(tmp_path):
+    out, calls = _ibex_stop(tmp_path, project_ids=("c-fastapi", "c-kek-init", "c-minio-init"),
+                            named_ids=("c-fastapi", "c-stray"))
+    assert "RC=0" in out.stdout, out.stderr
+    rm = [c for c in calls if c.startswith("docker rm -f")]
+    assert len(rm) == 1
+    for cid in ("c-fastapi", "c-kek-init", "c-minio-init", "c-stray"):
+        assert cid in rm[0].split(), (cid, rm)
+    assert rm[0].split().count("c-fastapi") == 1          # listed twice, removed once
+    assert not any(c.startswith("dc_ibex") for c in calls)  # no compose (no interpolation)
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_ibex_stop_with_nothing_running_removes_nothing(tmp_path):
+    out, calls = _ibex_stop(tmp_path)
+    assert "RC=0" in out.stdout, out.stderr
+    assert not any(c.startswith("docker rm") for c in calls)
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_ibex_stop_that_cannot_remove_a_container_is_an_error(tmp_path):
+    out, calls = _ibex_stop(tmp_path, project_ids=("c-kek-init",), rm_fails=True)
+    assert "RC=0" not in out.stdout and out.returncode != 0 and "c-kek-init" in out.stderr, out.stderr
