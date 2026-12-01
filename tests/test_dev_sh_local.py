@@ -1022,3 +1022,61 @@ def test_ibex_stop_with_nothing_running_removes_nothing(tmp_path):
 def test_ibex_stop_that_cannot_remove_a_container_is_an_error(tmp_path):
     out, calls = _ibex_stop(tmp_path, project_ids=("c-kek-init",), rm_fails=True)
     assert "RC=0" not in out.stdout and out.returncode != 0 and "c-kek-init" in out.stderr, out.stderr
+
+
+# ── Record-owned settings from the cockpit record (kit_record_settings_check) ──────────────────
+
+GOOD_KIT = "APP_PREFIX=acme-app\nAJNA_DATA_AREA=per-app\n"
+
+
+def _record_check(tmp_path, kit_lines, env_lines):
+    local, root = tmp_path / "local", tmp_path / "app"
+    (local / "kit" / "acme").mkdir(parents=True)
+    root.mkdir(exist_ok=True)
+    (local / "kit" / "acme" / "runtime.env").write_text(
+        "IBEX_SCHEDULER_URL=https://scheduler.localtest.me\n" + (kit_lines or ""), encoding="utf-8")
+    (root / ".env").write_text("APP_NAME=acme\n" + (env_lines or ""), encoding="utf-8")
+    script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
+                        f'AJNA_LOCAL_DIR="{local}"', f'BACKEND_ENV="{root}/.env"',
+                        'KIT_RECORD_SETTINGS="APP_PREFIX AJNA_DATA_AREA"',
+                        "kit_app() { echo acme; }", _function("_env_val"),
+                        _function("kit_record_settings_check"), "kit_record_settings_check",
+                        "echo RC=0"])
+    return _bash(script, env={"PATH": "/usr/bin:/bin"})
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("env_lines", [None, "APP_PREFIX=acme-app\nAJNA_DATA_AREA=per-app\n"])
+def test_the_records_settings_pass_with_no_or_equal_env_lines(tmp_path, env_lines):
+    out = _record_check(tmp_path, GOOD_KIT, env_lines)
+    assert "RC=0" in out.stdout, out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("missing", ["APP_PREFIX", "AJNA_DATA_AREA"])
+def test_a_kit_without_a_record_setting_is_refused(tmp_path, missing):
+    kit = "".join(line + "\n" for line in GOOD_KIT.splitlines() if not line.startswith(missing))
+    out = _record_check(tmp_path, kit, None)
+    assert "RC=0" not in out.stdout and f"has no {missing}" in out.stderr, out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("line,key,kit_value", [("APP_PREFIX=acmeapp", "APP_PREFIX", "acme-app"),
+                                                 ("AJNA_DATA_AREA=shared", "AJNA_DATA_AREA", "per-app")])
+def test_a_different_env_value_is_refused_naming_both(tmp_path, line, key, kit_value):
+    out = _record_check(tmp_path, GOOD_KIT, line + "\n")
+    assert "RC=0" not in out.stdout
+    assert f"sets {line}" in out.stderr and f"value is {kit_value}" in out.stderr, out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_the_deploy_env_carries_the_records_settings(tmp_path):
+    out, f = _kit_deploy_env(tmp_path, KIT_RUNTIME_ENV + GOOD_KIT)
+    assert "RC=0" in out.stdout, out.stderr
+    lines = f.read_text(encoding="utf-8").splitlines()
+    assert "APP_PREFIX=acme-app" in lines and "AJNA_DATA_AREA=per-app" in lines
+
+
+def test_start_checks_the_record_settings_right_after_the_kit_runtime_env():
+    text = DEV_SH.read_text(encoding="utf-8")
+    assert text.index("      kit_runtime_env ") < text.index("      kit_record_settings_check ")

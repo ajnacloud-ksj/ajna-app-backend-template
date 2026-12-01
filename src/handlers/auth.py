@@ -24,12 +24,12 @@ To wrap one of these handlers, override its key AFTER the spread in src/app.py
 (``{**auth.routes, ('GET', '/v1/auth/me'): my_me}``); spreading alone serves the SDK's bare
 handler and silently drops the wrapper.
 """
-import os
 from ajna_cloud import make_auth_handlers
+from src.config.app_prefix import app_prefix
 from src.config.roles import ALL_ROLES
 
 _auth = make_auth_handlers(
-    app_prefix=os.environ.get("APP_PREFIX", "{{app-name}}"),
+    app_prefix=app_prefix(),
     roles=ALL_ROLES,
     # The SDK switch, set explicitly: the password sign-in routes answer 410 whatever the
     # AJNA_PASSWORD_SIGN_IN setting says. People sign in at the platform portal.
