@@ -7,6 +7,7 @@ where behaviour matters; the compose and local_start.sh are checked as text.
 import re
 import json
 import os
+import secrets
 import shutil
 import subprocess
 from pathlib import Path
@@ -1101,11 +1102,12 @@ def _health_script(tmp_path: Path, runtime_env: str | None) -> str:
 
 @needs_bash_git
 def test_the_direct_health_call_sends_the_kit_origin_secret_in_a_header_file(tmp_path):
-    out = _bash(_health_script(tmp_path, "APP_PREFIX=acme\nAJNA_ORIGIN_VERIFY_SECRET=s3cr3t-v\n"))
+    origin = secrets.token_hex(12)   # a fake, made per run
+    out = _bash(_health_script(tmp_path, f"APP_PREFIX=acme\nAJNA_ORIGIN_VERIFY_SECRET={origin}\n"))
     assert out.returncode == 0, out.stderr
-    assert "HEADER X-Ajna-Origin-Verify: s3cr3t-v" in out.stdout
+    assert f"HEADER X-Ajna-Origin-Verify: {origin}" in out.stdout
     args = next(line for line in out.stdout.splitlines() if line.startswith("ARGS"))
-    assert "s3cr3t-v" not in args, "the secret must never be a curl argument (process list)"
+    assert origin not in args, "the secret must never be a curl argument (process list)"
     assert "http://localhost:18000/health" in args
 
 
