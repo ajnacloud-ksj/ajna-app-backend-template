@@ -9,6 +9,9 @@ JWKS, so the real SDK verification path runs without a live pool.
 import json
 import pytest
 
+from ajna_cloud import data_area, role_scope
+from ajna_cloud.errors import NotAMember
+
 from src.handlers.auth import me
 from tests.conftest import access_token, event, mock_cognito_pool
 
@@ -19,28 +22,86 @@ def _get_token(username="admin"):
     return access_token(username)
 
 
-def test_me_returns_correct_user_for_super_admin():
-    token = _get_token("admin")
-    with mock_cognito_pool():
-        resp = me(event(method="GET", headers={"Authorization": f"Bearer {token}"}), {})
+# The SDK's contract for /auth/me (ajna-cloud-sdk, the Access Design): the directory group only
+# CLAIMS a membership; the person's fresh token swap at the data service PROVES it on every call,
+# and the role is the STORED one, answered bare. These fakes stand in for that swap
+# (``db.ensure_person_member``), as the data service answers it.
 
+class _Session:
+    """The person's swapped session: its tenant and its stored roles."""
+
+    def __init__(self, tenant: str, roles: list):
+        self.tenant = tenant
+        self._roles = roles
+
+    def roles(self):
+        return self._roles
+
+
+class _Db:
+    """A data client whose swap answers ``session`` (None: no person token) or raises ``refuse``."""
+
+    def __init__(self, session=None, refuse=None):
+        self.session, self.refuse = session, refuse
+
+    def ensure_person_member(self):
+        if self.refuse is not None:
+            raise self.refuse
+        return self.session
+
+
+def _stored(role: str) -> dict:
+    """A stored role row of THIS app, with the id the SDK stores: app-scoped (``<app>.admin``),
+    or tenant-wide for a reserved role (``super_admin``)."""
+    scope = data_area.app_namespace(data_area.app_name())
+    scoped = role_scope.qualify(role, scope) if role not in role_scope.RESERVED_ROLE_IDS else role
+    return {"role": role_scope.assignment_role_id(role, scope, [scoped])}
+
+
+def _me(username: str, db: _Db):
+    token = _get_token(username)
+    with mock_cognito_pool():
+        return me(event(method="GET", headers={"Authorization": f"Bearer {token}"}), {"db": db})
+
+
+@pytest.mark.parametrize("username,stored,expected_role", [
+    ("admin",     "super_admin", "super_admin"),
+    ("org_admin", "admin",       "admin"),
+    ("member",    "user",        "user"),
+])
+def test_me_answers_the_stored_role_bare(username, stored, expected_role):
+    resp = _me(username, _Db(_Session("acme", [_stored(stored)])))
     assert resp["statusCode"] == 200
     body = json.loads(resp["body"])
-    assert body["role"] == "super_admin"
+    assert body["role"] == expected_role
     assert body["tenant_id"] == "acme"
 
 
-@pytest.mark.parametrize("username,expected_role", [
-    ("org_admin", "admin"),
-    ("member",    "user"),
-])
-def test_me_returns_correct_role(username, expected_role):
-    token = _get_token(username)
-    with mock_cognito_pool():
-        resp = me(event(method="GET", headers={"Authorization": f"Bearer {token}"}), {})
-
+def test_me_takes_the_stored_role_not_the_directory_group():
+    """A role change is stored at once; the directory group can lag. /me reports the stored one."""
+    resp = _me("org_admin", _Db(_Session("acme", [_stored("user")])))
     assert resp["statusCode"] == 200
-    assert json.loads(resp["body"])["role"] == expected_role
+    assert json.loads(resp["body"])["role"] == "user"
+
+
+def test_me_without_a_person_session_is_401_person_session_required():
+    resp = _me("member", _Db(session=None))
+    assert resp["statusCode"] == 401
+    assert json.loads(resp["body"])["code"] == "person_session_required"
+
+
+def test_me_with_no_stored_role_is_403_not_a_member():
+    """A disabled or removed person (no stored role) is refused: NotAMember, which the app's
+    router answers as 403 NOT_A_MEMBER."""
+    with pytest.raises(NotAMember) as refused:
+        _me("member", _Db(refuse=NotAMember("AUTH_NOT_MEMBER")))
+    assert refused.value.code == "NOT_A_MEMBER"
+
+
+def test_me_with_only_another_apps_role_is_not_a_member():
+    other = {"role": role_scope.qualify("admin", "another_app")}
+    with pytest.raises(NotAMember):
+        _me("member", _Db(_Session("acme", [other])))
 
 
 def test_me_rejects_missing_token():
