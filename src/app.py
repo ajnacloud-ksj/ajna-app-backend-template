@@ -151,4 +151,7 @@ lambda_handler = create_lambda_app(
     service_name='{{app-name}}',
     db_factory=make_tenant_db_factory(settings),
     db_admin=_db_admin,
+    # SDK 5.0.1: where /auth/me's role comes from. An app's is the STORED role, proven by the
+    # person's fresh data-token swap (the Access Design).
+    role_source="stored",
 )
