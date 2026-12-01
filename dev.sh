@@ -1150,9 +1150,30 @@ cmd_build() {
 # local_start.sh has installed the SDK and the bricks, so a command run at once would use the
 # image's baked copies. Not healthy in time is an error, never a silent go-ahead.
 BACKEND_WAIT_S="${BACKEND_WAIT_S:-90}"
+# The kit's origin secret for a DIRECT call to the backend (the proxy stamps it on /api/*), read
+# from the app's runtime.env and never printed; empty with no kit (remote mode: the SDK checks none).
+kit_origin_secret() {
+  local file
+  file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  [ -r "$file" ] || return 0
+  _env_val AJNA_ORIGIN_VERIFY_SECRET "$file" | tr -d ' '
+}
+
+# GET the backend's /health directly; with the kit's origin secret it sends the origin header,
+# passed to curl through a file descriptor so the secret is in no process list and no log.
+backend_health() {
+  local secret
+  secret="$(kit_origin_secret)"
+  if [ -n "$secret" ]; then
+    curl -sf -H @<(printf 'X-Ajna-Origin-Verify: %s\n' "$secret") "http://localhost:$PORT_BACKEND/health"
+  else
+    curl -sf "http://localhost:$PORT_BACKEND/health"
+  fi
+}
+
 wait_backend() {
   local waited=0
-  until curl -sf "http://localhost:$PORT_BACKEND/health" &>/dev/null; do
+  until backend_health &>/dev/null; do
     if [ "$waited" -ge "$BACKEND_WAIT_S" ]; then
       error "The backend is not healthy on http://localhost:$PORT_BACKEND/health after ${BACKEND_WAIT_S}s. Check: ./dev.sh logs backend"
       return 1

@@ -1080,3 +1080,49 @@ def test_the_deploy_env_carries_the_records_settings(tmp_path):
 def test_start_checks_the_record_settings_right_after_the_kit_runtime_env():
     text = DEV_SH.read_text(encoding="utf-8")
     assert text.index("      kit_runtime_env ") < text.index("      kit_record_settings_check ")
+
+
+def _health_script(tmp_path: Path, runtime_env: str | None) -> str:
+    """backend_health with curl stubbed: the stub prints its arguments, then every header file."""
+    kit = tmp_path / "local"
+    if runtime_env is not None:
+        (kit / "kit" / "acme").mkdir(parents=True)
+        (kit / "kit" / "acme" / "runtime.env").write_text(runtime_env)
+    stub = (
+        'curl() { echo "ARGS $*"; local a; for a in "$@"; do\n'
+        '  case "$a" in @*) echo "HEADER $(cat "${a#@}")";; esac; done; }\n'
+    )
+    return "\n".join([
+        "set -euo pipefail", f'AJNA_LOCAL_DIR="{kit}"', "PORT_BACKEND=18000",
+        "kit_app() { echo acme; }", stub, _function("_env_val"),
+        _function("kit_origin_secret"), _function("backend_health"), "backend_health",
+    ])
+
+
+@needs_bash_git
+def test_the_direct_health_call_sends_the_kit_origin_secret_in_a_header_file(tmp_path):
+    out = _bash(_health_script(tmp_path, "APP_PREFIX=acme\nAJNA_ORIGIN_VERIFY_SECRET=s3cr3t-v\n"))
+    assert out.returncode == 0, out.stderr
+    assert "HEADER X-Ajna-Origin-Verify: s3cr3t-v" in out.stdout
+    args = next(line for line in out.stdout.splitlines() if line.startswith("ARGS"))
+    assert "s3cr3t-v" not in args, "the secret must never be a curl argument (process list)"
+    assert "http://localhost:18000/health" in args
+
+
+@needs_bash_git
+@pytest.mark.parametrize("runtime_env", [None, "APP_PREFIX=acme\n"])
+def test_the_direct_health_call_sends_no_header_without_a_kit_secret(tmp_path, runtime_env):
+    out = _bash(_health_script(tmp_path, runtime_env))
+    assert out.returncode == 0, out.stderr
+    assert "HEADER" not in out.stdout and "-H" not in out.stdout
+
+
+def test_wait_backend_uses_the_header_aware_health_call():
+    assert "until backend_health" in _function("wait_backend")
+    assert "curl" not in _function("wait_backend")
+
+
+def test_the_compose_healthcheck_sends_the_origin_header_when_the_secret_is_set():
+    health = _service("backend").split("healthcheck:", 1)[1].split("interval:", 1)[0]
+    assert "os.environ.get('AJNA_ORIGIN_VERIFY_SECRET')" in health
+    assert "'X-Ajna-Origin-Verify': s" in health

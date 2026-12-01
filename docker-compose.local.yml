@@ -83,7 +83,10 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+        # With the kit's AJNA_ORIGIN_VERIFY_SECRET set, the SDK refuses a request without the
+        # origin header (the proxy stamps it on /api/*); this direct call sends it too. No secret
+        # (remote mode): no header, as the SDK then checks none.
+        - "import os, urllib.request; s = os.environ.get('AJNA_ORIGIN_VERIFY_SECRET'); urllib.request.urlopen(urllib.request.Request('http://localhost:8000/health', headers={'X-Ajna-Origin-Verify': s} if s else {}))"
       interval: 10s
       timeout: 5s
       retries: 5
