@@ -653,6 +653,28 @@ kit_runtime_env() {
   esac
 }
 
+# Settings the cockpit's APP RECORD owns (one source each): the app's prefix in group names
+# ({prefix}-{org}-{role}) and its data area (per-app: {tenant}_{app}). The cloud stack sets them
+# from the record; locally the kit writes them into runtime.env, which compose loads after .env,
+# so the record's values are the ones the app runs with. A local start therefore needs each in
+# runtime.env, and refuses a .env value that DIFFERS (two values for one fact: a person's groups
+# or the data's namespace would match neither). An equal one is harmless (remote mode still
+# reads .env).
+KIT_RECORD_SETTINGS="APP_PREFIX AJNA_DATA_AREA"
+kit_record_settings_check() {
+  local file key kit_value env_value
+  file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  for key in $KIT_RECORD_SETTINGS; do
+    kit_value="$(_env_val "$key" "$file" | tr -d ' ')"
+    [ -n "$kit_value" ] || { error "$file has no $key: the local kit writes the cockpit record's value there (ajna-cloud-bricks local/ gen_local)"; return 1; }
+    env_value="$(_env_val "$key" "$BACKEND_ENV" | tr -d ' ')"
+    if [ -n "$env_value" ] && [ "$env_value" != "$kit_value" ]; then
+      error "$BACKEND_ENV sets $key=$env_value, but the cockpit record's value is $kit_value: remove the line from .env (the record is the one source)"
+      return 1
+    fi
+  done
+}
+
 # The deploy step's share of the kit's runtime.env: the login brick's settings ONLY (the adapter,
 # the cockpit issuer, the audience, the SSO JWKS URL; none is a secret). The one-shot deploy
 # service builds the app in-process (provision_cli), and the SDK needs them to build it; the cloud
@@ -667,7 +689,7 @@ kit_deploy_env() {
   rm -f "$out"   # a fresh 0600 file every time, never an old one with other mode bits
   (
     umask 077
-    { grep -E '^(AJNA_LOGIN_[A-Z0-9_]*|COCKPIT_SSO_[A-Z0-9_]*)=' "$src" 2>/dev/null \
+    { grep -E '^(AJNA_LOGIN_[A-Z0-9_]*|COCKPIT_SSO_[A-Z0-9_]*|APP_PREFIX|AJNA_DATA_AREA)=' "$src" 2>/dev/null \
         | grep -vE '^[A-Z0-9_]*(SECRET|TOKEN|KEY)[A-Z0-9_]*=' || true; } > "$out"
   )
   chmod 600 "$out"
@@ -979,6 +1001,7 @@ cmd_start() {
       ibex_inject_env   # points IBEX_API_URL at the local stack
       kit_setup         # the app's kit keys and env (token only: no key ever goes to the app)
       kit_runtime_env   # the kit's runtime env file (the scheduler's dispatch token) is there
+      kit_record_settings_check   # APP_PREFIX, AJNA_DATA_AREA from the cockpit record (runtime.env)
       local_login_env_check   # no login/user-admin brick settings in .env (the kit gives them)
       BACKEND_FP="$(backend_runtime_fingerprint)"   # what the backend runs against (see there)
     else
@@ -1127,9 +1150,30 @@ cmd_build() {
 # local_start.sh has installed the SDK and the bricks, so a command run at once would use the
 # image's baked copies. Not healthy in time is an error, never a silent go-ahead.
 BACKEND_WAIT_S="${BACKEND_WAIT_S:-90}"
+# The kit's origin secret for a DIRECT call to the backend (the proxy stamps it on /api/*), read
+# from the app's runtime.env and never printed; empty with no kit (remote mode: the SDK checks none).
+kit_origin_secret() {
+  local file
+  file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  [ -r "$file" ] || return 0
+  _env_val AJNA_ORIGIN_VERIFY_SECRET "$file" | tr -d ' '
+}
+
+# GET the backend's /health directly; with the kit's origin secret it sends the origin header,
+# passed to curl through a file descriptor so the secret is in no process list and no log.
+backend_health() {
+  local secret
+  secret="$(kit_origin_secret)"
+  if [ -n "$secret" ]; then
+    curl -sf -H @<(printf 'X-Ajna-Origin-Verify: %s\n' "$secret") "http://localhost:$PORT_BACKEND/health"
+  else
+    curl -sf "http://localhost:$PORT_BACKEND/health"
+  fi
+}
+
 wait_backend() {
   local waited=0
-  until curl -sf "http://localhost:$PORT_BACKEND/health" &>/dev/null; do
+  until backend_health &>/dev/null; do
     if [ "$waited" -ge "$BACKEND_WAIT_S" ]; then
       error "The backend is not healthy on http://localhost:$PORT_BACKEND/health after ${BACKEND_WAIT_S}s. Check: ./dev.sh logs backend"
       return 1

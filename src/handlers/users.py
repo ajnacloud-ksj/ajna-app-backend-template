@@ -19,14 +19,14 @@ reset-password and password-policy routes stay in the map, as in the apps (Plant
 Box, Taksha), and answer 410: the SDK switch (`password_sign_in=False`, here and in
 handlers/auth.py) closes them (ajna-cloud-sdk#647).
 """
-import os
 
 from ajna_cloud import make_user_management_handlers
 
+from src.config.app_prefix import app_prefix
 from src.config.roles import ALL_ROLES
 
 _handlers = make_user_management_handlers(
-    app_prefix=os.environ.get("APP_PREFIX", "{{app-name}}"),
+    app_prefix=app_prefix(),
     tenant_roles=ALL_ROLES,  # canonical: super_admin, admin, user
     sync_to_ibex=True,
     # Invites are email invitations only, whatever AJNA_ADMIN_SET_PASSWORD says: an admin never

@@ -7,6 +7,7 @@ where behaviour matters; the compose and local_start.sh are checked as text.
 import re
 import json
 import os
+import secrets
 import shutil
 import subprocess
 from pathlib import Path
@@ -1022,3 +1023,108 @@ def test_ibex_stop_with_nothing_running_removes_nothing(tmp_path):
 def test_ibex_stop_that_cannot_remove_a_container_is_an_error(tmp_path):
     out, calls = _ibex_stop(tmp_path, project_ids=("c-kek-init",), rm_fails=True)
     assert "RC=0" not in out.stdout and out.returncode != 0 and "c-kek-init" in out.stderr, out.stderr
+
+
+# ── Record-owned settings from the cockpit record (kit_record_settings_check) ──────────────────
+
+GOOD_KIT = "APP_PREFIX=acme-app\nAJNA_DATA_AREA=per-app\n"
+
+
+def _record_check(tmp_path, kit_lines, env_lines):
+    local, root = tmp_path / "local", tmp_path / "app"
+    (local / "kit" / "acme").mkdir(parents=True)
+    root.mkdir(exist_ok=True)
+    (local / "kit" / "acme" / "runtime.env").write_text(
+        "IBEX_SCHEDULER_URL=https://scheduler.localtest.me\n" + (kit_lines or ""), encoding="utf-8")
+    (root / ".env").write_text("APP_NAME=acme\n" + (env_lines or ""), encoding="utf-8")
+    script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
+                        f'AJNA_LOCAL_DIR="{local}"', f'BACKEND_ENV="{root}/.env"',
+                        'KIT_RECORD_SETTINGS="APP_PREFIX AJNA_DATA_AREA"',
+                        "kit_app() { echo acme; }", _function("_env_val"),
+                        _function("kit_record_settings_check"), "kit_record_settings_check",
+                        "echo RC=0"])
+    return _bash(script, env={"PATH": "/usr/bin:/bin"})
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("env_lines", [None, "APP_PREFIX=acme-app\nAJNA_DATA_AREA=per-app\n"])
+def test_the_records_settings_pass_with_no_or_equal_env_lines(tmp_path, env_lines):
+    out = _record_check(tmp_path, GOOD_KIT, env_lines)
+    assert "RC=0" in out.stdout, out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("missing", ["APP_PREFIX", "AJNA_DATA_AREA"])
+def test_a_kit_without_a_record_setting_is_refused(tmp_path, missing):
+    kit = "".join(line + "\n" for line in GOOD_KIT.splitlines() if not line.startswith(missing))
+    out = _record_check(tmp_path, kit, None)
+    assert "RC=0" not in out.stdout and f"has no {missing}" in out.stderr, out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("line,key,kit_value", [("APP_PREFIX=acmeapp", "APP_PREFIX", "acme-app"),
+                                                 ("AJNA_DATA_AREA=shared", "AJNA_DATA_AREA", "per-app")])
+def test_a_different_env_value_is_refused_naming_both(tmp_path, line, key, kit_value):
+    out = _record_check(tmp_path, GOOD_KIT, line + "\n")
+    assert "RC=0" not in out.stdout
+    assert f"sets {line}" in out.stderr and f"value is {kit_value}" in out.stderr, out.stderr
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+def test_the_deploy_env_carries_the_records_settings(tmp_path):
+    out, f = _kit_deploy_env(tmp_path, KIT_RUNTIME_ENV + GOOD_KIT)
+    assert "RC=0" in out.stdout, out.stderr
+    lines = f.read_text(encoding="utf-8").splitlines()
+    assert "APP_PREFIX=acme-app" in lines and "AJNA_DATA_AREA=per-app" in lines
+
+
+def test_start_checks_the_record_settings_right_after_the_kit_runtime_env():
+    text = DEV_SH.read_text(encoding="utf-8")
+    assert text.index("      kit_runtime_env ") < text.index("      kit_record_settings_check ")
+
+
+def _health_script(tmp_path: Path, runtime_env: str | None) -> str:
+    """backend_health with curl stubbed: the stub prints its arguments, then every header file."""
+    kit = tmp_path / "local"
+    if runtime_env is not None:
+        (kit / "kit" / "acme").mkdir(parents=True)
+        (kit / "kit" / "acme" / "runtime.env").write_text(runtime_env)
+    stub = (
+        'curl() { echo "ARGS $*"; local a; for a in "$@"; do\n'
+        '  case "$a" in @*) echo "HEADER $(cat "${a#@}")";; esac; done; }\n'
+    )
+    return "\n".join([
+        "set -euo pipefail", f'AJNA_LOCAL_DIR="{kit}"', "PORT_BACKEND=18000",
+        "kit_app() { echo acme; }", stub, _function("_env_val"),
+        _function("kit_origin_secret"), _function("backend_health"), "backend_health",
+    ])
+
+
+@needs_bash_git
+def test_the_direct_health_call_sends_the_kit_origin_secret_in_a_header_file(tmp_path):
+    origin = secrets.token_hex(12)   # a fake, made per run
+    out = _bash(_health_script(tmp_path, f"APP_PREFIX=acme\nAJNA_ORIGIN_VERIFY_SECRET={origin}\n"))
+    assert out.returncode == 0, out.stderr
+    assert f"HEADER X-Ajna-Origin-Verify: {origin}" in out.stdout
+    args = next(line for line in out.stdout.splitlines() if line.startswith("ARGS"))
+    assert origin not in args, "the secret must never be a curl argument (process list)"
+    assert "http://localhost:18000/health" in args
+
+
+@needs_bash_git
+@pytest.mark.parametrize("runtime_env", [None, "APP_PREFIX=acme\n"])
+def test_the_direct_health_call_sends_no_header_without_a_kit_secret(tmp_path, runtime_env):
+    out = _bash(_health_script(tmp_path, runtime_env))
+    assert out.returncode == 0, out.stderr
+    assert "HEADER" not in out.stdout and "-H" not in out.stdout
+
+
+def test_wait_backend_uses_the_header_aware_health_call():
+    assert "until backend_health" in _function("wait_backend")
+    assert "curl" not in _function("wait_backend")
+
+
+def test_the_compose_healthcheck_sends_the_origin_header_when_the_secret_is_set():
+    health = _service("backend").split("healthcheck:", 1)[1].split("interval:", 1)[0]
+    assert "os.environ.get('AJNA_ORIGIN_VERIFY_SECRET')" in health
+    assert "'X-Ajna-Origin-Verify': s" in health

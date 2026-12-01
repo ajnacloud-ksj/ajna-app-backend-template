@@ -62,7 +62,8 @@ def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_PREFIX=ac
         f'BACKEND_ENV="{env_file}"; SETUP_MARKER="{marker}"; AJNA_LOCAL_DIR="{local}"',
         # The fake compose call logs its arguments and prints the provision CLI's answer.
         f"dc() {{ printf '%s\\n' \"$*\" >> \"{calls}\"; printf '%s\\n' '{line}'; return {cli_rc}; }}",
-        _function("_env_val"), _function("kit_app"), _function("wait_backend"),
+        _function("_env_val"), _function("kit_app"), _function("kit_origin_secret"),
+        _function("backend_health"), _function("wait_backend"),
         _function("cmd_db_setup"),
         # plain: called as dev.sh calls it (a plain command, so `set -e` is live inside it; an
         # `if` would switch it off); the process exit code is then the result.
@@ -155,7 +156,8 @@ def test_db_setup_waits_for_the_backend_and_an_unhealthy_one_is_an_error(tmp_pat
 
 
 def test_the_backend_wait_uses_the_apps_own_health_route():
-    body = _function("wait_backend")
+    assert "until backend_health" in _function("wait_backend")
+    body = _function("backend_health")
     assert '"http://localhost:$PORT_BACKEND/health"' in body
     assert "/v1/health" not in DEV_SH.read_text(encoding="utf-8")   # the route no app serves
 
