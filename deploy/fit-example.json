@@ -1,0 +1,23 @@
+{
+  "lambda_env": {
+    "APP_NAME": "{{app-name}}",
+    "APP_PREFIX": "{{app-name}}",
+    "ENVIRONMENT": "dev",
+    "AWS_REGION": "ap-south-1"
+  },
+  "config": {
+    "AJNA_DATA_AREA": "per-app",
+    "AUTH_MODE": "cognito",
+    "COGNITO_USER_POOL_ID": "ap-south-1_EXAMPLE00",
+    "COGNITO_CLIENT_ID": "exampleclient00000000000a",
+    "IBEX_API_URL": "https://ibexapi.example.test",
+    "TENANT_ID": "{{app-name}}",
+    "DB_NAMESPACE": "default",
+    "FEATURE_ITEMS_CRUD": "true",
+    "IBEX_AUDIT_ENABLED": "true",
+    "IBEX_RBAC_ENABLED": "true"
+  },
+  "secrets": [
+    "AJNA_ORIGIN_VERIFY_SECRET"
+  ]
+}
