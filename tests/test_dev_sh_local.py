@@ -1128,3 +1128,22 @@ def test_the_compose_healthcheck_sends_the_origin_header_when_the_secret_is_set(
     health = _service("backend").split("healthcheck:", 1)[1].split("interval:", 1)[0]
     assert "os.environ.get('AJNA_ORIGIN_VERIFY_SECRET')" in health
     assert "'X-Ajna-Origin-Verify': s" in health
+
+
+
+def test_the_local_ports_listen_on_loopback_unless_named():
+    """A local app is never published on every interface (any network the laptop joins could reach
+    it). Both ports bind ${AJNA_BIND_ADDR:-127.0.0.1}: loopback by default, another address only on
+    purpose."""
+    lines = (ROOT / "docker-compose.local.yml").read_text().splitlines()
+    published = []
+    for i, line in enumerate(lines):
+        if line.strip() == "ports:":
+            j = i + 1
+            while j < len(lines) and (lines[j].strip().startswith("-") or lines[j].strip().startswith("#")):
+                if lines[j].strip().startswith("-"):
+                    published.append(lines[j].strip()[1:].strip().strip('"'))
+                j += 1
+    assert len(published) >= 2, published                       # the backend and the UI
+    for port in published:
+        assert port.startswith("${AJNA_BIND_ADDR:-127.0.0.1}:"), port

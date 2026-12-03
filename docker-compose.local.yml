@@ -37,7 +37,10 @@ services:
     # comes from the host's git (dev.sh): a worktree mount has no usable .git.
     command: ["sh", "/var/task/local_start.sh"]
     ports:
-      - "${PORT_BACKEND:-8000}:8000"
+      # Loopback only by default: a local app is never reachable from the network the laptop is
+      # on. AJNA_BIND_ADDR names another address on purpose (e.g. the Tailscale address, when the
+      # platform's door on another machine is this app's upstream).
+      - "${AJNA_BIND_ADDR:-127.0.0.1}:${PORT_BACKEND:-8000}:8000"
     env_file:
       - .env
       # The scheduler's dispatch token for the app's job receiver (POST /_ajna/scheduler/<fn>):
@@ -129,7 +132,7 @@ services:
     image: node:20-alpine
     working_dir: /app
     ports:
-      - "${PORT_UI:-5173}:5173"
+      - "${AJNA_BIND_ADDR:-127.0.0.1}:${PORT_UI:-5173}:5173"
     environment:
       NODE_ENV: development
       # The cloud's shape: the page calls its OWN host at /api/v1 (CloudFront, and the local
