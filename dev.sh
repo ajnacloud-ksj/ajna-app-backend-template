@@ -846,13 +846,13 @@ dc() {
   local app runtime_key deploy_key
   app="$(kit_app)"
   runtime_key="$AJNA_LOCAL_DIR/kit/$app/runtime.pem"; deploy_key="$AJNA_LOCAL_DIR/kit/$app/deploy.pem"
-  local runtime_env="$AJNA_LOCAL_DIR/kit/$app/runtime.env" files=(-f "$COMPOSE_FILE") run=()
+  local runtime_env="$AJNA_LOCAL_DIR/kit/$app/runtime.env" files=(-f "$COMPOSE_FILE")
   if [ "${PLATFORM_MODE:-0}" = "1" ]; then
     # Remote platform: no local kit file at all (the values are in dev.sh's memory).
     runtime_key=/nonexistent; deploy_key=/nonexistent
     runtime_env="$SCRIPT_DIR/.local/no-kit-env"
     [ -f "$runtime_env" ] || { : > "$runtime_env"; chmod 600 "$runtime_env"; }
-    files+=(-f "$PLATFORM_OVERLAY"); run=(platform_env_run)
+    files+=(-f "$PLATFORM_OVERLAY")
   fi
   if [ -z "$app" ] || [ ! -f "$runtime_key" ] || [ ! -f "$deploy_key" ]; then
     [ -f "$SCRIPT_DIR/.local/no-kit-key" ] || { : > "$SCRIPT_DIR/.local/no-kit-key"; chmod 600 "$SCRIPT_DIR/.local/no-kit-key"; }
@@ -873,7 +873,7 @@ dc() {
   UI_DIR="$UI_DIR" \
   PORT_BACKEND=$PORT_BACKEND \
   PORT_UI=$PORT_UI \
-    ${run[@]+"${run[@]}"} docker compose -p "$PROJECT_NAME" "${files[@]}" "$@"
+    docker compose -p "$PROJECT_NAME" "${files[@]}" "$@"
 }
 
 # ── Commands ──────────────────────────────────────────────────────────────────
@@ -1056,10 +1056,16 @@ cmd_start() {
       info "The data service or the kit's runtime identity changed — recreating the backend"
     fi
   fi
+  # Remote platform: the backend's tmpfs is empty after every create, so the backend is always
+  # recreated and handed the key and runtime env again (dev_platform.sh platform_deliver).
+  [ "${PLATFORM_MODE:-0}" = "1" ] && recreate="--force-recreate"
   if [ -n "$svc" ]; then
     dc up -d --build $recreate "$svc"
   else
     dc up -d --build $recreate
+  fi
+  if [ "${PLATFORM_MODE:-0}" = "1" ] && { [ -z "$svc" ] || [ "$svc" = "backend" ]; }; then
+    platform_deliver || exit 1
   fi
   # Recorded only after a successful up: a failed start recreates again next time.
   if [ -n "${BACKEND_FP:-}" ]; then

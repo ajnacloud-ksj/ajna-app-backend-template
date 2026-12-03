@@ -12,12 +12,14 @@
 #   * the app's runtime.env and runtime.pem from the platform machine's kit, one `ssh` read each
 #     (BatchMode: no password prompt). Both reads must succeed and be well formed before compose
 #     runs; on any failure nothing is written and nothing starts.
-#   * the values live in dev.sh's memory and go to the backend container as ENVIRONMENT only:
-#     never a file on this machine. The compose overlay dev.sh writes lists NAMES only.
-#   * the key reaches the container as AJNA_KIT_RUNTIME_KEY_PEM; local_start.sh writes it to a
-#     tmpfs file (0400) and unsets the variable before the app starts (local_kit_key.sh).
-#     Known limit: the value stays in the container's config (`docker inspect`) while the
-#     container exists. `./dev.sh stop` removes the container.
+#   * the values live in dev.sh's memory only, never in a file on this machine and never in the
+#     container's configuration (no environment, no argument, no label: nothing `docker inspect`
+#     shows). After the backend container starts, dev.sh streams the key and the runtime env on
+#     `docker exec` STDIN into a tmpfs in the container (/run/ajna-kit); local_start.sh waits for
+#     them, loads them (local_kit_key.sh) and only then starts the app. A recreated or restarted
+#     container has an empty tmpfs and waits again: run ./dev.sh start.
+#   * the compose overlay dev.sh writes holds only non-secret settings (the platform URLs, the
+#     zone, the kit's constant settings) and the tmpfs.
 #   * no deploy key: the platform machine's runner deploys the app, so db-setup here refuses.
 #
 # Safety: every platform host the app will call (the kit's URLs, cockpit.<zone>, ibexapi.<zone>,
@@ -118,6 +120,10 @@ platform_read() {
     case "${line#*=}" in \"*|\'*) error "Remote platform: runtime.env quotes the value of $name (refused: the kit writes plain values)"; return 1 ;; esac
     case "$reserved" in *" $name "*) error "Remote platform: runtime.env sets $name, which dev.sh and the compose own (refused)"; return 1 ;; esac
   done <<< "$env_text"
+  # The door stamps the origin header with this secret, and the SDK refuses a request without
+  # it. Without the secret any tailnet peer could call the backend directly on its port.
+  printf '%s\n' "$env_text" | grep -qE '^AJNA_ORIGIN_VERIFY_SECRET=.+' \
+    || { error "Remote platform: the kit's runtime.env has no AJNA_ORIGIN_VERIFY_SECRET: refused (the backend would answer any tailnet peer)"; return 1; }
   [[ "$(printf '%s\n' "$pem" | head -1)" =~ ^-----BEGIN\ [A-Z\ ]*PRIVATE\ KEY-----$ ]] \
     && [[ "$(printf '%s\n' "$pem" | tail -1)" =~ ^-----END\ [A-Z\ ]*PRIVATE\ KEY-----$ ]] \
     || { error "Remote platform: runtime.pem on $host is not a PEM private key (refused)"; return 1; }
@@ -155,47 +161,58 @@ platform_bind_addr() {
   printf '%s\n' "$addr"
 }
 
-# The NAMES the backend gets from dev.sh's process (values never go into the file).
-_platform_names() {
-  { printf '%s\n' "$PLATFORM_RUNTIME_ENV"; printf '%s\n' "$PLATFORM_KIT_ENV"; } | sed -n 's/^\([A-Z][A-Z0-9_]*\)=.*/\1/p'
-  printf '%s\n' IBEX_API_URL COCKPIT_API_URL AJNA_LOCAL_ZONE AJNA_KIT_RUNTIME_KEY_PEM
-}
-
-# The compose overlay for the remote mode: names only, the tmpfs for the key, the UI's zone.
+# The compose overlay for the remote mode: NON-SECRET settings only (the platform URLs, the zone,
+# the kit's constant settings), the tmpfs the key and runtime env are streamed into, and the flag
+# that makes local_start.sh wait for them. Nothing from runtime.env is written here.
 platform_write_overlay() {
-  local name
+  local line
   mkdir -p "$SCRIPT_DIR/.local"
   rm -f "$PLATFORM_OVERLAY"
   (
     umask 077
     {
-      echo "# Written by dev.sh (remote-platform mode). NAMES only: the values come from dev.sh's own"
-      echo "# process, read from the platform machine over ssh; none is ever written to a file."
+      echo "# Written by dev.sh (remote-platform mode). Non-secret settings only: the kit key and the"
+      echo "# runtime env reach the container on docker exec stdin (dev_platform.sh platform_deliver)."
       echo "services:"
       echo "  backend:"
       echo "    environment:"
-      _platform_names | sort -u | while IFS= read -r name; do echo "      - $name"; done
-      echo "      - AJNA_KIT_KEY_FILE=/run/ajna-kit/runtime.pem"
+      echo "      IBEX_API_URL: \"https://ibexapi.$PLATFORM_ZONE\""
+      echo "      COCKPIT_API_URL: \"https://cockpit.$PLATFORM_ZONE\""
+      echo "      AJNA_LOCAL_ZONE: \"$PLATFORM_ZONE\""
+      while IFS= read -r line; do
+        [ -n "$line" ] && echo "      ${line%%=*}: \"${line#*=}\""
+      done <<< "$PLATFORM_KIT_ENV"
+      echo "      AJNA_KIT_KEY_FILE: /run/ajna-kit/runtime.pem"
+      echo "      AJNA_KIT_DROP: /run/ajna-kit"
       echo "    tmpfs:"
       echo "      - /run/ajna-kit:mode=0700"
       echo "  ui:"
       echo "    environment:"
-      echo "      - AJNA_LOCAL_ZONE"
+      echo "      AJNA_LOCAL_ZONE: \"$PLATFORM_ZONE\""
     } > "$PLATFORM_OVERLAY"
   )
 }
 
-# Run a command with the platform's values in ITS environment only (a subshell).
-platform_env_run() {
-  (
-    local line
-    while IFS= read -r line; do
-      [ -n "$line" ] && export "${line%%=*}=${line#*=}"
-    done < <(printf '%s\n%s\n' "$PLATFORM_RUNTIME_ENV" "$PLATFORM_KIT_ENV")
-    export IBEX_API_URL="https://ibexapi.$PLATFORM_ZONE" COCKPIT_API_URL="https://cockpit.$PLATFORM_ZONE"
-    export AJNA_LOCAL_ZONE="$PLATFORM_ZONE" AJNA_KIT_RUNTIME_KEY_PEM="$PLATFORM_RUNTIME_PEM"
-    "$@"
-  )
+# Stream one value into a file in the backend container's tmpfs, on docker exec STDIN (never an
+# argument or an environment variable, so neither the process list nor the container's
+# configuration holds it). Written to a part file, then renamed.
+_platform_put() {
+  local cid="$1" name="$2" value="$3"
+  printf '%s\n' "$value" | docker exec -i "$cid" sh -c \
+    "umask 077 && cat > /run/ajna-kit/$name.part && mv /run/ajna-kit/$name.part /run/ajna-kit/$name"
+}
+
+# After the backend container started: the key, then the runtime env, then the ready marker
+# local_start.sh waits for.
+platform_deliver() {
+  local cid
+  cid="$(dc ps -q backend)" && [ -n "$cid" ] \
+    || { error "Remote platform: the backend container is not running: nothing delivered"; return 1; }
+  _platform_put "$cid" runtime.pem "$PLATFORM_RUNTIME_PEM" \
+    && _platform_put "$cid" runtime.env "$PLATFORM_RUNTIME_ENV" \
+    && docker exec "$cid" sh -c ': > /run/ajna-kit/ready' \
+    || { error "Remote platform: could not hand the kit key and runtime env to the backend (docker exec)"; return 1; }
+  info "Remote platform: kit key and runtime env handed to the backend (tmpfs, on stdin)"
 }
 
 # The cockpit record's settings come from the platform's kit; a .env value that differs is

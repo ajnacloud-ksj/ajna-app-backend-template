@@ -3,8 +3,8 @@ the local platform on another tailnet machine.
 
 The agreed conditions, each pinned here:
   1. each ssh read is all-or-nothing: on a failure or an empty value nothing is set or written;
-  2. the key reaches the app only as a tmpfs file (0400), and the variable is unset before the
-     app starts;
+  2. the key and the runtime env never reach the container's configuration (no environment, no
+     argument): they go on docker exec stdin into a tmpfs, the key 0400, before the app starts;
   3. no deploy key on this machine (db-setup refuses);
   4. every platform host must resolve to tailnet addresses only (100.64.0.0/10).
 The real functions run in bash with ssh, name lookup and Tailscale stubbed. Fake keys and tokens
@@ -39,9 +39,10 @@ def _fake_pem() -> str:
                       "-----END PRIVATE KEY-----"])
 
 
-def _runtime_env(token: str) -> str:
+def _runtime_env(token: str, origin: str = "origin-fake") -> str:
     return "\n".join([
         f"AJNA_SECRET_SCHEDULER_DISPATCH_TOKEN={token}",
+        f"AJNA_ORIGIN_VERIFY_SECRET={origin}",
         f"IBEX_SCHEDULER_URL=https://scheduler.{ZONE}",
         "APP_PREFIX=acme",
         "AJNA_DATA_AREA=per-app",
@@ -150,6 +151,22 @@ def test_a_malformed_read_is_refused(tmp_path, env_text, pem, why):
 
 
 @needs_bash
+@pytest.mark.parametrize("origin_line,why", [(None, "no AJNA_ORIGIN_VERIFY_SECRET"),
+                                             ("AJNA_ORIGIN_VERIFY_SECRET=", "not NAME=value")])
+def test_a_kit_without_an_origin_secret_is_refused(tmp_path, origin_line, why):
+    """Without the secret the SDK checks no origin header: any tailnet peer could call the backend
+    directly on its port."""
+    lines = [line for line in _runtime_env("t").splitlines() if not line.startswith("AJNA_ORIGIN_VERIFY_SECRET=")]
+    if origin_line:
+        lines.append(origin_line)
+    out = _harness(tmp_path, env_text="\n".join(lines), pem=_fake_pem(),
+                   body='platform_load ajna-mini && echo STARTED; echo "MODE=$PLATFORM_MODE PEM=${#PLATFORM_RUNTIME_PEM}"')
+    assert "STARTED" not in out.stdout and "MODE=0 PEM=0" in out.stdout
+    assert why in out.stderr
+    assert not (tmp_path / ".local").exists()
+
+
+@needs_bash
 @pytest.mark.parametrize("host", ["-oProxyCommand=x", "a b", "", "x;y"])
 def test_a_bad_host_name_is_refused_before_any_ssh(tmp_path, host):
     out = _harness(tmp_path, env_text=_runtime_env("t"), pem=_fake_pem(),
@@ -184,35 +201,88 @@ def test_a_record_setting_that_differs_in_env_is_refused(tmp_path):
     assert "STARTED" not in out.stdout and "APP_PREFIX=other" in out.stderr
 
 
-# ── the overlay: names only; the values only in the compose process ───────────────────────────
+# ── the overlay and the hand-over: the values never in the container's configuration ─────────
 
 @needs_bash
-def test_the_overlay_holds_names_only_and_the_values_reach_only_the_compose_process(tmp_path):
-    token, pem = secrets.token_hex(16), _fake_pem()
-    out = _harness(tmp_path, env_text=_runtime_env(token), pem=pem, body="\n".join([
-        "platform_load ajna-mini",
-        'platform_env_run sh -c \'printf "%s" "$AJNA_KIT_RUNTIME_KEY_PEM" > "$0/seen.pem"; '
-        'echo "TOKEN_OK=$([ "$AJNA_SECRET_SCHEDULER_DISPATCH_TOKEN" = "$1" ] && echo y)"; '
-        'echo "IBEX=$IBEX_API_URL COCKPIT=$COCKPIT_API_URL ZONE=$AJNA_LOCAL_ZONE"\' '
-        f'"{tmp_path}" "{token}"',
-        'echo "AFTER=${AJNA_KIT_RUNTIME_KEY_PEM:-unset}"',
-    ]))
+def test_the_overlay_holds_no_runtime_value_only_the_non_secret_settings(tmp_path):
+    token, origin, pem = secrets.token_hex(16), secrets.token_hex(16), _fake_pem()
+    out = _harness(tmp_path, env_text=_runtime_env(token, origin), pem=pem, body="platform_load ajna-mini")
     assert out.returncode == 0, out.stderr
-    assert "TOKEN_OK=y" in out.stdout
-    assert f"IBEX=https://ibexapi.{ZONE} COCKPIT=https://cockpit.{ZONE} ZONE={ZONE}" in out.stdout
-    assert "AFTER=unset" in out.stdout, "the values stay in the subshell"
-    assert (tmp_path / "seen.pem").read_text() == pem
     overlay = tmp_path / ".local" / "platform.compose.yml"
     text = overlay.read_text()
     assert stat.S_IMODE(overlay.stat().st_mode) == 0o600
-    assert token not in text and "PRIVATE KEY" not in text and "=https" not in text
-    for name in ("AJNA_SECRET_SCHEDULER_DISPATCH_TOKEN", "APP_PREFIX", "AJNA_KIT_RUNTIME_KEY_PEM",
-                 "IBEX_API_URL", "COCKPIT_API_URL", "AJNA_WORKLOAD_PROOF", "IBEX_CELL_ID"):
-        assert f"      - {name}\n" in text
-    assert "      - /run/ajna-kit:mode=0700\n" in text
-    assert "      - AJNA_KIT_KEY_FILE=/run/ajna-kit/runtime.pem\n" in text
-    for secret in (token, pem):
+    for value in (token, origin, "PRIVATE KEY", "AJNA_SECRET_", "AJNA_ORIGIN_VERIFY", "APP_PREFIX",
+                  "AJNA_KIT_RUNTIME_KEY_PEM"):
+        assert value not in text, value
+    for line in (f'IBEX_API_URL: "https://ibexapi.{ZONE}"', f'COCKPIT_API_URL: "https://cockpit.{ZONE}"',
+                 f'AJNA_LOCAL_ZONE: "{ZONE}"', 'AJNA_WORKLOAD_PROOF: "kit"', 'IBEX_CELL_ID: "local:dev:local-1"',
+                 "AJNA_KIT_KEY_FILE: /run/ajna-kit/runtime.pem", "AJNA_KIT_DROP: /run/ajna-kit",
+                 "- /run/ajna-kit:mode=0700"):
+        assert line in text, line
+    for secret in (token, origin, pem):
         assert secret not in out.stdout + out.stderr
+
+
+@needs_bash
+def test_the_hand_over_goes_on_stdin_only_key_then_env_then_ready(tmp_path):
+    token, pem = secrets.token_hex(16), _fake_pem()
+    log = tmp_path / "docker.log"
+    out = _harness(tmp_path, env_text=_runtime_env(token), pem=pem, body="\n".join([
+        "platform_load ajna-mini",
+        "dc() { echo cid123; }",
+        f'docker() {{ local n; n=$(ls "{tmp_path}"/stdin.* 2>/dev/null | wc -l | tr -d " ");'
+        f' echo "ARGS $*" >> "{log}"; case "$*" in "exec -i "*) cat > "{tmp_path}/stdin.$n";; esac; }}',
+        "platform_deliver",
+    ]))
+    assert out.returncode == 0, out.stderr
+    calls = log.read_text().splitlines()
+    assert [c.split("/run/ajna-kit/", 1)[1].split(".part")[0] if ".part" in c else c for c in calls[:2]] == ["runtime.pem", "runtime.env"]
+    assert all(c.startswith("ARGS exec -i cid123 sh -c ") for c in calls[:2])
+    assert calls[2] == "ARGS exec cid123 sh -c : > /run/ajna-kit/ready"
+    for secret in (token, pem):
+        assert secret not in log.read_text(), "a value must never be a docker argument"
+        assert secret not in out.stdout + out.stderr
+    assert (tmp_path / "stdin.0").read_text() == pem + "\n"
+    assert token in (tmp_path / "stdin.1").read_text()
+
+
+@needs_bash
+def test_no_hand_over_when_the_backend_is_not_running(tmp_path):
+    out = _harness(tmp_path, env_text=_runtime_env("t"), pem=_fake_pem(), body="\n".join([
+        "platform_load ajna-mini", "dc() { :; }", 'docker() { echo "DOCKER $*"; }',
+        "platform_deliver && echo DELIVERED"]))
+    assert "DELIVERED" not in out.stdout and "DOCKER" not in out.stdout
+    assert "not running" in out.stderr
+
+
+needs_docker = pytest.mark.skipif(
+    not shutil.which("docker") or subprocess.run(["docker", "info"], capture_output=True).returncode != 0,
+    reason="needs a running Docker")
+
+
+@needs_bash
+@needs_docker
+def test_live_docker_inspect_holds_neither_the_key_nor_the_token(tmp_path):
+    """A real container with the overlay's tmpfs, handed over by the real platform_deliver: its
+    configuration (docker inspect) holds neither value; the tmpfs has both, the key 0400."""
+    token, pem = secrets.token_hex(16), _fake_pem()
+    name = f"ajna-kit-drop-test-{secrets.token_hex(4)}"
+    subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "--tmpfs", "/run/ajna-kit:mode=0700",
+                    "-e", "AJNA_KIT_DROP=/run/ajna-kit", "alpine:3.20", "sleep", "120"],
+                   check=True, capture_output=True)
+    try:
+        out = _harness(tmp_path, env_text=_runtime_env(token), pem=pem, body="\n".join([
+            "platform_load ajna-mini", f"dc() {{ docker ps -q --filter name={name}; }}", "platform_deliver"]))
+        assert out.returncode == 0, out.stderr
+        inspect = subprocess.run(["docker", "inspect", name], capture_output=True, text=True, check=True).stdout
+        assert token not in inspect and "PRIVATE KEY" not in inspect
+        inside = subprocess.run(["docker", "exec", name, "sh", "-c",
+                                 "cat /run/ajna-kit/runtime.env; stat -c %a /run/ajna-kit; ls /run/ajna-kit"],
+                                capture_output=True, text=True, check=True).stdout
+        assert f"AJNA_SECRET_SCHEDULER_DISPATCH_TOKEN={token}" in inside
+        assert "700" in inside and "ready" in inside and "runtime.pem" in inside
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
 
 
 @needs_bash
@@ -222,42 +292,70 @@ def test_no_bind_address_outside_the_tailnet(tmp_path):
     assert "BOUND" not in out.stdout and "not 100.64.0.0/10" in out.stderr
 
 
-# ── 2. the key in the container: a tmpfs file, 0400, the variable unset ────────────────────────
+# ── 2. in the container: wait for the hand-over, key 0400, env loaded, then the app ───────────
 
-def _kit_key(tmp_path: Path, mount_type: str, pem: str) -> subprocess.CompletedProcess:
+def _drop(tmp_path: Path, mount_type: str = "tmpfs", *, ready: bool = True, pem: str | None = None,
+          env_text: str | None = None, wait: int = 2) -> subprocess.CompletedProcess:
     d = tmp_path / "run-ajna-kit"
     d.mkdir()
     mounts = tmp_path / "mounts"
     mounts.write_text(f"overlay / overlay rw 0 0\n{mount_type} {d} {mount_type} rw 0 0\n")
-    script = (f'KIT_KEY_DIR="{d}" KIT_MOUNTS="{mounts}"; . "{KIT_KEY_SH}"; kit_key_from_env || exit 3; '
-              'sh -c \'echo "CHILD=${AJNA_KIT_RUNTIME_KEY_PEM:-unset} FILE=$AJNA_KIT_KEY_FILE"\'')
+    if pem is not None:
+        (d / "runtime.pem").write_text(pem + "\n")
+    if env_text is not None:
+        (d / "runtime.env").write_text(env_text + "\n")
+    if ready:
+        (d / "ready").write_text("")
+    script = (f'KIT_MOUNTS="{mounts}" KIT_DROP_WAIT_S={wait}; . "{KIT_KEY_SH}"; kit_load_drop || exit 3; '
+              'sh -c \'echo "CHILD_TOKEN=${AJNA_SECRET_SCHEDULER_DISPATCH_TOKEN:-unset} FILE=$AJNA_KIT_KEY_FILE '
+              'PREFIX=${APP_PREFIX:-unset} ODD=${ODD:-unset}"\'')
     return subprocess.run([SH, "-c", script], capture_output=True, text=True, timeout=30,
-                          env={"PATH": os.environ["PATH"], "AJNA_KIT_RUNTIME_KEY_PEM": pem})
+                          env={"PATH": os.environ["PATH"], "AJNA_KIT_DROP": str(d)})
 
 
 @pytest.mark.skipif(not SH, reason="needs sh")
-def test_the_key_goes_to_a_0400_tmpfs_file_and_the_variable_is_unset(tmp_path):
-    pem = _fake_pem()
-    out = _kit_key(tmp_path, "tmpfs", pem)
+def test_the_hand_over_is_loaded_the_key_0400_and_the_env_file_removed(tmp_path):
+    token, pem = secrets.token_hex(16), _fake_pem()
+    out = _drop(tmp_path, pem=pem, env_text=f"AJNA_SECRET_SCHEDULER_DISPATCH_TOKEN={token}\nAPP_PREFIX=acme\n"
+                                            "ODD=$(touch /tmp/never) `x` $HOME")
     assert out.returncode == 0, out.stderr
     key = tmp_path / "run-ajna-kit" / "runtime.pem"
-    assert f"CHILD=unset FILE={key}" in out.stdout, "the app process must not inherit the key"
+    assert f"CHILD_TOKEN={token} FILE={key} PREFIX=acme" in out.stdout
+    assert "ODD=$(touch /tmp/never) `x` $HOME" in out.stdout, "a value is never evaluated"
     assert stat.S_IMODE(key.stat().st_mode) == 0o400
-    assert key.read_text() == pem + "\n"
-    assert pem not in out.stdout + out.stderr
+    assert not (tmp_path / "run-ajna-kit" / "runtime.env").exists()
+    assert not (tmp_path / "run-ajna-kit" / "ready").exists()
 
 
 @pytest.mark.skipif(not SH, reason="needs sh")
-def test_a_directory_that_is_not_a_tmpfs_is_refused_and_nothing_is_written(tmp_path):
-    out = _kit_key(tmp_path, "ext4", _fake_pem())
+def test_a_directory_that_is_not_a_tmpfs_is_refused(tmp_path):
+    out = _drop(tmp_path, "ext4", pem=_fake_pem(), env_text="A=1")
     assert out.returncode == 3 and "not a tmpfs mount" in out.stderr
-    assert not (tmp_path / "run-ajna-kit" / "runtime.pem").exists()
 
 
-def test_local_start_writes_the_key_before_the_app_or_any_command_starts():
+@pytest.mark.skipif(not SH, reason="needs sh")
+def test_no_hand_over_in_time_stops_the_start(tmp_path):
+    out = _drop(tmp_path, ready=False, wait=1)
+    assert out.returncode == 3 and "run ./dev.sh start" in out.stderr
+
+
+@pytest.mark.skipif(not SH, reason="needs sh")
+@pytest.mark.parametrize("env_text", ["lower=1", "1A=2", "NOEQUALS", "A-B=1"])
+def test_a_bad_runtime_env_line_stops_the_start(tmp_path, env_text):
+    out = _drop(tmp_path, pem=_fake_pem(), env_text=env_text)
+    assert out.returncode == 3 and "not NAME=value" in out.stderr
+
+
+@pytest.mark.skipif(not SH, reason="needs sh")
+def test_an_incomplete_hand_over_stops_the_start(tmp_path):
+    out = _drop(tmp_path, pem=None, env_text="A=1")
+    assert out.returncode == 3 and "incomplete" in out.stderr
+
+
+def test_local_start_loads_the_hand_over_before_the_app_or_any_command_starts():
     text = (ROOT / "local_start.sh").read_text()
-    step = text.index("kit_key_from_env || exit 1")
-    assert text.index('if [ -n "${AJNA_KIT_RUNTIME_KEY_PEM:-}" ]; then') < step
+    step = text.index("kit_load_drop || exit 1")
+    assert text.index('if [ -n "${AJNA_KIT_DROP:-}" ]; then') < step
     assert step < text.index('exec "$@"') < text.index("exec python -m uvicorn")
 
 
@@ -288,14 +386,17 @@ def test_dev_sh_sources_the_remote_mode_and_its_compose_wrapper_mounts_no_local_
     dc = _dev_function("dc")
     remote = dc.split('if [ "${PLATFORM_MODE:-0}" = "1" ]; then', 1)[1].split("fi\n", 1)[0]
     assert "runtime_key=/nonexistent; deploy_key=/nonexistent" in remote
-    assert 'files+=(-f "$PLATFORM_OVERLAY"); run=(platform_env_run)' in remote
-    assert '${run[@]+"${run[@]}"} docker compose' in dc
+    assert 'files+=(-f "$PLATFORM_OVERLAY")' in remote
+    assert 'docker compose -p "$PROJECT_NAME" "${files[@]}" "$@"' in dc
 
 
 def test_start_loads_the_platform_before_compose_and_runs_no_local_db_setup():
     start = _dev_function("cmd_start")
     load = start.index('platform_load "$AJNA_PLATFORM_HOST" || exit 1')
     assert load < start.index("dc up -d --build")
+    # every remote start recreates the backend (empty tmpfs) and hands the values over after up
+    assert start.index('[ "${PLATFORM_MODE:-0}" = "1" ] && recreate="--force-recreate"') < start.index("dc up -d --build")
+    assert start.rindex("dc up -d --build") < start.index("platform_deliver || exit 1")
     remote = start[load:start.index("elif [ -z \"$svc\" ]")]
     assert "_FIRST_START=0" in remote
     for local_only in ("ibex_start", "kit_setup", "kit_admin_key"):
