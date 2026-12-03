@@ -359,7 +359,8 @@ def test_preflight_leaves_the_projects_own_running_containers_alone():
 
 
 def test_db_setup_is_the_deploy_actor_and_start_wires_kit_tokens():
-    start = _function("cmd_start")
+    # The LOCAL platform branch (the remote-platform branch before it makes no kit identities).
+    start = _function("cmd_start").split('elif [ -z "$svc" ] || [ "$svc" = "backend" ]; then', 1)[1]
     for step in ("check_current", "kit_admin_key", "ibex_start", "kit_setup"):
         assert step in start, step
     calls = [m.group(1) for m in re.finditer(r"^\s+(check_current|kit_admin_key|ibex_start|kit_setup)\b",
@@ -422,7 +423,7 @@ def _kit_setup_with(tmp_path, env_output: str):
         'IBEX_CONTAINER_URL=http://host.docker.internal:9000', fake,
         _function("_env_val"), _function("_set_env_kv"), _function("kit_app"),
         re.search(r"^KIT_ENV_NAMES=.*$", DEV_SH.read_text(encoding="utf-8"), re.M).group(0),
-        _function("kit_setup"),
+        _function("kit_env_lines"), _function("kit_setup"),
         'kit_setup', 'echo RC=0',
     ])
     out = _bash(script, env={"PATH": "/usr/bin:/bin"})
@@ -468,7 +469,9 @@ def test_the_scheduler_token_comes_only_from_the_kit_file_on_the_backend():
         path = ROOT / name
         if path.exists():
             assert TOKEN not in path.read_text(encoding="utf-8"), name
-    assert 'AJNA_KIT_RUNTIME_ENV="$AJNA_LOCAL_DIR/kit/$app/runtime.env"' in _function("dc")
+    dc = _function("dc")
+    assert 'local runtime_env="$AJNA_LOCAL_DIR/kit/$app/runtime.env"' in dc
+    assert 'AJNA_KIT_RUNTIME_ENV="$runtime_env"' in dc
 
 
 def _runtime_env_check(tmp_path, mode=None):
