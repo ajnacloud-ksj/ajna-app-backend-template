@@ -736,8 +736,11 @@ local_login_env_check() {
 # warns. './dev.sh pull' brings every clone up to date. A worktree on another commit counts by
 # its HEAD, the same way.
 check_current() {
-  local entry repo_path remote branch kind name behind stale=0
-  for entry in "${IBEX_REPOS[@]/%/|lib}" "$AJNA_SDK_PATH|x|$SDK_BRANCH|lib" \
+  local entry repo_path remote branch kind name behind stale=0 data=()
+  # The local data service's repos count only when this machine runs it: in the remote-platform
+  # mode (AJNA_PLATFORM_HOST) the data service is the platform machine's.
+  [ -n "${AJNA_PLATFORM_HOST:-}" ] || data=("${IBEX_REPOS[@]/%/|lib}")
+  for entry in ${data[@]+"${data[@]}"} "$AJNA_SDK_PATH|x|$SDK_BRANCH|lib" \
                "$AJNA_BRICKS_PATH|x|$BRICKS_BRANCH|lib" \
                "$UI_DIR|x|$UI_BRANCH|app" "$PLUGINS_DIR|x|$PLUGINS_BRANCH|app" \
                "$SCRIPT_DIR|x|$SELF_BRANCH|app"; do
