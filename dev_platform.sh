@@ -250,6 +250,17 @@ platform_load() {
   info "Remote platform: $host on $zone; this app publishes on $addr (tailnet only)"
 }
 
+# Start the backend in the remote mode. Its start waits for the hand-over (local_kit_key.sh), and
+# the UI waits for a HEALTHY backend: one `up` of both would wait for the health that only the
+# hand-over after it can give (a deadlock until the backend's wait ends). So the backend starts
+# ALONE (compose waits for no health then; recreated: an empty tmpfs needs a new hand-over), gets
+# the hand-over, and the caller starts the rest.
+platform_up() {
+  dc up -d --build --force-recreate --no-deps backend \
+    || { error "Remote platform: the backend did not start"; return 1; }
+  platform_deliver
+}
+
 # What the backend runs against in the remote mode, as one hash (never a value).
 platform_fingerprint() {
   { printf 'platform %s\n' "$PLATFORM_ZONE"

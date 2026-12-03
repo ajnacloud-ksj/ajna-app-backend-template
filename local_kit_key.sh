@@ -45,6 +45,13 @@ kit_load_drop() {
     export "$line"
   done < "$dir/runtime.env"
   rm -f "$dir/runtime.env" "$dir/ready" || return 1
+  # The compose healthcheck's direct /health call needs the origin header, and the secret is not
+  # in the container's config: it reads it from this tmpfs file (owner-read-only).
+  if [ -n "${AJNA_ORIGIN_VERIFY_SECRET:-}" ]; then
+    rm -f "$dir/origin-verify" || return 1
+    (umask 077 && printf '%s' "$AJNA_ORIGIN_VERIFY_SECRET" > "$dir/origin-verify") || return 1
+    chmod 0400 "$dir/origin-verify" || return 1
+  fi
   AJNA_KIT_KEY_FILE="$dir/runtime.pem"
   export AJNA_KIT_KEY_FILE
 }
