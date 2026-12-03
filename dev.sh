@@ -736,8 +736,11 @@ local_login_env_check() {
 # warns. './dev.sh pull' brings every clone up to date. A worktree on another commit counts by
 # its HEAD, the same way.
 check_current() {
-  local entry repo_path remote branch kind name behind stale=0
-  for entry in "${IBEX_REPOS[@]/%/|lib}" "$AJNA_SDK_PATH|x|$SDK_BRANCH|lib" \
+  local entry repo_path remote branch kind name behind stale=0 data=()
+  # The local data service's repos count only when this machine runs it: in the remote-platform
+  # mode (AJNA_PLATFORM_HOST) the data service is the platform machine's.
+  [ -n "${AJNA_PLATFORM_HOST:-}" ] || data=("${IBEX_REPOS[@]/%/|lib}")
+  for entry in ${data[@]+"${data[@]}"} "$AJNA_SDK_PATH|x|$SDK_BRANCH|lib" \
                "$AJNA_BRICKS_PATH|x|$BRICKS_BRANCH|lib" \
                "$UI_DIR|x|$UI_BRANCH|app" "$PLUGINS_DIR|x|$PLUGINS_BRANCH|app" \
                "$SCRIPT_DIR|x|$SELF_BRANCH|app"; do
@@ -1056,16 +1059,17 @@ cmd_start() {
       info "The data service or the kit's runtime identity changed — recreating the backend"
     fi
   fi
-  # Remote platform: the backend's tmpfs is empty after every create, so the backend is always
-  # recreated and handed the key and runtime env again (dev_platform.sh platform_deliver).
-  [ "${PLATFORM_MODE:-0}" = "1" ] && recreate="--force-recreate"
+  # Remote platform: the backend starts ALONE first and gets the key and runtime env
+  # (dev_platform.sh platform_up); only then the rest, which waits for a healthy backend. The
+  # second `up` must not recreate the backend (its tmpfs would be empty again).
+  if [ "${PLATFORM_MODE:-0}" = "1" ] && { [ -z "$svc" ] || [ "$svc" = "backend" ]; }; then
+    platform_up || exit 1
+    recreate=""
+  fi
   if [ -n "$svc" ]; then
     dc up -d --build $recreate "$svc"
   else
     dc up -d --build $recreate
-  fi
-  if [ "${PLATFORM_MODE:-0}" = "1" ] && { [ -z "$svc" ] || [ "$svc" = "backend" ]; }; then
-    platform_deliver || exit 1
   fi
   # Recorded only after a successful up: a failed start recreates again next time.
   if [ -n "${BACKEND_FP:-}" ]; then

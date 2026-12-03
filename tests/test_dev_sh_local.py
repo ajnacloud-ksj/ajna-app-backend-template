@@ -1129,7 +1129,8 @@ def test_wait_backend_uses_the_header_aware_health_call():
 
 def test_the_compose_healthcheck_sends_the_origin_header_when_the_secret_is_set():
     health = _service("backend").split("healthcheck:", 1)[1].split("interval:", 1)[0]
-    assert "os.environ.get('AJNA_ORIGIN_VERIFY_SECRET')" in health
+    assert "os.environ.get('AJNA_ORIGIN_VERIFY_SECRET') or (open(f).read().strip()" in health
+    assert "f = '/run/ajna-kit/origin-verify'" in health      # the remote-platform hand-over's file
     assert "'X-Ajna-Origin-Verify': s" in health
 
 
