@@ -158,6 +158,8 @@ def test_db_setup_waits_for_the_backend_and_an_unhealthy_one_is_an_error(tmp_pat
 def test_the_backend_wait_uses_the_apps_own_health_route():
     assert "until backend_health" in _function("wait_backend")
     body = _function("backend_health")
-    assert '"http://localhost:$PORT_BACKEND/health"' in body
+    # The address the backend publishes on: loopback by default, the tailnet address in the
+    # remote-platform mode (AJNA_BIND_ADDR).
+    assert '"http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND/health"' in body
     assert "/v1/health" not in DEV_SH.read_text(encoding="utf-8")   # the route no app serves
 

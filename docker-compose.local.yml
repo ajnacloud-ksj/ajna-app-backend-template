@@ -65,6 +65,7 @@ services:
       - ./src:/var/task/src:ro
       - ./local_dev.py:/var/task/local_dev.py:ro
       - ./local_start.sh:/var/task/local_start.sh:ro
+      - ./local_kit_key.sh:/var/task/local_kit_key.sh:ro
       # The platform libraries, read-write: `pip install -e` writes an .egg-info folder into
       # each tree (both repos gitignore *.egg-info/ and build/).
       - ${AJNA_SDK_PATH:?dev.sh sets AJNA_SDK_PATH}:/ajna-cloud-sdk

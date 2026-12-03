@@ -54,6 +54,13 @@ for module, mount in ((ajna_cloud, "/ajna-cloud-sdk/"),
         sys.exit(f"{module.__name__} is not the mounted checkout: {where}")
 PY
 
+# Remote-platform mode (dev.sh dev_platform.sh): wait for the kit key and runtime env that dev.sh
+# streams into the tmpfs on docker exec stdin, and load them BEFORE the app or any command starts.
+if [ -n "${AJNA_KIT_DROP:-}" ]; then
+  . /var/task/local_kit_key.sh
+  kit_load_drop || exit 1
+fi
+
 if [ "$#" -gt 0 ]; then
   exec "$@"
 fi

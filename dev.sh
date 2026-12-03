@@ -26,6 +26,9 @@ SETUP_MARKER="$SCRIPT_DIR/.db_setup_done"
 # .env lives alongside dev.sh inside {app}-backend/
 BACKEND_ENV="$SCRIPT_DIR/.env"
 BACKEND_ENV_EXAMPLE="$SCRIPT_DIR/.env.example"
+# The remote-platform mode (AJNA_PLATFORM_HOST): its own file, see there.
+# shellcheck source=dev_platform.sh
+. "$SCRIPT_DIR/dev_platform.sh"
 # UI repo is expected as a sibling directory
 # Override UI_DIR to use another checkout (for example a worktree of the UI repo).
 UI_DIR="${UI_DIR:-$SCRIPT_DIR/../${PROJECT_NAME}-ui}"
@@ -592,9 +595,18 @@ kit_setup() {
   info "Kit tokens: registering $app's runtime and deploy identities (the cockpit installs the app) ..."
   kit_local identities --app "$app" --api-url "$IBEX_CONTAINER_URL" \
     || { error "kit_local identities failed (is the local data service running with this machine's admin key?)"; return 1; }
-  # Read ALL of kit_local's output first and check every name; write only when none is refused,
-  # so a refused run leaves .env exactly as it was (no half-written settings).
-  local out name
+  # Write only when every line passed (kit_env_lines), so a refused run leaves .env as it was.
+  local lines
+  lines="$(kit_env_lines "$app")" || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] && _set_env_kv "${line%%=*}" "${line#*=}"
+  done <<< "$lines"
+}
+
+# The app's kit settings from kit_local (KIT_ENV_NAMES only), printed as NAME=value lines. ALL of
+# kit_local's output is read and checked first: a key name anywhere refuses the whole run.
+kit_env_lines() {
+  local app="$1" out line name
   out="$(kit_local env --app "$app")" || { error "kit_local env failed"; return 1; }
   while IFS= read -r line; do
     name="${line%%=*}"
@@ -607,8 +619,8 @@ kit_setup() {
     name="${line%%=*}"
     case "$name" in ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE) continue ;; esac   # per service (compose)
     case " $KIT_ENV_NAMES " in
-      *" $name "*) _set_env_kv "$name" "${line#*=}" ;;
-      *) warn "kit_local printed $name, which is not a kit setting: not written to .env" ;;
+      *" $name "*) printf '%s\n' "$line" ;;
+      *) warn "kit_local printed $name, which is not a kit setting: not used" ;;
     esac
   done <<< "$out"
 }
@@ -834,13 +846,21 @@ dc() {
   local app runtime_key deploy_key
   app="$(kit_app)"
   runtime_key="$AJNA_LOCAL_DIR/kit/$app/runtime.pem"; deploy_key="$AJNA_LOCAL_DIR/kit/$app/deploy.pem"
+  local runtime_env="$AJNA_LOCAL_DIR/kit/$app/runtime.env" files=(-f "$COMPOSE_FILE")
+  if [ "${PLATFORM_MODE:-0}" = "1" ]; then
+    # Remote platform: no local kit file at all (the values are in dev.sh's memory).
+    runtime_key=/nonexistent; deploy_key=/nonexistent
+    runtime_env="$SCRIPT_DIR/.local/no-kit-env"
+    [ -f "$runtime_env" ] || { : > "$runtime_env"; chmod 600 "$runtime_env"; }
+    files+=(-f "$PLATFORM_OVERLAY")
+  fi
   if [ -z "$app" ] || [ ! -f "$runtime_key" ] || [ ! -f "$deploy_key" ]; then
     [ -f "$SCRIPT_DIR/.local/no-kit-key" ] || { : > "$SCRIPT_DIR/.local/no-kit-key"; chmod 600 "$SCRIPT_DIR/.local/no-kit-key"; }
     [ -n "$app" ] && [ -f "$runtime_key" ] || runtime_key="$SCRIPT_DIR/.local/no-kit-key"
     [ -n "$app" ] && [ -f "$deploy_key" ] || deploy_key="$SCRIPT_DIR/.local/no-kit-key"
   fi
   APP_IMAGE="$PROJECT_NAME-backend" \
-  AJNA_KIT_RUNTIME_ENV="$AJNA_LOCAL_DIR/kit/$app/runtime.env" \
+  AJNA_KIT_RUNTIME_ENV="$runtime_env" \
   AJNA_KIT_DEPLOY_ENV="$SCRIPT_DIR/.local/kit-deploy.env" \
   AJNA_KIT_RUNTIME_KEY="$runtime_key" \
   AJNA_KIT_DEPLOY_KEY="$deploy_key" \
@@ -853,7 +873,7 @@ dc() {
   UI_DIR="$UI_DIR" \
   PORT_BACKEND=$PORT_BACKEND \
   PORT_UI=$PORT_UI \
-    docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" "$@"
+    docker compose -p "$PROJECT_NAME" "${files[@]}" "$@"
 }
 
 # ── Commands ──────────────────────────────────────────────────────────────────
@@ -970,6 +990,7 @@ cmd_start() {
     case "$arg" in
       --local)  IBEX_MODE=local ;;
       --remote) IBEX_MODE=remote ;;
+      --platform=*) AJNA_PLATFORM_HOST="${arg#--platform=}" ;;
       *)        svc="$arg" ;;
     esac
   done
@@ -993,7 +1014,15 @@ cmd_start() {
   # IBEX_ENV_CHANGED is set by the inject/restore helpers when .env actually changes,
   # so we can force-recreate the backend below (Compose ignores env_file content changes).
   IBEX_ENV_CHANGED=0
-  if [ -z "$svc" ] || [ "$svc" = "backend" ]; then
+  if [ -n "${AJNA_PLATFORM_HOST:-}" ]; then
+    # Remote platform (dev_platform.sh): the platform machine's kit; no local data service, no
+    # kit identities made here, no deploy key. Every check passes before compose runs.
+    check_current
+    platform_load "$AJNA_PLATFORM_HOST" || exit 1
+    local_login_env_check
+    BACKEND_FP="$(platform_fingerprint)"
+    _FIRST_START=0   # the platform's runner deploys the app (db-setup refuses here)
+  elif [ -z "$svc" ] || [ "$svc" = "backend" ]; then
     if ibex_use_local; then
       check_current     # stale library or service checkouts stop the start
       kit_admin_key     # the local data service's admin key (this machine's one key)
@@ -1027,10 +1056,16 @@ cmd_start() {
       info "The data service or the kit's runtime identity changed — recreating the backend"
     fi
   fi
+  # Remote platform: the backend's tmpfs is empty after every create, so the backend is always
+  # recreated and handed the key and runtime env again (dev_platform.sh platform_deliver).
+  [ "${PLATFORM_MODE:-0}" = "1" ] && recreate="--force-recreate"
   if [ -n "$svc" ]; then
     dc up -d --build $recreate "$svc"
   else
     dc up -d --build $recreate
+  fi
+  if [ "${PLATFORM_MODE:-0}" = "1" ] && { [ -z "$svc" ] || [ "$svc" = "backend" ]; }; then
+    platform_deliver || exit 1
   fi
   # Recorded only after a successful up: a failed start recreates again next time.
   if [ -n "${BACKEND_FP:-}" ]; then
@@ -1040,10 +1075,14 @@ cmd_start() {
 
   echo ""
   info "Services running:"
-  echo "  Backend  →  http://localhost:$PORT_BACKEND"
+  echo "  Backend  →  http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND"
   echo "  UI       →  $(ui_local_url)"
-  echo "  API docs →  http://localhost:$PORT_BACKEND/docs"
-  if ibex_available; then
+  echo "  API docs →  http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND/docs"
+  if [ "${PLATFORM_MODE:-0}" = "1" ]; then
+    echo "  Platform →  https://cockpit.$PLATFORM_ZONE  (on $AJNA_PLATFORM_HOST)"
+    echo "  The platform's door for this app needs this machine as its upstream:"
+    echo "    backend $AJNA_BIND_ADDR:$PORT_BACKEND   ui $AJNA_BIND_ADDR:$PORT_UI"
+  elif ibex_available; then
     echo "  IbexDB   →  $IBEX_LOCAL_URL  (local — zero latency)"
     echo "  MinIO    →  http://localhost:9005  (console: http://localhost:9006)"
   fi
@@ -1096,7 +1135,7 @@ cmd_restart() {
   # so --local / --remote are honored.
   local svc="" arg
   for arg in "$@"; do
-    case "$arg" in --local|--remote) ;; *) svc="$arg" ;; esac
+    case "$arg" in --local|--remote|--platform=*) ;; *) svc="$arg" ;; esac
   done
   cmd_stop "$svc" || true
   cmd_start "$@"
@@ -1119,7 +1158,7 @@ cmd_status() {
   if [ -f "$PORTS_FILE" ]; then
     echo ""
     info "Ports:"
-    echo "  Backend  →  http://localhost:$PORT_BACKEND"
+    echo "  Backend  →  http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND"
     echo "  UI       →  $(ui_local_url)"
   fi
   if ibex_available; then
@@ -1154,6 +1193,10 @@ BACKEND_WAIT_S="${BACKEND_WAIT_S:-90}"
 # from the app's runtime.env and never printed; empty with no kit (remote mode: the SDK checks none).
 kit_origin_secret() {
   local file
+  if [ "${PLATFORM_MODE:-0}" = "1" ]; then   # the platform's kit, in memory (dev_platform.sh)
+    printf '%s\n' "$PLATFORM_RUNTIME_ENV" | sed -n 's/^AJNA_ORIGIN_VERIFY_SECRET=//p' | head -1 | tr -d ' '
+    return 0
+  fi
   file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
   [ -r "$file" ] || return 0
   _env_val AJNA_ORIGIN_VERIFY_SECRET "$file" | tr -d ' '
@@ -1165,9 +1208,9 @@ backend_health() {
   local secret
   secret="$(kit_origin_secret)"
   if [ -n "$secret" ]; then
-    curl -sf -H @<(printf 'X-Ajna-Origin-Verify: %s\n' "$secret") "http://localhost:$PORT_BACKEND/health"
+    curl -sf -H @<(printf 'X-Ajna-Origin-Verify: %s\n' "$secret") "http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND/health"
   else
-    curl -sf "http://localhost:$PORT_BACKEND/health"
+    curl -sf "http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND/health"
   fi
 }
 
@@ -1175,7 +1218,7 @@ wait_backend() {
   local waited=0
   until backend_health &>/dev/null; do
     if [ "$waited" -ge "$BACKEND_WAIT_S" ]; then
-      error "The backend is not healthy on http://localhost:$PORT_BACKEND/health after ${BACKEND_WAIT_S}s. Check: ./dev.sh logs backend"
+      error "The backend is not healthy on http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND/health after ${BACKEND_WAIT_S}s. Check: ./dev.sh logs backend"
       return 1
     fi
     sleep 1; waited=$((waited+1))
@@ -1183,6 +1226,10 @@ wait_backend() {
 }
 
 cmd_db_setup() {
+  if [ -n "${AJNA_PLATFORM_HOST:-}" ]; then
+    error "Remote platform: the platform machine's runner deploys this app (./dev.sh deploy there); no deploy key comes to this machine"
+    return 1
+  fi
   load_ports
   wait_backend || return 1
   local tenant
