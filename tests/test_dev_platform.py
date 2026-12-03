@@ -325,6 +325,25 @@ def test_the_hand_over_is_loaded_the_key_0400_and_the_env_file_removed(tmp_path)
     assert stat.S_IMODE(key.stat().st_mode) == 0o400
     assert not (tmp_path / "run-ajna-kit" / "runtime.env").exists()
     assert not (tmp_path / "run-ajna-kit" / "ready").exists()
+    assert not (tmp_path / "run-ajna-kit" / "origin-verify").exists()   # no secret in this env
+
+
+@pytest.mark.skipif(not SH, reason="needs sh")
+def test_the_origin_secret_gets_its_own_0400_file_for_the_healthcheck(tmp_path):
+    origin = secrets.token_hex(16)
+    out = _drop(tmp_path, pem=_fake_pem(), env_text=f"AJNA_ORIGIN_VERIFY_SECRET={origin}\nAPP_PREFIX=acme")
+    assert out.returncode == 0, out.stderr
+    f = tmp_path / "run-ajna-kit" / "origin-verify"
+    assert f.read_text() == origin and stat.S_IMODE(f.stat().st_mode) == 0o400
+    assert origin not in out.stdout + out.stderr
+
+
+def _healthcheck_code(path: Path, port: int) -> str:
+    """The compose healthcheck's Python, aimed at a test file and port."""
+    line = next(l for l in (ROOT / "docker-compose.local.yml").read_text().splitlines()
+                if "urllib.request.urlopen" in l and "X-Ajna-Origin-Verify" in l)
+    code = line.strip()[3:-1]                                  # - "<code>"
+    return code.replace("/run/ajna-kit/origin-verify", str(path)).replace("localhost:8000", f"127.0.0.1:{port}")
 
 
 @pytest.mark.skipif(not SH, reason="needs sh")
@@ -471,6 +490,85 @@ def test_live_compose_the_backend_and_ui_start_with_the_hand_over(tmp_path):
             'docker inspect -f "{{.State.Status}}" "$(dc ps -q ui)"']))
         assert out.returncode == 0, out.stderr[-2000:]
         assert out.stdout.splitlines()[-2:] == ["healthy", "running"]
+    finally:
+        subprocess.run(["docker", "compose", "-p", project, "-f", str(compose), "down", "-t", "1"],
+                       capture_output=True)
+
+
+
+_HEADER_SERVER = """
+import http.server, os, sys
+want = sys.argv[2]
+class H(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.headers.get("X-Ajna-Origin-Verify") == want else 403)
+        self.end_headers()
+    def log_message(self, *a):
+        pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+"""
+
+
+@pytest.mark.parametrize("source,ok", [("env", True), ("file", True), ("none", False)])
+def test_the_healthcheck_sends_the_header_from_the_env_or_the_hand_over_file(tmp_path, source, ok):
+    """The compose healthcheck's own code against a server that answers 200 only WITH the header:
+    the secret comes from the env (local mode) or the tmpfs file (remote mode)."""
+    import socket
+    import sys
+    import time
+    origin = secrets.token_hex(16)
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    server = subprocess.Popen([sys.executable, "-c", _HEADER_SERVER, str(port), origin])
+    try:
+        time.sleep(0.5)
+        f = tmp_path / "origin-verify"
+        if source == "file":
+            f.write_text(origin)
+        env = {"PATH": os.environ["PATH"], **({"AJNA_ORIGIN_VERIFY_SECRET": origin} if source == "env" else {})}
+        out = subprocess.run([sys.executable, "-c", _healthcheck_code(f, port)], env=env,
+                             capture_output=True, text=True, timeout=20)
+        assert (out.returncode == 0) is ok, out.stderr[-400:]
+        assert origin not in out.stdout + out.stderr
+    finally:
+        server.kill()
+
+
+@needs_bash
+@needs_docker
+def test_live_compose_the_healthcheck_passes_through_the_real_loader_with_the_header(tmp_path):
+    """A python backend that loads the hand-over with the REAL local_kit_key.sh, then serves /health
+    only WITH the header; its healthcheck is the template's own. Healthy only through the file."""
+    project = f"ajna-kit-health-{secrets.token_hex(3)}"
+    (tmp_path / "server.py").write_text(_HEADER_SERVER.replace('want = sys.argv[2]',
+                                                               'want = os.environ["AJNA_ORIGIN_VERIFY_SECRET"]'))
+    health = next(l for l in (ROOT / "docker-compose.local.yml").read_text().splitlines()
+                  if "urllib.request.urlopen" in l and "X-Ajna-Origin-Verify" in l).strip()[2:]
+    compose = tmp_path / "c.yml"
+    compose.write_text(
+        "services:\n  backend:\n    image: python:3.12-alpine\n"
+        "    tmpfs: ['/run/ajna-kit:mode=0700']\n"
+        "    environment: {AJNA_KIT_DROP: /run/ajna-kit, KIT_DROP_WAIT_S: '60'}\n"
+        f"    volumes: ['{KIT_KEY_SH}:/k.sh:ro', '{tmp_path / 'server.py'}:/server.py:ro']\n"
+        "    command: ['sh', '-c', '. /k.sh && kit_load_drop && exec python /server.py 8000']\n"
+        "    healthcheck:\n      test: [CMD, python, -c, " + health + "]\n"
+        "      interval: 1s\n      retries: 60\n"
+        "  ui:\n    image: alpine:3.20\n    command: ['sleep', '300']\n"
+        "    depends_on: {backend: {condition: service_healthy}}\n")
+    token, origin = secrets.token_hex(16), secrets.token_hex(16)
+    try:
+        out = _harness(tmp_path, env_text=_runtime_env(token, origin), pem=_fake_pem(), body="\n".join([
+            "platform_load ajna-mini",
+            f'dc() {{ docker compose -p {project} -f "{compose}" "$@"; }}',
+            "platform_up", "dc up -d",
+            'docker inspect -f "{{.State.Health.Status}}" "$(dc ps -q backend)"']))
+        assert out.returncode == 0, out.stderr[-2000:]
+        assert out.stdout.splitlines()[-1] == "healthy"
+        inspect = subprocess.run(["docker", "compose", "-p", project, "-f", str(compose), "ps", "-q", "backend"],
+                                 capture_output=True, text=True).stdout.strip()
+        config = subprocess.run(["docker", "inspect", inspect], capture_output=True, text=True).stdout
+        assert origin not in config and token not in config
     finally:
         subprocess.run(["docker", "compose", "-p", project, "-f", str(compose), "down", "-t", "1"],
                        capture_output=True)
