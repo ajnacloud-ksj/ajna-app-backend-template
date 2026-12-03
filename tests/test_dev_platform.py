@@ -401,3 +401,31 @@ def test_start_loads_the_platform_before_compose_and_runs_no_local_db_setup():
     assert "_FIRST_START=0" in remote
     for local_only in ("ibex_start", "kit_setup", "kit_admin_key"):
         assert local_only not in remote
+
+
+
+@needs_bash
+@pytest.mark.parametrize("platform,checked_data", [("", True), ("ajna-mini", False)])
+def test_the_local_data_service_repos_are_checked_only_without_a_remote_platform(tmp_path, platform, checked_data):
+    """The remote mode runs no local data service, so its repos are not checked (a stale clone
+    there must not stop the start); the libraries the app mounts still are."""
+    repos = {}
+    for name in ("ibexdb", "sdk", "bricks", "ui", "plugins", "self"):
+        (tmp_path / name / ".git").mkdir(parents=True)
+        repos[name] = tmp_path / name
+    log = tmp_path / "git.log"
+    script = "\n".join([
+        "set -euo pipefail", 'error() { echo "ERROR $*" >&2; }', 'warn() { echo "WARN $*" >&2; }',
+        f'git() {{ echo "$2" >> "{log}"; case "$3" in fetch) return 0;; rev-list) echo 0;; *) basename "$2";; esac; }}',
+        f'IBEX_REPOS=("{repos["ibexdb"]}|x|main")',
+        f'AJNA_SDK_PATH="{repos["sdk"]}" AJNA_BRICKS_PATH="{repos["bricks"]}" UI_DIR="{repos["ui"]}"',
+        f'PLUGINS_DIR="{repos["plugins"]}" SCRIPT_DIR="{repos["self"]}"',
+        "SDK_BRANCH=main BRICKS_BRANCH=main UI_BRANCH=develop PLUGINS_BRANCH=main SELF_BRANCH=develop",
+        f'AJNA_PLATFORM_HOST="{platform}"', _dev_function("check_current"), "check_current; echo OK",
+    ])
+    out = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
+    assert "OK" in out.stdout, out.stderr
+    seen = set(log.read_text().split())
+    assert (str(repos["ibexdb"]) in seen) is checked_data
+    for name in ("sdk", "bricks", "ui", "plugins", "self"):
+        assert str(repos[name]) in seen, name
