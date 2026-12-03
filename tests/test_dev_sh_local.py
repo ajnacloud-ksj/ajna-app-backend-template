@@ -1151,3 +1151,10 @@ def test_the_local_ports_listen_on_loopback_unless_named():
     assert len(published) >= 2, published                       # the backend and the UI
     for port in published:
         assert port.startswith("${AJNA_BIND_ADDR:-127.0.0.1}:"), port
+
+
+
+def test_the_ui_gets_the_kit_zone_for_its_allowed_hosts():
+    """A kit on a real zone (AJNA_LOCAL_ZONE) sends that host name to the dev server; the UI's
+    dev-server-hosts.ts allows it only when the container has the zone. Unset: localtest.me."""
+    assert "      AJNA_LOCAL_ZONE: ${AJNA_LOCAL_ZONE:-localtest.me}\n" in _service("ui")

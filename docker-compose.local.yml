@@ -144,9 +144,13 @@ services:
       # .env edit, no backend port in the page.
       VITE_API_URL: "/api/v1"
       VITE_BACKEND_URL: "http://backend:8000"
-      # The page is served on 443 by the local stack's door (https://<org>.<app>.localtest.me):
+      # The page is served on 443 by the local stack's door (https://<org>.<app>.<zone>):
       # the HMR socket uses the page's port, not this container's.
       VITE_HMR_CLIENT_PORT: "443"
+      # The kit's ONE zone setting (ajna-cloud-bricks local/scripts/kit_zone.py): the dev server
+      # accepts the door's host names only for it (the UI's dev-server-hosts.ts). A kit on a real
+      # zone (the Mac mini: mini.samagra.cloud) exports it; unset, today's localtest.me.
+      AJNA_LOCAL_ZONE: ${AJNA_LOCAL_ZONE:-localtest.me}
     volumes:
       - ${UI_DIR:-../ui}:/app
       - ui_node_modules:/app/node_modules
