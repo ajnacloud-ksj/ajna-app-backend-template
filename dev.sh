@@ -1059,16 +1059,17 @@ cmd_start() {
       info "The data service or the kit's runtime identity changed — recreating the backend"
     fi
   fi
-  # Remote platform: the backend's tmpfs is empty after every create, so the backend is always
-  # recreated and handed the key and runtime env again (dev_platform.sh platform_deliver).
-  [ "${PLATFORM_MODE:-0}" = "1" ] && recreate="--force-recreate"
+  # Remote platform: the backend starts ALONE first and gets the key and runtime env
+  # (dev_platform.sh platform_up); only then the rest, which waits for a healthy backend. The
+  # second `up` must not recreate the backend (its tmpfs would be empty again).
+  if [ "${PLATFORM_MODE:-0}" = "1" ] && { [ -z "$svc" ] || [ "$svc" = "backend" ]; }; then
+    platform_up || exit 1
+    recreate=""
+  fi
   if [ -n "$svc" ]; then
     dc up -d --build $recreate "$svc"
   else
     dc up -d --build $recreate
-  fi
-  if [ "${PLATFORM_MODE:-0}" = "1" ] && { [ -z "$svc" ] || [ "$svc" = "backend" ]; }; then
-    platform_deliver || exit 1
   fi
   # Recorded only after a successful up: a failed start recreates again next time.
   if [ -n "${BACKEND_FP:-}" ]; then

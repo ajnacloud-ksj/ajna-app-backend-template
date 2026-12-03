@@ -394,9 +394,11 @@ def test_start_loads_the_platform_before_compose_and_runs_no_local_db_setup():
     start = _dev_function("cmd_start")
     load = start.index('platform_load "$AJNA_PLATFORM_HOST" || exit 1')
     assert load < start.index("dc up -d --build")
-    # every remote start recreates the backend (empty tmpfs) and hands the values over after up
-    assert start.index('[ "${PLATFORM_MODE:-0}" = "1" ] && recreate="--force-recreate"') < start.index("dc up -d --build")
-    assert start.rindex("dc up -d --build") < start.index("platform_deliver || exit 1")
+    # remote: the backend alone first with its hand-over (platform_up), THEN the rest, which
+    # must not recreate the backend again
+    up = start.index("platform_up || exit 1")
+    assert up < start.index("dc up -d --build $recreate")
+    assert start.index('recreate=""', up) < start.index("dc up -d --build $recreate")
     remote = start[load:start.index("elif [ -z \"$svc\" ]")]
     assert "_FIRST_START=0" in remote
     for local_only in ("ibex_start", "kit_setup", "kit_admin_key"):
@@ -429,3 +431,46 @@ def test_the_local_data_service_repos_are_checked_only_without_a_remote_platform
     assert (str(repos["ibexdb"]) in seen) is checked_data
     for name in ("sdk", "bricks", "ui", "plugins", "self"):
         assert str(repos[name]) in seen, name
+
+
+
+@needs_bash
+def test_platform_up_starts_the_backend_alone_then_hands_over(tmp_path):
+    """One `up` of the backend and the UI would wait for the backend's health, which only the
+    hand-over after it can give (a deadlock): the backend starts alone, recreated, then the
+    hand-over."""
+    out = _harness(tmp_path, env_text=_runtime_env("t"), pem=_fake_pem(), body="\n".join([
+        "platform_load ajna-mini",
+        'dc() { echo "DC $*"; }', 'platform_deliver() { echo "DELIVER"; }', "platform_up"]))
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.splitlines()[-2:] == ["DC up -d --build --force-recreate --no-deps backend", "DELIVER"]
+
+
+@needs_bash
+@needs_docker
+def test_live_compose_the_backend_and_ui_start_with_the_hand_over(tmp_path):
+    """The real start sequence on real compose: a backend that waits for the hand-over before it
+    is healthy, and a UI that waits for a healthy backend (as the template's compose)."""
+    project = f"ajna-kit-order-{secrets.token_hex(3)}"
+    compose = tmp_path / "c.yml"
+    compose.write_text(
+        "services:\n"
+        "  backend:\n    image: alpine:3.20\n    tmpfs: ['/run/ajna-kit:mode=0700']\n"
+        "    command: ['sh', '-c', 'until [ -f /run/ajna-kit/ready ]; do sleep 1; done; "
+        "touch /tmp/healthy; sleep 300']\n"
+        "    healthcheck: {test: ['CMD', 'test', '-f', '/tmp/healthy'], interval: 1s, retries: 60}\n"
+        "  ui:\n    image: alpine:3.20\n    command: ['sleep', '300']\n"
+        "    depends_on: {backend: {condition: service_healthy}}\n")
+    try:
+        out = _harness(tmp_path, env_text=_runtime_env("t"), pem=_fake_pem(), body="\n".join([
+            "platform_load ajna-mini",
+            f'dc() {{ docker compose -p {project} -f "{compose}" "$@"; }}',
+            "platform_up",
+            "dc up -d",
+            'docker inspect -f "{{.State.Health.Status}}" "$(dc ps -q backend)"',
+            'docker inspect -f "{{.State.Status}}" "$(dc ps -q ui)"']))
+        assert out.returncode == 0, out.stderr[-2000:]
+        assert out.stdout.splitlines()[-2:] == ["healthy", "running"]
+    finally:
+        subprocess.run(["docker", "compose", "-p", project, "-f", str(compose), "down", "-t", "1"],
+                       capture_output=True)
