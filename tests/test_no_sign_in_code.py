@@ -55,11 +55,15 @@ def test_the_org_door_sign_in_stays_the_sdk_handlers():
     assert ROUTES[("POST", "/v1/auth/oidc/refresh")] is oidc_session.oidc_refresh
 
 
-def test_auth_config_is_public_and_answers():
+def test_auth_config_is_public_and_answers(monkeypatch):
+    """Contract 7: it also answers the backend's env, and refuses when the env is unknown (no
+    default). The template runs with ENVIRONMENT=development (docker-compose.local.yml)."""
+    monkeypatch.setenv("ENVIRONMENT", "development")
     resp = ROUTES[("GET", "/v1/auth/config")]({"headers": {}}, {})
     assert resp["statusCode"] == 200
     body = json.loads(resp["body"])
     assert "provider" in body and "client_id" in body
+    assert body["env"] == "dev"
 
 
 # ── No file in the template teaches or calls password sign-in ────────────────────────────────
