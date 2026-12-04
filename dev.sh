@@ -833,6 +833,14 @@ local_pkg_version() {
   echo "${tag#v}${tag:+"+local"}"
 }
 
+# The UI's package-lock.json hash, for the UI service (docker-compose.local.yml UI_LOCK_HASH):
+# a changed lockfile changes the service's env, so Compose recreates the container, which then
+# runs `npm ci` (its stamp in the node_modules volume differs). No lockfile: "missing", and the
+# UI container stops with that name (npm ci needs a lockfile); other commands still work.
+ui_lock_hash() {
+  if [ -f "$UI_DIR/package-lock.json" ]; then _sha256 < "$UI_DIR/package-lock.json"; else echo missing; fi
+}
+
 dc() {
   load_ports
   # Bind-mount the per-app plugins repo as /app/local-plugins (normalized to an absolute path);
@@ -874,6 +882,7 @@ dc() {
   AJNA_BRICKS_VERSION="$(local_pkg_version "$AJNA_BRICKS_PATH")" \
   LOCAL_PLUGINS_DIR="$lp" \
   UI_DIR="$UI_DIR" \
+  UI_LOCK_HASH="$(ui_lock_hash)" \
   PORT_BACKEND=$PORT_BACKEND \
   PORT_UI=$PORT_UI \
     docker compose -p "$PROJECT_NAME" "${files[@]}" "$@"
