@@ -47,18 +47,5 @@
       "kind": "seed",
       "service_user": "app-seed"
     }
-  ],
-  "default_role": {
-    "column_mask": {},
-    "default_access": "r",
-    "features": [],
-    "is_default": true,
-    "role_id": "user",
-    "role_name": "User",
-    "row_filters": [],
-    "table_access": {
-      "app_items": "r",
-      "app_tenant_field_config": "r"
-    }
-  }
+  ]
 }

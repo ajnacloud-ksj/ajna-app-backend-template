@@ -31,3 +31,12 @@ def test_ci_installs_ajna_cloud_with_no_deps_exact_pin_and_host_report():
     line = re.search(r'^pip install [^\n]*--index-url "\$CA_INDEX_URL"[^\n]*$', text, re.M).group(0)
     assert "--no-deps" in line and "--report" in line and '"ajna-cloud==$V"' in line
     assert "--extra-index-url" not in text
+
+
+def test_ci_checks_the_capability_menu_before_the_tests():
+    """The generated capability menu must be current (ajna-cloud-sdk docs/ROLES_MIGRATION.md §4)."""
+    text = CI_TEST.read_text(encoding="utf-8")
+    check = re.search(r"^python -m ajna_cloud\.capability_gen src --out capabilities\.generated\.json --check$",
+                      text, re.MULTILINE)
+    tests = re.search(r"^python -m pytest ", text, re.MULTILINE)
+    assert check and tests and check.start() < tests.start()

@@ -1,0 +1,237 @@
+"""Capabilities (ajna-cloud-sdk docs/ROLES_MIGRATION.md): the menu, the gates, and the guard.
+
+* the generated menu (capabilities.generated.json) is up to date: ``capability_gen --check``;
+* a route answers with its capability and 403 ``forbidden`` without it, through the real router;
+* a viewer only reads;
+* src never compares a role name, never uses the removed role API and never reads the tenant
+  from the token (``request_tenant(context)`` is the one source).
+"""
+import ast
+import json
+from pathlib import Path
+
+import pytest
+from ajna_cloud import capability_gen
+
+from src.app import router
+from src.capabilities import registry
+from tests.conftest import ITEM_PAYLOAD, ROLES, FakeIbexDB, ctx, event
+
+REPO = Path(__file__).resolve().parent.parent
+SRC = REPO / "src"
+MENU = REPO / "capabilities.generated.json"
+
+
+# ── The generated menu ────────────────────────────────────────────────────────
+
+def test_capability_gen_check_passes():
+    """The same check CI runs first (ci/test.sh). Regenerate with:
+    python -m ajna_cloud.capability_gen src --out capabilities.generated.json"""
+    assert capability_gen.main([str(SRC), "--out", str(MENU), "--check"]) == 0
+
+
+def test_a_stale_menu_fails_the_check(tmp_path):
+    stale = tmp_path / "menu.json"
+    stale.write_text(MENU.read_text(encoding="utf-8").replace("Change items", "Old label"),
+                     encoding="utf-8")
+    assert capability_gen.main([str(SRC), "--out", str(stale), "--check"]) == 1
+
+
+def test_the_menu_is_the_example_capability_and_starter_role():
+    menu = json.loads(MENU.read_text(encoding="utf-8"))
+    assert [c["name"] for c in menu["capabilities"]] == ["app.items.write"]
+    assert menu["capabilities"][0]["checked_in"] == ["handlers/items.py"]
+    assert menu["starter_roles"] == [
+        {"name": "item_editor", "base": "member", "capabilities": ["app.items.write"]}]
+    assert registry.labels() == {"app.items.write": "Change items"}
+
+
+# ── The gates, through the real router ────────────────────────────────────────
+
+def _route(method, path, role, *, body=None, path_params=None, db=None):
+    ev = event(method=method, body=body, path_params=path_params)
+    ev.update({"resource": path, "path": path})
+    return router.route(ev, ctx(db if db is not None else FakeIbexDB(), role))
+
+
+def test_a_route_is_allowed_with_its_capability():
+    resp = _route("POST", "/v1/items", "item_editor", body=ITEM_PAYLOAD)
+    assert resp["statusCode"] == 201, resp
+
+
+def test_a_route_is_forbidden_without_its_capability():
+    db = FakeIbexDB()
+    resp = _route("POST", "/v1/items", "member", body=ITEM_PAYLOAD, db=db)
+    assert resp["statusCode"] == 403
+    body = json.loads(resp["body"])
+    assert body == {**body, "code": "forbidden", "capability": "app.items.write"}
+    assert db._tables == {}
+
+
+def test_a_person_with_no_capability_is_refused_every_route():
+    """The Router's default gate: every route that is not public needs scope.read."""
+    ev = event(method="GET")
+    ev.update({"resource": "/v1/items", "path": "/v1/items"})
+    from ajna_cloud.testing import person_db
+
+    resp = router.route(ev, {"db": person_db("acme", "nobody", [], base=FakeIbexDB())})
+    assert resp["statusCode"] == 403
+    assert json.loads(resp["body"])["capability"] == "scope.read"
+
+
+# ── A viewer only reads ───────────────────────────────────────────────────────
+
+#: POST routes that only read (the body is the query).
+READ_POSTS = {("POST", "/v1/items/query"), ("POST", "/v1/storage/download-url")}
+#: Answers 410 to everyone and writes nothing.
+GONE = {("POST", "/v1/admin/tenants")}
+
+
+class _WriteSpy(FakeIbexDB):
+    """Records every data write; the viewer must cause none."""
+
+    def __init__(self):
+        super().__init__()
+        self.writes = []
+
+    def __getattribute__(self, name):
+        if name in {"write", "update", "delete", "upsert", "hard_delete", "batch_write",
+                    "undelete", "update_if", "create_table", "drop_table"}:
+            object.__getattribute__(self, "writes").append(name)
+        return object.__getattribute__(self, name)
+
+
+def _write_routes():
+    """Every gated route that changes or exports data (not public, not a read, not the person's
+    own /v1/auth or /v1/me)."""
+    return sorted(
+        (method, path) for method, path in router.route_table
+        if method != "GET" and not router.is_public(method, path)
+        and not path.startswith(("/v1/auth/", "/v1/me"))
+        and (method, path) not in READ_POSTS | GONE)
+
+
+def test_the_write_scan_is_not_vacuous():
+    routes = _write_routes()
+    assert ("POST", "/v1/items") in routes and ("PUT", "/v1/admin/tenants/{tenant_id}") in routes
+    assert ("POST", "/v1/items/import") in routes and ("POST", "/v1/items/export") in routes
+
+
+@pytest.mark.parametrize("route", _write_routes(), ids=" ".join)
+def test_a_viewer_cannot_write(route):
+    method, path = route
+    db = _WriteSpy()
+    resp = _route(method, path, "viewer", body={"x": 1}, db=db)
+    assert resp["statusCode"] == 403, (route, resp)
+    assert db.writes == []
+
+
+@pytest.mark.parametrize("method,path,params", [
+    ("GET", "/v1/items", None),
+    ("GET", "/v1/items/{item_id}", {"item_id": "i-1"}),
+    ("POST", "/v1/items/query", None),
+    ("GET", "/v1/field-config/{entity_type}", {"entity_type": "items"}),
+])
+def test_a_viewer_reads(method, path, params):
+    db = FakeIbexDB()
+    db.write("app_items", [{**ITEM_PAYLOAD, "id": "i-1"}])
+    resp = _route(method, path, "viewer", path_params=params, db=db)
+    assert resp["statusCode"] == 200, (path, resp)
+
+
+def test_the_viewer_role_is_the_base_read_only_role():
+    assert ROLES["viewer"] == frozenset({"scope.read"})
+
+
+# ── The guard: no role names, no removed role API, no tenant from the token ────
+
+ROLE_NAMES = {"viewer", "member", "admin", "owner", "super_admin", "user", "org_admin"}
+#: Names removed by the roles release (ROLES_MIGRATION.md §1-§2): never in src.
+REMOVED_NAMES = {
+    "require_roles", "require_admin", "is_super_admin", "ANY_ROLE", "RESERVED_ROLES",
+    "PLATFORM_ROLES", "COCKPIT_PROVISIONED_ROLES", "make_rbac_handlers", "build_role_catalog",
+    "reconcile_role_catalog", "make_user_management_handlers", "user_routes",
+    "make_profile_handlers", "caller_tenant", "extract_tenant_from_host", "password_sign_in",
+    "role_source", "default_roles", "read_roles", "write_roles", "default_write_roles",
+    "manage_roles", "tenant_roles", "orgs_of",
+}
+REMOVED_MODULES = {"ajna_cloud.roles", "ajna_cloud.password_sign_in", "ajna_cloud.handlers.user_roles"}
+
+
+def _strings(node):
+    """String constants of a compared value (a literal, or a tuple/list/set of literals)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return {node.value}
+    if isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return set().union(*(_strings(e) for e in node.elts)) if node.elts else set()
+    return set()
+
+
+def _key(node):
+    """The key a subscript or .get() reads: ``x["auth"]`` / ``x.get("auth")`` -> "auth"."""
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Constant):
+        return node.slice.value
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get" and node.args and isinstance(node.args[0], ast.Constant)):
+        return node.args[0].value
+    return None
+
+
+def _problems(source: str):
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Compare):
+            names = set().union(*(_strings(n) for n in [node.left, *node.comparators]))
+            if names & ROLE_NAMES:
+                yield f"line {node.lineno}: compares a role name {sorted(names & ROLE_NAMES)}"
+            sides = [node.left, *node.comparators]
+            if any(_key(n) in {"role", "role_name", "roles", "groups"}
+                   or getattr(n, "attr", None) in {"role", "role_name", "roles", "groups"}
+                   for n in sides):
+                yield f"line {node.lineno}: compares a role"
+        elif isinstance(node, ast.Name) and node.id in REMOVED_NAMES:
+            yield f"line {node.lineno}: {node.id}"
+        elif isinstance(node, ast.Attribute) and node.attr in REMOVED_NAMES:
+            yield f"line {node.lineno}: .{node.attr}"
+        elif isinstance(node, ast.keyword) and node.arg in REMOVED_NAMES:
+            yield f"line {getattr(node, 'lineno', '?')}: {node.arg}="
+        elif isinstance(node, ast.alias) and (node.name in REMOVED_NAMES
+                                              or node.name in REMOVED_MODULES):
+            yield f"imports {node.name}"
+        elif isinstance(node, ast.ImportFrom) and node.module in REMOVED_MODULES:
+            yield f"line {node.lineno}: from {node.module}"
+        elif _key(node) == "auth":
+            yield f"line {node.lineno}: reads the token's auth (use request_tenant(context))"
+
+
+def test_src_has_no_role_name_check_no_removed_api_and_no_auth_tenant_read():
+    found = [f"{path.relative_to(REPO)}: {problem}" for path in sorted(SRC.rglob("*.py"))
+             for problem in _problems(path.read_text(encoding="utf-8"))]
+    assert not found, "\n".join(found)
+
+
+@pytest.mark.parametrize("source", [
+    "if role == 'admin': pass",
+    "ok = auth['role'] in ('admin', 'owner')",
+    "ok = session.role_name != r",
+    "from ajna_cloud import require_roles",
+    "from ajna_cloud.auth import require_admin",
+    "from ajna_cloud.roles import ADMIN",
+    "import ajna_cloud.roles",
+    "h = make_crud_handlers(default_write_roles=W)",
+    "app = create_lambda_app(router=r, role_source='stored')",
+    "tenant = context['auth']['tenant_id']",
+    "tenant = context.get('auth', {}).get('tenant_id')",
+    "t = caller_tenant(event)",
+])
+def test_the_guard_finds_a_planted_problem(source):
+    assert list(_problems(source)), source
+
+
+def test_the_guard_passes_the_capability_pattern():
+    ok = ("from ajna_cloud import require, can\n"
+          "from ajna_cloud.request_tenant import request_tenant\n"
+          "@require('app.items.write')\n"
+          "def h(event, context):\n"
+          "    tenant = request_tenant(context)\n"
+          "    return can(context, event, 'app.items.write')\n")
+    assert list(_problems(ok)) == []

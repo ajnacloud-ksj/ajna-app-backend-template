@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs the backend pytest suite against the base SDK `ajna-cloud`. Called by
-# .github/workflows/test.yml (CodeBuild runner) and runnable locally with the same input.
+# Runs the capability menu check and the backend pytest suite against the base SDK `ajna-cloud`.
+# Called by .github/workflows/test.yml (CodeBuild runner) and runnable locally with the same input.
 #
 # ONE SDK VERSION SOURCE. The SDK version is NOT written here or in the workflow. It is read from
 # BASE_IMAGE in docker-compose.local.yml (`...ajna-lambda-base:py312-X.Y.Z`), the one place in
@@ -83,6 +83,10 @@ PY
 echo "ajna-cloud==$V" > "$WORK/ajna-cloud-pin.txt"
 pip install --quiet -c "$WORK/ajna-cloud-pin.txt" -r "$WORK/ajna-cloud-deps.txt" -r requirements.txt -r requirements-dev.txt
 ajna_cloud_guard
+
+# The capability menu (ajna-cloud-sdk docs/ROLES_MIGRATION.md §4): fails on a check with no label, a
+# label with no check, a name that is not a literal, or a stale capabilities.generated.json.
+python -m ajna_cloud.capability_gen src --out capabilities.generated.json --check
 
 REPORT="$WORK/pytest-report.xml"
 status=0

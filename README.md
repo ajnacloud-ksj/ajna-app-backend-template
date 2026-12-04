@@ -57,12 +57,38 @@ API docs →  http://localhost:8000/docs
 
 ### Sign-in
 
-People sign in at the platform portal; the app never sees a password. Local dev: the Keycloak
-kit (coming in the next template PR). Until then, use a dev session from the deployed dev app.
+People sign in at the platform sign-in host; the app carries no sign-in code and never sees a
+password. Local dev: the Keycloak kit (coming in the next template PR). Until then, use a dev
+session from the deployed dev app.
 
-The app serves no password route: the SDK switch (`password_sign_in=False` in
-`src/handlers/auth.py`, one switch since SDK 4.9.0) makes each one answer 410
-`PASSWORD_SIGN_IN_CLOSED`, and `tests/test_password_door_closed.py` fails if one comes back.
+The app serves the SDK's `/v1/auth/*` map (`me`, logout, config, the org-door sign-in) and the
+person's own `/v1/me/*` routes (`make_me_routes`). `tests/test_no_sign_in_code.py` fails if a
+sign-in route comes back.
+
+### Access: capabilities
+
+Access comes from the person's membership record in the data service, never from a role name,
+a group or the token. Code asks for a **capability**:
+
+| Route | Capability |
+|-------|------------|
+| Any read of the tenant's data (the Router's default for every route that is not public) | `scope.read` |
+| Write an item (`/v1/items`, the example) | `app.items.write` (the app's own) |
+| Change field config or the tenant record; db setup and health | `settings.write` |
+| Export / import | `data.export` / `data.import` |
+| Audit log | `audit.read` |
+| Reset or clean the database | `scope.delete` |
+| `/v1/auth/me`, `/v1/me/*` | a session only |
+
+Base roles: viewer `{scope.read}` < member `+{data.write}` < admin `+{members.*, settings.write,
+audit.read, data.export, data.import, roles.define}` < owner `+{owners.manage, scope.delete}`.
+An admin or owner holds every app capability.
+
+To add an app capability: gate the handler with `@require("app.<name>")` (or check
+`can(context, event, "app.<name>")` inside it), give it a label in `src/capabilities.py`, then run
+`python -m ajna_cloud.capability_gen src --out capabilities.generated.json` and commit the file.
+CI runs the generator with `--check`. Members, invites and roles are managed in the cockpit and
+the org portal, never in the app. The contract: `docs/ROLES_MIGRATION.md` in ajna-cloud-sdk.
 
 ### Commands
 
@@ -86,24 +112,21 @@ The app serves no password route: the SDK switch (`password_sign_in=False` in
 - **Data CRUD** goes to IbexDB over HTTPS with a short session token per actor, never a key
   (see "Data access: token only" below).
 
-The **only** features that need AWS credentials are the **User Management** admin screens
-(invite / list / lock users), which call the signed user-admin APIs. If you use those,
-configure dev-account credentials in `~/.aws` (the local stack mounts it read-only).
+No app feature needs AWS credentials: members and invites are managed in the cockpit, not in
+the app.
 
 ---
 
 ## Choosing a tenant
 
-Which tenant's data the app reads/writes is resolved per request in this order:
+A request's tenant is the UI's selector, the `X-Tenant-ID` header, and nothing else (never the
+token, a group or a default). No header is 400 `TENANT_REQUIRED`. The data service's person swap
+proves that the person is a member of that tenant (403 `NOT_A_MEMBER` when not). In a handler, read
+the tenant with `request_tenant(context)` (`from ajna_cloud.request_tenant import request_tenant`).
 
-1. `X-Tenant-ID` request header (super_admin acting on behalf of a tenant), then
-2. the logged-in user's Cognito group (`{{app-name}}-{tenant}-{role}`), then
-3. the `TENANT_ID` env var (fallback).
-
-To scope local dev to one tenant, set `TENANT_ID` in `.env` and restart. The app does not
-create tenants: `POST /v1/admin/tenants` returns 410. Add a customer in the cockpit
-(Organizations -> add org to app). The cockpit creates the org and the tenant, then
-provisions this app. The deploy-time db-setup creates the tables and the roles of every org.
+The app does not create tenants: `POST /v1/admin/tenants` returns 410. Add a customer in the
+cockpit (Organizations -> add org to app). The cockpit creates the org and the tenant, then
+provisions this app. The deploy-time db-setup creates the tables of every org.
 
 ---
 
@@ -114,8 +137,8 @@ ONE actor, issued by the data service against the app's AWS workload proof:
 
 | Actor | Who | Where in this repo |
 |-------|-----|--------------------|
-| A person | the signed-in user (their roles apply) | every route |
-| The deploy actor | the backend build: db-setup (tables, role catalog) | `make_database_admin_handlers` in `src/app.py` |
+| A person | the signed-in user (their capabilities apply) | every route |
+| The deploy actor | the backend build: db-setup (tables) | `make_database_admin_handlers` in `src/app.py` |
 | `app-seed` (job) | db-setup's seed, a one-shot job after each deploy and each org added | `src/seed.py` |
 | `app-jobs` (job) | scheduled jobs | `src/handlers/housekeeping.py` (the example to replace) |
 | `app-events` (event) | webhook receivers: append-only on `app_webhook_inbox` | none yet (`ajna_cloud.webhook_inbox`) |
@@ -128,9 +151,7 @@ own validator. The manifest says `"app": "{{app-name}}"` in the template: the co
 replaces it with the app's name, and the template's own tests render a temporary copy
 (`tests/conftest.py`).
 
-Per-app data area (`AJNA_DATA_AREA=per-app`): the app's tables live in its own namespace, and its
-roles are stored app-scoped (`<app>.admin`, `<app>.user`). The code keeps bare role ids;
-`super_admin` stays org-wide.
+Per-app data area (`AJNA_DATA_AREA=per-app`): the app's tables live in its own namespace.
 
 **Local dev:** the local IbexDB stack cannot issue a token to a laptop yet (it needs the app's
 AWS role), so data calls from `./dev.sh start` are refused (`AUTH_PROOF_UNAVAILABLE` or
@@ -144,9 +165,10 @@ dev app.
 ```
 src/
 ├── app.py                  # Lambda entry point + route table
+├── capabilities.py         # EXAMPLE app capability label + starter role (the menu's hand-written part)
 ├── seed.py                 # db-setup's seed (runs as the app-seed job)
 ├── config/
-│   ├── roles.py            # RBAC role constants (super_admin / admin / user)
+│   ├── app_prefix.py       # APP_PREFIX, the app's name (from the cockpit's app record)
 │   ├── service_users.py    # service user names declared in ajna.manifest.json
 │   ├── settings.py         # App-specific config (env-driven)
 │   └── tables.py           # Single source of truth for IbexDB table names
@@ -155,23 +177,22 @@ src/
 │   └── sanitize.py         # Input sanitisation helpers
 ├── handlers/
 │   ├── health.py           # /health, /ready, /status
-│   ├── auth.py             # me / permissions / logout (password door closed)
-│   ├── admin.py            # tenant read/update + RBAC management, DEFAULT_ROLES
+│   ├── auth.py             # the SDK's /v1/auth/* and /v1/me/* maps
+│   ├── admin.py            # the request tenant's own record (read / update)
 │   ├── housekeeping.py     # EXAMPLE @scheduled job (webhook inbox retention)
-│   ├── users.py            # tenant-scoped user management + sync
 │   ├── audit.py            # changelog + record history
 │   ├── field_config.py     # per-tenant custom fields
 │   ├── storage.py          # S3 upload/download presigned URLs
-│   ├── items.py            # EXAMPLE rich entity — rich query handler
+│   ├── items.py            # EXAMPLE rich entity — CRUD + rich query, gated on app.items.write
 │   ├── exports.py          # CSV/Excel export registry
 │   └── imports.py          # CSV/Excel import registry
 └── schemas/
     ├── items.json          # EXAMPLE entity schema — copy & rename for your domain
-    ├── users.json
     ├── tenant_config.json
     ├── tenant_field_config.json
     └── webhook_inbox.json  # append-only webhook deliveries (event user)
 tests/
+capabilities.generated.json # GENERATED capability menu (capability_gen; CI checks it)
 Dockerfile                  # Production ARM64 Lambda image
 Dockerfile.local            # Local dev with hot-reload
 docker-compose.local.yml    # Local stack (backend + sibling UI)
@@ -190,14 +211,14 @@ README one level up for the full add-an-entity cycle.
 | Variable | Purpose |
 |----------|---------|
 | `IBEX_API_URL` | IbexDB cluster URL |
-| `TENANT_ID` | Default/fallback tenant slug |
+| `TENANT_ID` | The host's own tenant, for its shared system client only (a request's tenant is `X-Tenant-ID`) |
 | `DB_NAMESPACE` | IbexDB namespace (`default`); in per-app mode the SDK uses the app namespace instead |
 | `AJNA_DATA_AREA` | `per-app` — tenant data in `{tenant}_{app namespace}` (the default for new apps, same as the deployed app) |
 | `APP_NAME` | `{{app-name}}` — the cockpit app name; gives the per-app namespace |
 | `AUTH_MODE` | `cognito` |
 | `COGNITO_USER_POOL_ID` / `COGNITO_CLIENT_ID` / `COGNITO_REGION` | Cognito pool (session token verification) |
-| `APP_PREFIX` | `{{app-name}}` — resolves tenant from a user's Cognito group |
-| `IBEX_RBAC_ENABLED` / `IBEX_AUDIT_ENABLED` | RBAC + audit logging |
+| `APP_PREFIX` | `{{app-name}}` — the app's name, from the cockpit's app record |
+| `IBEX_AUDIT_ENABLED` | audit logging |
 
 > **Never commit `.env`.** `.env.example` holds non-secret placeholders only.
 
@@ -217,4 +238,7 @@ and bump `sdk-version` in `.github/workflows/deploy-backend.yml` to upgrade the 
 - **Port already in use** — `dev.sh` auto-shifts to the next free port; check the printed URLs.
 - **SDK not found** — clone it (see Prerequisites) or set `AJNA_SDK_PATH`.
 - **401 on data calls** — the call has no session; see "Sign-in" above.
+- **403 `forbidden` with a `capability`** — the person's role lacks that capability; an org admin
+  changes the role in the org portal. **403 `reauth`** — an admin action needs a sign-in within
+  the last hour.
 - **CORS errors** — leave `CORS_ALLOWED_ORIGINS` unset locally; the SDK reflects the UI origin.
