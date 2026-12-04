@@ -529,7 +529,9 @@ def _compose_config(tmp_path, runtime_env: Path, deploy_env: Path = None):
            "AJNA_KIT_DEPLOY_ENV": str(deploy_env or tmp_path / "missing" / "kit-deploy.env"),
            "AJNA_KIT_RUNTIME_KEY": str(key), "AJNA_KIT_DEPLOY_KEY": str(key),
            "AJNA_LOCAL_CERTS": str(tmp_path), "AJNA_SDK_PATH": str(tmp_path),
-           "AJNA_BRICKS_PATH": str(tmp_path)}
+           "AJNA_BRICKS_PATH": str(tmp_path),
+           # Required by the ui service (dev.sh ui_lock_hash sets it): set here as dev.sh would.
+           "UI_LOCK_HASH": "0" * 64}
     return subprocess.run([DOCKER, "compose", "-p", "acme", "--profile", "deploy", "-f",
                            str(project / "docker-compose.local.yml"), "--env-file", os.devnull,
                            "config", "--format", "json"], capture_output=True, text=True,
@@ -1158,3 +1160,44 @@ def test_the_ui_gets_the_kit_zone_for_its_allowed_hosts():
     """A kit on a real zone (AJNA_LOCAL_ZONE) sends that host name to the dev server; the UI's
     dev-server-hosts.ts allows it only when the container has the zone. Unset: localtest.me."""
     assert "      AJNA_LOCAL_ZONE: ${AJNA_LOCAL_ZONE:-localtest.me}\n" in _service("ui")
+
+
+# ── The UI reinstalls when its lockfile changes (2026-12-04) ───────────────────────────────────
+# The UI's node_modules is a named volume, and `dev.sh start` leaves an unchanged container
+# running: after a dependency bump (@ajnacloud/ui beta.16 → beta.17) the dev server kept the OLD
+# packages, and a kit proof saw the old library. Now dev.sh hands the lockfile's hash to the UI
+# service (its env, so Compose recreates the container when the lockfile changes), and the
+# container runs `npm ci` whenever the hash differs from the stamp it wrote in the volume.
+
+def test_the_ui_service_takes_the_lockfile_hash_from_dev_sh():
+    assert "      UI_LOCK_HASH: ${UI_LOCK_HASH:?dev.sh sets UI_LOCK_HASH}\n" in _service("ui")
+
+
+def test_the_ui_reinstalls_by_the_lockfile_stamp_never_a_plain_npm_install():
+    ui = _service("ui")
+    assert "npm ci" in ui and ".ajna-lock-hash" in ui
+    assert "npm install" not in ui
+    assert "package-lock.json is missing" in ui        # no lockfile: a named stop, not a guess
+
+
+@pytest.mark.skipif(not BASH, reason="needs bash")
+@pytest.mark.parametrize("lockfile", [True, False])
+def test_dc_passes_the_ui_lockfiles_hash(tmp_path, lockfile):
+    ui = tmp_path / "ui"; ui.mkdir()
+    if lockfile:
+        (ui / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
+    local = tmp_path / "local"; (local / "kit" / "acme").mkdir(parents=True)
+    (tmp_path / ".local").mkdir()
+    script = "\n".join([
+        "set -euo pipefail",
+        f'SCRIPT_DIR="{tmp_path}"; AJNA_LOCAL_DIR="{local}"; PROJECT_NAME=acme; PLUGINS_DIR=/nope; COMPOSE_FILE=c.yml; UI_DIR="{ui}"; AJNA_SDK_PATH=/s; AJNA_BRICKS_PATH=/b',
+        "load_ports() { PORT_BACKEND=8000; PORT_UI=5173; }",
+        "kit_app() { echo acme; }", "local_pkg_version() { echo 0; }",
+        'docker() { echo "UI_LOCK_HASH=$UI_LOCK_HASH"; }',
+        _function("_sha256"), _function("ui_lock_hash"), _function("dc"), "dc config",
+    ])
+    out = _bash(script, env={"PATH": "/usr/bin:/bin"})
+    assert out.returncode == 0, out.stderr
+    import hashlib
+    want = hashlib.sha256((ui / "package-lock.json").read_bytes()).hexdigest() if lockfile else "missing"
+    assert out.stdout.strip() == f"UI_LOCK_HASH={want}"

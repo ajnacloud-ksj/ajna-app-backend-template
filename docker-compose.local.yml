@@ -151,10 +151,22 @@ services:
       # accepts the door's host names only for it (the UI's dev-server-hosts.ts). A kit on a real
       # zone (the Mac mini: mini.samagra.cloud) exports it; unset, today's localtest.me.
       AJNA_LOCAL_ZONE: ${AJNA_LOCAL_ZONE:-localtest.me}
+      # The UI's package-lock.json hash (dev.sh ui_lock_hash). In the env so a changed lockfile
+      # recreates this container; the command below then reinstalls (its stamp differs).
+      UI_LOCK_HASH: ${UI_LOCK_HASH:?dev.sh sets UI_LOCK_HASH}
     volumes:
       - ${UI_DIR:-../ui}:/app
       - ui_node_modules:/app/node_modules
-    command: sh -c "npm install --silent && npm run dev -- --host 0.0.0.0 --port 5173"
+    # node_modules is a volume that outlives the container: reinstall exactly the lockfile
+    # (npm ci) whenever its hash differs from the stamp the last install wrote there.
+    command:
+      - sh
+      - -c
+      - >-
+        if [ "$$UI_LOCK_HASH" = missing ]; then echo "ui: package-lock.json is missing (npm ci needs it)"; exit 1; fi;
+        if [ "$$(cat node_modules/.ajna-lock-hash 2>/dev/null)" != "$$UI_LOCK_HASH" ]; then
+        npm ci --no-audit --no-fund && echo "$$UI_LOCK_HASH" > node_modules/.ajna-lock-hash || exit 1; fi;
+        exec npm run dev -- --host 0.0.0.0 --port 5173
     depends_on:
       backend:
         condition: service_healthy
