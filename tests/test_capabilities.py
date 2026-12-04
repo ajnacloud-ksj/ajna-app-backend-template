@@ -26,15 +26,37 @@ MENU = REPO / "capabilities.generated.json"
 
 def test_capability_gen_check_passes():
     """The same check CI runs first (ci/test.sh). Regenerate with:
-    python -m ajna_cloud.capability_gen src --out capabilities.generated.json"""
-    assert capability_gen.main([str(SRC), "--out", str(MENU), "--check"]) == 0
+    python -m ajna_cloud.capability_gen src --table-prefix app_ --out capabilities.generated.json"""
+    assert capability_gen.main([str(SRC), "--table-prefix", "app_", "--out", str(MENU), "--check"]) == 0
 
 
 def test_a_stale_menu_fails_the_check(tmp_path):
     stale = tmp_path / "menu.json"
     stale.write_text(MENU.read_text(encoding="utf-8").replace("Change items", "Old label"),
                      encoding="utf-8")
-    assert capability_gen.main([str(SRC), "--out", str(stale), "--check"]) == 1
+    assert capability_gen.main([str(SRC), "--table-prefix", "app_", "--out", str(stale), "--check"]) == 1
+
+
+def test_a_claimed_table_is_the_physical_name_the_data_call_sends():
+    """The data service matches a claim by the exact name a data call sends; the CRUD handlers
+    send physical(<schema>) ("app_items"). An unprefixed claim ("items") claims nothing, so any
+    member with data.write could write the claimed table (contract 3)."""
+    import json
+    from src.config.tables import ITEMS, physical
+    menu = json.loads(MENU.read_text(encoding="utf-8"))
+    (cap,) = [c for c in menu["capabilities"] if c["name"] == "app.items.write"]
+    assert cap["tables"] == [physical(ITEMS)] == ["app_items"]
+
+
+def test_an_unprefixed_claim_fails_the_build(tmp_path):
+    src = tmp_path / "src"; src.mkdir()
+    (src / "capabilities.py").write_text(
+        "from ajna_cloud import Registry\nregistry = Registry()\n"
+        'registry.capability("app.x.write", "X", tables=["items"])\n', encoding="utf-8")
+    (src / "h.py").write_text('from ajna_cloud import require\n@require("app.x.write")\n'
+                              "def h(event, context):\n    return None\n", encoding="utf-8")
+    assert capability_gen.main([str(src), "--table-prefix", "app_",
+                                "--out", str(tmp_path / "m.json")]) != 0
 
 
 def test_the_menu_is_the_example_capability_and_starter_role():

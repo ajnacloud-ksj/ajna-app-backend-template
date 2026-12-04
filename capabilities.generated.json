@@ -8,7 +8,7 @@
       "name": "app.items.write",
       "reads": [],
       "tables": [
-        "items"
+        "app_items"
       ]
     }
   ],

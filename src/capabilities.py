@@ -23,7 +23,9 @@ registry = Registry()
 
 # The items table is CLAIMED by this capability: a member's data.write does not change it.
 # ``tables`` names it because the CRUD factory writes it (the generator sees no db call).
-registry.capability("app.items.write", "Change items", tables=["items"])
+# tables= is the PHYSICAL name the data call sends (app_items, not items): the data service
+# matches a claim by that exact name, so an unprefixed name would claim nothing.
+registry.capability("app.items.write", "Change items", tables=["app_items"])
 
 # A member who may also change items. Org admins can change or add roles in the org portal.
 registry.starter_role("item_editor", base="member", capabilities=["app.items.write"])

@@ -34,9 +34,11 @@ def test_ci_installs_ajna_cloud_with_no_deps_exact_pin_and_host_report():
 
 
 def test_ci_checks_the_capability_menu_before_the_tests():
-    """The generated capability menu must be current (ajna-cloud-sdk docs/ROLES_MIGRATION.md §4)."""
+    """The generated capability menu must be current (ajna-cloud-sdk docs/ROLES_MIGRATION.md §4),
+    with --table-prefix: a claimed table must be the physical name the data call sends."""
     text = CI_TEST.read_text(encoding="utf-8")
-    check = re.search(r"^python -m ajna_cloud\.capability_gen src --out capabilities\.generated\.json --check$",
+    check = re.search(r"^python -m ajna_cloud\.capability_gen src --table-prefix app_ "
+                      r"--out capabilities\.generated\.json --check$",
                       text, re.MULTILINE)
     tests = re.search(r"^python -m pytest ", text, re.MULTILINE)
     assert check and tests and check.start() < tests.start()
