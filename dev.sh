@@ -735,18 +735,71 @@ local_login_env_check() {
 # is behind its branch on origin stops the start; an app checkout (the code you work on) only
 # warns. './dev.sh pull' brings every clone up to date. A worktree on another commit counts by
 # its HEAD, the same way.
+# ── Pinned commits ────────────────────────────────────────────────────────────
+# A run that needs exact, unreleased commits (an end-to-end run against unreleased branches)
+# pins a repo with <REPO>_COMMIT (SDK_COMMIT, BRICKS_COMMIT, IBEX_DB_COMMIT, IBEX_POLICY_COMMIT,
+# IBEX_QE_COMMIT, UI_COMMIT, PLUGINS_COMMIT, SELF_COMMIT: one per *_BRANCH). A pinned repo must be
+# checked out at exactly that commit (check_current refuses it otherwise, by name) and is never
+# pulled. The value is a full 40-hex sha: a short sha or a branch name is refused, never matched
+# as a prefix. Unset: the branch rules below, unchanged.
+
+# The pin variable of a repo, from its remote (a URL or a bare repo name); empty for none.
+pin_var() {
+  local repo="${1##*/}"; repo="${repo%.git}"
+  case "$repo" in
+    ibex-db-lambda) echo IBEX_DB_COMMIT ;;
+    ibex-policy-lib) echo IBEX_POLICY_COMMIT ;;
+    ibex-query-engine-lib) echo IBEX_QE_COMMIT ;;
+    ajna-cloud-sdk) echo SDK_COMMIT ;;
+    ajna-cloud-bricks) echo BRICKS_COMMIT ;;
+    "${PROJECT_NAME}-ui") echo UI_COMMIT ;;
+    "${PROJECT_NAME}-plugins") echo PLUGINS_COMMIT ;;
+    "${PROJECT_NAME}-backend") echo SELF_COMMIT ;;
+  esac
+}
+
+# The pinned commit of a repo (its remote), or empty when it is not pinned. A set pin that is not
+# a full 40-hex sha stops dev.sh, naming the variable.
+pinned_commit() {
+  local var value
+  var="$(pin_var "$1")"
+  [ -n "$var" ] || return 0
+  value="${!var:-}"
+  [ -n "$value" ] || return 0
+  if ! [[ "$value" =~ ^[0-9a-f]{40}$ ]]; then
+    # stderr: this runs inside $(...), whose stdout is the captured value.
+    error "$var must be a full 40-character commit sha, not '$value' (no short sha, no branch)" >&2
+    exit 1
+  fi
+  echo "$value"
+}
+
 check_current() {
-  local entry repo_path remote branch kind name behind stale=0 data=()
+  local entry repo_path remote branch kind name behind pin head stale=0 data=()
   # The local data service's repos count only when this machine runs it: in the remote-platform
   # mode (AJNA_PLATFORM_HOST) the data service is the platform machine's.
   [ -n "${AJNA_PLATFORM_HOST:-}" ] || data=("${IBEX_REPOS[@]/%/|lib}")
-  for entry in ${data[@]+"${data[@]}"} "$AJNA_SDK_PATH|x|$SDK_BRANCH|lib" \
-               "$AJNA_BRICKS_PATH|x|$BRICKS_BRANCH|lib" \
-               "$UI_DIR|x|$UI_BRANCH|app" "$PLUGINS_DIR|x|$PLUGINS_BRANCH|app" \
-               "$SCRIPT_DIR|x|$SELF_BRANCH|app"; do
+  for entry in ${data[@]+"${data[@]}"} "$AJNA_SDK_PATH|ajna-cloud-sdk|$SDK_BRANCH|lib" \
+               "$AJNA_BRICKS_PATH|ajna-cloud-bricks|$BRICKS_BRANCH|lib" \
+               "$UI_DIR|${PROJECT_NAME}-ui|$UI_BRANCH|app" \
+               "$PLUGINS_DIR|${PROJECT_NAME}-plugins|$PLUGINS_BRANCH|app" \
+               "$SCRIPT_DIR|${PROJECT_NAME}-backend|$SELF_BRANCH|app"; do
     IFS='|' read -r repo_path remote branch kind <<< "$entry"
     [ -e "$repo_path/.git" ] || continue
     name="$(basename "$(git -C "$repo_path" rev-parse --show-toplevel 2>/dev/null || echo "$repo_path")")"
+    # `|| exit 1`: a bad pin's exit happens in the $(...) subshell; stop here too, never go on.
+    pin="$(pinned_commit "$remote")" || exit 1
+    if [ -n "$pin" ]; then
+      # A pinned repo: exactly that commit, or a refusal naming the repo, the pin and the HEAD.
+      head="$(git -C "$repo_path" rev-parse HEAD 2>/dev/null || echo none)"
+      if [ "$head" = "$pin" ]; then
+        info "  $name is pinned at $(pin_var "$remote")=${pin:0:12} ✓"
+      else
+        error "  $name is not at its pin: $(pin_var "$remote")=$pin, HEAD=$head (check it out at the pin)"
+        stale=1
+      fi
+      continue
+    fi
     if ! git -C "$repo_path" fetch --quiet origin "$branch" 2>/dev/null; then
       warn "  $name: could not fetch origin/$branch, so its age is not checked"
       continue
@@ -976,6 +1029,13 @@ cmd_pull() {
     name="$(basename "$repo_path")"
     if [ ! -e "$repo_path/.git" ]; then
       warn "  $name — not cloned (run './dev.sh setup')"
+      continue
+    fi
+    local pin
+    pin="$(pinned_commit "$remote")" || exit 1
+    if [ -n "$pin" ]; then
+      info "  $name is pinned ($(pin_var "$remote")=${pin:0:12}) — not pulled"
+      echo ""
       continue
     fi
     printf "${CYAN}── %s (→ %s) ──${NC}\n" "$name" "$branch"

@@ -442,7 +442,7 @@ def test_the_local_data_service_repos_are_checked_only_without_a_remote_platform
         f'AJNA_SDK_PATH="{repos["sdk"]}" AJNA_BRICKS_PATH="{repos["bricks"]}" UI_DIR="{repos["ui"]}"',
         f'PLUGINS_DIR="{repos["plugins"]}" SCRIPT_DIR="{repos["self"]}"',
         "SDK_BRANCH=main BRICKS_BRANCH=main UI_BRANCH=develop PLUGINS_BRANCH=main SELF_BRANCH=develop",
-        f'AJNA_PLATFORM_HOST="{platform}"', _dev_function("check_current"), "check_current; echo OK",
+        f'AJNA_PLATFORM_HOST="{platform}"', "PROJECT_NAME=acme", _dev_function("pin_var"), _dev_function("pinned_commit"), _dev_function("check_current"), "check_current; echo OK",
     ])
     out = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30)
     assert "OK" in out.stdout, out.stderr
