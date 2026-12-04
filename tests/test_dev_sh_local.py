@@ -130,12 +130,13 @@ def test_dev_sh_never_stashes_anything():
 
 def _check_current(lib: Path, app: Path, branch: str = "main"):
     script = "\n".join([
-        STUBS,
+        STUBS, "PROJECT_NAME=acme",
         f'IBEX_REPOS=("{lib}|x|{branch}")', f'AJNA_SDK_PATH="{tmp_missing(lib)}"',
         f'SDK_BRANCH={branch}', f'AJNA_BRICKS_PATH="{tmp_missing(lib)}"', f"BRICKS_BRANCH={branch}",
         f'UI_DIR="{app}"', f"UI_BRANCH={branch}",
         f'PLUGINS_DIR="{tmp_missing(lib)}"', f"PLUGINS_BRANCH={branch}",
         f'SCRIPT_DIR="{tmp_missing(lib)}"', f"SELF_BRANCH={branch}",
+        _function("pin_var"), _function("pinned_commit"),
         _function("check_current"), "check_current", 'echo "WENT_ON"',
     ])
     return _bash(script)
@@ -1201,3 +1202,99 @@ def test_dc_passes_the_ui_lockfiles_hash(tmp_path, lockfile):
     import hashlib
     want = hashlib.sha256((ui / "package-lock.json").read_bytes()).hexdigest() if lockfile else "missing"
     assert out.stdout.strip() == f"UI_LOCK_HASH={want}"
+
+
+# ── pinned commits: <REPO>_COMMIT (an end-to-end run against unreleased commits) ───────────
+
+def _head(repo: Path) -> str:
+    return subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True,
+                          text=True, check=True).stdout.strip()
+
+
+def _check_pinned(sdk: Path, app: Path, *pins: str):
+    script = "\n".join([
+        STUBS, "PROJECT_NAME=acme", "AJNA_PLATFORM_HOST=remote", "IBEX_REPOS=()",
+        f'AJNA_SDK_PATH="{sdk}"', "SDK_BRANCH=main",
+        f'AJNA_BRICKS_PATH="{tmp_missing(sdk)}"', "BRICKS_BRANCH=main",
+        f'UI_DIR="{app}"', "UI_BRANCH=main",
+        f'PLUGINS_DIR="{tmp_missing(sdk)}"', "PLUGINS_BRANCH=main",
+        f'SCRIPT_DIR="{tmp_missing(sdk)}"', "SELF_BRANCH=main", *pins,
+        _function("pin_var"), _function("pinned_commit"), _function("check_current"),
+        "check_current", 'echo "WENT_ON"',
+    ])
+    return _bash(script)
+
+
+@needs_bash_git
+def test_a_pinned_library_at_its_pin_starts_even_when_behind_its_branch(tmp_path):
+    origin, seed, sdk = _origin_and_clone(tmp_path)
+    _advance_origin(tmp_path, seed, origin)             # unpinned, this would stop the start
+    (tmp_path / "a").mkdir()
+    _, _, app = _origin_and_clone(tmp_path / "a")
+    out = _check_pinned(sdk, app, f"SDK_COMMIT={_head(sdk)}")
+    assert "WENT_ON" in out.stdout, out.stdout + out.stderr
+    assert f"is pinned at SDK_COMMIT={_head(sdk)[:12]}" in out.stdout
+    assert "behind" not in out.stdout                    # no behind-count for a pinned repo
+
+
+@needs_bash_git
+def test_a_pinned_repo_elsewhere_is_refused_naming_the_repo_the_pin_and_the_head(tmp_path):
+    origin, seed, sdk = _origin_and_clone(tmp_path)
+    _advance_origin(tmp_path, seed, origin)
+    newer = _head(seed)
+    (tmp_path / "a").mkdir()
+    _, _, app = _origin_and_clone(tmp_path / "a")
+    out = _check_pinned(sdk, app, f"SDK_COMMIT={newer}")
+    assert "WENT_ON" not in out.stdout, out.stdout + out.stderr
+    assert f"{sdk.name} is not at its pin: SDK_COMMIT={newer}, HEAD={_head(sdk)}" in out.stdout
+
+
+@needs_bash_git
+def test_a_pinned_app_checkout_elsewhere_stops_too(tmp_path):
+    """Unpinned, an app checkout only warns; pinned, the run needs exactly that commit."""
+    _, _, sdk = _origin_and_clone(tmp_path)
+    (tmp_path / "a").mkdir()
+    app_origin, app_seed, app = _origin_and_clone(tmp_path / "a")
+    _advance_origin(tmp_path / "a", app_seed, app_origin)
+    out = _check_pinned(sdk, app, f"UI_COMMIT={_head(app_seed)}")
+    assert "WENT_ON" not in out.stdout, out.stdout + out.stderr
+    assert "is not at its pin: UI_COMMIT=" in out.stdout
+
+
+@needs_bash_git
+@pytest.mark.parametrize("value", ["abc1234", "main", "ABCDEF" + "0" * 34, "0" * 39])
+def test_a_pin_that_is_not_a_full_sha_is_refused_by_name(tmp_path, value):
+    _, _, sdk = _origin_and_clone(tmp_path)
+    (tmp_path / "a").mkdir()
+    _, _, app = _origin_and_clone(tmp_path / "a")
+    out = _check_pinned(sdk, app, f"SDK_COMMIT={value}")
+    assert "WENT_ON" not in out.stdout, out.stdout + out.stderr
+    assert "SDK_COMMIT must be a full 40-character commit sha" in out.stdout + out.stderr
+
+
+@needs_bash_git
+def test_pull_leaves_a_pinned_repo_alone(tmp_path):
+    origin, seed, clone = _origin_and_clone(tmp_path)
+    _advance_origin(tmp_path, seed, origin)
+    before = _head(clone)
+    script = "\n".join([
+        STUBS, "PROJECT_NAME=acme", 'section() { :; }', 'migrate_ibex_policy_dir() { :; }',
+        'CYAN=""; NC=""',
+        f'PULL_REPOS=("{clone}|git@github.com:ajnacloud-ksj/ajna-cloud-sdk.git|main")',
+        f"SDK_COMMIT={before}",
+        _function("pin_var"), _function("pinned_commit"), _function("pull_repo"),
+        _function("cmd_pull"), "cmd_pull", 'echo "FAILED=$_PULL_FAILED"',
+    ])
+    out = _bash(script)
+    assert "is pinned (SDK_COMMIT=" in out.stdout and "not pulled" in out.stdout, out.stdout + out.stderr
+    assert "FAILED=0" in out.stdout
+    assert _head(clone) == before                         # origin moved; the pinned clone did not
+
+
+def test_every_branch_setting_has_its_pin():
+    """One pin per repo entry, named after its *_BRANCH (platform-d4, 2026-12-04)."""
+    text = DEV_SH.read_text(encoding="utf-8")
+    branches = set(re.findall(r'^([A-Z_]+)_BRANCH="\$\{', text, re.M))
+    pins = set(re.findall(r"echo ([A-Z_]+)_COMMIT ;;", text))
+    assert branches == pins == {"SDK", "BRICKS", "IBEX_DB", "IBEX_POLICY", "IBEX_QE", "UI",
+                                "PLUGINS", "SELF"}
