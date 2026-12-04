@@ -30,7 +30,7 @@ def _update(db, role, *, tenant_id="acme", fresh=True):
     return router.route_table[UPDATE_KEY](
         event(method="PUT", body={"company_name": "New"}, path_params={"tenant_id": "acme"},
               tenant_id=tenant_id, fresh=fresh),
-        ctx(db, role, tenant_id=tenant_id),
+        ctx(db, role, tenant_id=tenant_id, fresh=fresh),
     )
 
 

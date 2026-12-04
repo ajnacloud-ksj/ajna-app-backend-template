@@ -139,10 +139,16 @@ def id_token(sub: str = "u-test", auth_time: float | None = None) -> str:
     return f"h.{body}.s"
 
 
-def ctx(db, role: str, tenant_id: str = "acme") -> Dict[str, Any]:
+#: An old sign-in: older than the SDK's step-up window (one hour).
+OLD_SIGN_IN_S = 2 * 3600
+
+
+def ctx(db, role: str, tenant_id: str = "acme", *, fresh: bool = True) -> Dict[str, Any]:
     """The request context of a person holding ``role`` (its capabilities) in ``tenant_id``.
-    ``db`` (a fake) serves the data calls."""
-    return {"db": person_db(tenant_id, role, ROLES[role], base=db)}
+    ``db`` (a fake) serves the data calls. ``fresh``: signed in just now, else two hours ago
+    (step-up reads the session's ``auth_time``, the data service's sign-in stamp)."""
+    signed_in = int(time.time()) - (0 if fresh else OLD_SIGN_IN_S)
+    return {"db": person_db(tenant_id, role, ROLES[role], base=db, auth_time=signed_in)}
 
 
 def event(method="POST", body=None, path_params=None, query_params=None, headers=None,
