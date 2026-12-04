@@ -1298,3 +1298,27 @@ def test_every_branch_setting_has_its_pin():
     pins = set(re.findall(r"echo ([A-Z_]+)_COMMIT ;;", text))
     assert branches == pins == {"SDK", "BRICKS", "IBEX_DB", "IBEX_POLICY", "IBEX_QE", "UI",
                                 "PLUGINS", "SELF"}
+
+
+@needs_bash_git
+@pytest.mark.parametrize("env_text,want_app", [
+    ("APP_NAME=acme-app\nAPP_PREFIX=acme\n", "acme-app"),
+    ("APP_PREFIX=acme\n", None),   # APP_PREFIX is never the app name: no fallback
+    ("", None),
+])
+def test_kit_app_is_app_name_and_refuses_without_it(tmp_path, env_text, want_app):
+    env_file = tmp_path / ".env"
+    env_file.write_text(env_text)
+    script = "\n".join([
+        'error() { echo "ERR $*" >&2; }',
+        _function("_env_val"),
+        _function("kit_app"),
+        f'BACKEND_ENV="{env_file}"',
+        "kit_app",
+    ])
+    out = _bash(script)
+    if want_app:
+        assert out.returncode == 0 and out.stdout.strip() == want_app
+    else:
+        assert out.returncode == 1 and out.stdout == ""
+        assert "APP_NAME (the app's registry id) must be set" in out.stderr

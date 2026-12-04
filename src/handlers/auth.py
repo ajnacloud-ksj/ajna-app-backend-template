@@ -21,4 +21,7 @@ _auth = make_auth_handlers(app_prefix=app_prefix())
 
 routes = _auth.auth_routes()
 
-me_routes = make_me_routes(app_name=app_prefix())
+#: The app's name (ajna.manifest.json "app"); it names the authenticator entry.
+APP_NAME = '{{app-name}}'
+
+me_routes = make_me_routes(app_name=APP_NAME)
