@@ -86,7 +86,7 @@ An admin or owner holds every app capability.
 
 To add an app capability: gate the handler with `@require("app.<name>")` (or check
 `can(context, event, "app.<name>")` inside it), give it a label in `src/capabilities.py`, then run
-`python -m ajna_cloud.capability_gen src --table-prefix app_ --out capabilities.generated.json` and commit the file.
+`python -m ajna_cloud.capability_gen src --table-prefix app_ --schemas src/schemas --out capabilities.generated.json` and commit the file.
 CI runs the generator with `--check`. Members, invites and roles are managed in the cockpit and
 the org portal, never in the app. The contract: `docs/ROLES_MIGRATION.md` in ajna-cloud-sdk.
 

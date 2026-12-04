@@ -13,7 +13,7 @@ starter roles (a base role plus app capabilities) that the platform copies into 
 An admin or owner holds every app capability. ``capability_gen`` builds the menu from the code and
 this file; CI runs it with ``--check`` (ci/test.sh, tests/test_capabilities.py):
 
-    python -m ajna_cloud.capability_gen src --out capabilities.generated.json
+    python -m ajna_cloud.capability_gen src --table-prefix app_ --schemas src/schemas --out capabilities.generated.json
 
 Contract: ajna-cloud-sdk docs/ROLES_MIGRATION.md.
 """

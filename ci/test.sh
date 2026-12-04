@@ -86,7 +86,7 @@ ajna_cloud_guard
 
 # The capability menu (ajna-cloud-sdk docs/ROLES_MIGRATION.md §4): fails on a check with no label, a
 # label with no check, a name that is not a literal, or a stale capabilities.generated.json.
-python -m ajna_cloud.capability_gen src --table-prefix app_ --out capabilities.generated.json --check
+python -m ajna_cloud.capability_gen src --table-prefix app_ --schemas src/schemas --out capabilities.generated.json --check
 
 REPORT="$WORK/pytest-report.xml"
 status=0
