@@ -95,3 +95,17 @@ def test_a_gated_route_answers_401_to_nobody(key):
     event = {"httpMethod": method, "resource": path, "path": path, "headers": {}, "body": None}
     resp = router.route(event, {})
     assert resp["statusCode"] == 401, (key, resp)
+
+
+def test_the_sdk_people_route_is_served_and_is_not_public():
+    """GET /v1/people (make_people_routes): every new app has it, gated like any data read
+    (scope.read), never public."""
+    from ajna_cloud.handlers.people import make_people_routes
+    from src.handlers import people
+    sdk = make_people_routes()
+    assert ('GET', '/v1/people') in sdk
+    served = _keys_under(router.route_table, '/v1/people')
+    assert served == set(people.routes) == set(sdk)
+    for key, handler in people.routes.items():
+        assert router.route_table[key] == handler
+        assert not router.is_public(*key)

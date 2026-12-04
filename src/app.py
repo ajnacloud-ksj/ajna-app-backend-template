@@ -10,7 +10,7 @@ from ajna_cloud.app import make_tenant_db_factory
 from src.config.service_users import SEED_USER
 from src.config.settings import settings
 from src.config.tables import TABLE_PREFIX, ESSENTIAL_TABLES, SCHEMA_DIR, url_segment
-from src.handlers import health, items, admin, storage, audit, auth, field_config
+from src.handlers import health, items, admin, storage, audit, auth, field_config, people
 from src.handlers import imports, exports
 # Side effect: registers the @scheduled example job (runs as the job service user).
 from src.handlers import housekeeping  # noqa: F401
@@ -51,6 +51,8 @@ router = Router({
     # /v1/me/*. Never hand-list them: see handlers/auth.py.
     **auth.routes,
     **auth.me_routes,
+    # The people in this scope (an assignee or a filter picks from it; scope.read). handlers/people.py.
+    **people.routes,
 
     # ── Database Admin ─────────────────────────────────────────────────────────
     ('POST',   '/v1/admin/database/setup'):        _db_admin.setup_database,
