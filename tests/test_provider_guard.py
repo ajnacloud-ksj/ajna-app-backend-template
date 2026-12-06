@@ -9,9 +9,7 @@ one is a design change that needs the owner's approval. (Copied from plant-manag
 import pathlib
 
 import pytest
-
-provider_guard = pytest.importorskip(
-    "ajna_cloud.provider_guard", reason="SDK older than the bricks provider guard")
+from ajna_cloud import provider_guard
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ALLOW_FILE = ROOT / "provider-imports.allow"
