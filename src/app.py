@@ -148,7 +148,6 @@ lambda_handler = create_lambda_app(
     router=router,
     settings=settings,
     schema_dir=_SCHEMA_DIR,
-    service_name='{{app-name}}',
     db_factory=make_tenant_db_factory(settings),
     db_admin=_db_admin,
     # SDK 5.0.1: where /auth/me's role comes from. An app's is the STORED role, proven by the

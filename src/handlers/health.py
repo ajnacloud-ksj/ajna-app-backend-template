@@ -7,7 +7,9 @@ Exposes module-level check/ready/status so app.py can route them directly:
 """
 from ajna_cloud import make_health_handlers
 
-_handlers = make_health_handlers(service_name='{{app-name}}')
+# The health "service" is the app's registry id (APP_NAME) from config, set by the SDK: no app
+# passes a name (platform standard, ajna-app-infra#1836).
+_handlers = make_health_handlers()
 
 check = _handlers.check
 ready = _handlers.ready
