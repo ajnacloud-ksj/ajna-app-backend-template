@@ -1,9 +1,8 @@
-"""The app's prefix in group names (``{prefix}-{org}-{role}``): ONE source, the cockpit's app record.
+"""The app's name in the platform (``APP_PREFIX``): ONE source, the cockpit's app record.
 
-The cockpit writes a person's groups with the record's prefix, and the deploy gives the app the
-same value as ``APP_PREFIX`` (the cloud stack; on the local kit, the kit's runtime settings). So
-the app reads it here and never writes it: a literal here and a different record make every role
-resolve to nothing (a person signed in with an empty role).
+The deploy gives the app the record's value as ``APP_PREFIX`` (the cloud stack; on the local kit,
+the kit's runtime settings). The app reads it here and never writes it: the auth handlers and the
+``/v1/me`` routes name the app with it.
 """
 import os
 

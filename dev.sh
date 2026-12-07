@@ -563,13 +563,13 @@ kit_local() {
     "$img" -m ajna_cloud.kit_local --dir /ajna-local "$@"
 }
 
-# The app's REGISTRY id (the SDK's data_area.app_name rule: APP_NAME, else APP_PREFIX). The kit
-# identity, the install and the data area all use it, as the cockpit does in the cloud. APP_PREFIX
-# alone still names the app's groups and secrets.
+# The app's REGISTRY id: APP_NAME, required (the SDK reads only APP_NAME; never APP_PREFIX). The
+# kit identity, the install and the data area all use it, as the cockpit does in the cloud.
+# APP_PREFIX names only the app's secrets prefix.
 kit_app() {
   local app
   app=$(_env_val APP_NAME "$BACKEND_ENV" | tr -d ' ')
-  [ -n "$app" ] || app=$(_env_val APP_PREFIX "$BACKEND_ENV" | tr -d ' ')
+  [ -n "$app" ] || { error "APP_NAME (the app's registry id) must be set in .env"; return 1; }
   printf '%s\n' "$app"
 }
 

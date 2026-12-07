@@ -1,8 +1,9 @@
 name: Tests
 
-# Runs ci/test.sh (the backend pytest suite) on every pull request into the app's working
-# branches. THE FLEET REFERENCE: every app generated from this template gets this file, and
-# existing apps copy it (first: plant-manager-backend#236).
+# Runs ci/test.sh (the capability menu check, `capability_gen --check`, then the backend pytest
+# suite) on every pull request into the app's working branches. THE FLEET REFERENCE: every app
+# generated from this template gets this file, and existing apps copy it (first:
+# plant-manager-backend#236).
 #
 # PRIVATE REPOS ONLY. The job runs only when the repository is private (`if:` below), so it never
 # runs in this public template repository itself:
@@ -125,7 +126,7 @@ jobs:
           echo "$(pyenv prefix "$PYTHON_312_VERSION")/bin" >> "$GITHUB_PATH"
           echo "PYTHON_312_VERSION=$PYTHON_312_VERSION arch=$(uname -m)"
 
-      - name: ci/test.sh
+      - name: ci/test.sh (capability_gen --check, then pytest)
         env:
           CA_INDEX_URL: ${{ steps.ca.outputs.index_url }}
           # Dummy AWS settings: the tests must never reach a real account.

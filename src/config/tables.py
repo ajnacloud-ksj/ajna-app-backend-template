@@ -41,8 +41,6 @@ def discover_tables() -> list:
 ITEMS = 'items'
 TENANT_CONFIG = 'tenant_config'
 TENANT_FIELD_CONFIG = 'tenant_field_config'
-USERS = 'users'
-SETTINGS = 'settings'  # app_settings is RBAC-granted but has no schema file
 WEBHOOK_INBOX = 'webhook_inbox'  # append-only webhook deliveries (ajna_cloud.webhook_inbox)
 
 # ── Physical names — for direct db.query / db.write / db.update calls ─────────

@@ -1,14 +1,14 @@
 """
-Items Handler — dedicated CRUD for the example ``items`` table.
+Items Handler — the example ``items`` entity: schema CRUD plus a rich query.
 
-This is the reference RICH-entity pattern for {{app-name}}: rename ``items`` to
-your domain entity (or add more handlers modelled on this one).
+This is the reference RICH-entity pattern for {{app-name}}: rename ``items`` to your domain entity
+(and ``app.items.write`` in src/capabilities.py), or add more handlers modelled on this one.
 
-Uses make_crud_handlers with the items schema for validation, timestamps, and
-write-role enforcement. Each SDK bound handler is wrapped with @require_roles so
-the SDK's _check_write_role can read event['_auth'].
+Access (ajna-cloud-sdk docs/ROLES_MIGRATION.md): a read needs ``scope.read`` (every role has it).
+A write needs ``app.items.write``, the app capability that claims this table: an admin or owner,
+or a role that holds it (the ``item_editor`` starter role). A member's ``data.write`` is not enough.
 
-Bound handlers (registered via router.add() in app.py):
+Bound handlers (registered in app.py):
   list_items    → GET    /v1/items
   create_item   → POST   /v1/items
   get_item      → GET    /v1/items/{item_id}
@@ -20,41 +20,33 @@ import json
 import os
 from typing import Any, Dict
 
-from ajna_cloud import make_crud_handlers
-from ajna_cloud.auth import require_roles
+from ajna_cloud import make_crud_handlers, require
 from ajna_cloud.http import respond
 from ajna_cloud.logger import log_handler, logger
 from src.lib.sanitize import sanitize
-from src.config.roles import READ_ROLES, MASTER_DATA_WRITE_ROLES
 from src.config.tables import TABLE_PREFIX, ITEMS, ITEM_TABLE
 
-# Load items schema once and attach write_roles for SDK enforcement
+# The schema's write_capability makes the SDK's CRUD check the same capability on every write.
 _SCHEMA_PATH = os.path.join(os.path.dirname(__file__), '..', 'schemas', f'{ITEMS}.json')
 with open(_SCHEMA_PATH) as _f:
-    _ITEM_SCHEMA = json.load(_f)
-_ITEM_SCHEMA['write_roles'] = MASTER_DATA_WRITE_ROLES
+    _ITEM_SCHEMA = {**json.load(_f), 'write_capability': 'app.items.write'}
 
-_crud = make_crud_handlers(
-    table_prefix=TABLE_PREFIX,
-    schemas={ITEMS: _ITEM_SCHEMA},
-    default_write_roles=MASTER_DATA_WRITE_ROLES,
-)
+_crud = make_crud_handlers(table_prefix=TABLE_PREFIX, schemas={ITEMS: _ITEM_SCHEMA})
 
 # ── Bound handlers ─────────────────────────────────────────────────────────────
-# @require_roles is applied first so it sets event['_auth'] before the SDK's
-# _check_write_role reads it. This is the correct SDK composition pattern.
+# Each handler names its capability: the check IS the declaration capability_gen reads.
 
-list_items  = require_roles(READ_ROLES)(_crud.list(ITEMS))
-get_item    = require_roles(READ_ROLES)(_crud.get(ITEMS, id_param='item_id'))
-create_item = require_roles(MASTER_DATA_WRITE_ROLES)(_crud.create(ITEMS))
-update_item = require_roles(MASTER_DATA_WRITE_ROLES)(_crud.update(ITEMS, id_param='item_id'))
-delete_item = require_roles(MASTER_DATA_WRITE_ROLES)(_crud.delete(ITEMS, id_param='item_id'))
+list_items  = require('scope.read')(_crud.list(ITEMS))
+get_item    = require('scope.read')(_crud.get(ITEMS, id_param='item_id'))
+create_item = require('app.items.write')(_crud.create(ITEMS))
+update_item = require('app.items.write')(_crud.update(ITEMS, id_param='item_id'))
+delete_item = require('app.items.write')(_crud.delete(ITEMS, id_param='item_id'))
 
 
 # ── Rich query handler ─────────────────────────────────────────────────────────
 
 @log_handler
-@require_roles(READ_ROLES)
+@require('scope.read')
 def query_items(event: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any]:
     """POST /v1/items/query — rich filter/sort/pagination query."""
     db = context['db']

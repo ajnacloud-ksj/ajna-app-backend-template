@@ -39,7 +39,7 @@ def _bin(tmp_path: Path) -> Path:
     return bindir
 
 
-def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_PREFIX=acme-app\n",
+def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_NAME=acme-app\n",
          deploy_key: bool = True, cli_rc: int = 0, plain: bool = False,
          healthy: bool = True):
     """Run cmd_db_setup. ``answer`` is the provision CLI's JSON line (a dict), or None for none."""
@@ -108,7 +108,7 @@ def test_no_deploy_key_is_an_error_and_runs_nothing(tmp_path):
 
 
 def test_a_missing_tenant_is_named_and_runs_nothing(tmp_path):
-    out, marker, calls = _run(tmp_path, OK, env_lines="APP_PREFIX=acme-app\n")
+    out, marker, calls = _run(tmp_path, OK, env_lines="APP_NAME=acme-app\n")
     assert "RC=0" not in out.stdout, out.stdout + out.stderr
     assert "TENANT_ID not set" in out.stdout
     assert calls == [] and not marker.exists()
@@ -133,8 +133,8 @@ def test_a_cli_that_exits_1_is_reported_not_a_silent_exit(tmp_path):
 
 
 @pytest.mark.parametrize("env_lines, app", [
-    ("TENANT_ID=acme\nAPP_NAME=acmeapp\nAPP_PREFIX=acme-app\n", "acmeapp"),   # the registry id wins
-    ("TENANT_ID=acme\nAPP_PREFIX=acme-app\n", "acme-app"),                     # else the prefix
+    ("TENANT_ID=acme\nAPP_NAME=acmeapp\nAPP_PREFIX=acme-app\n", "acmeapp"),   # the registry id
+    ("TENANT_ID=acme\nAPP_NAME=acme-app\n", "acme-app"),   # APP_PREFIX is never read (test_dev_sh_local)
 ])
 def test_the_kit_app_is_the_registry_id(tmp_path, env_lines, app):
     env_file = tmp_path / ".env"

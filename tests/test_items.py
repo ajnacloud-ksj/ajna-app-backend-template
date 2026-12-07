@@ -1,4 +1,8 @@
-"""Tests for src/handlers/items.py — CRUD and role-based access control."""
+"""Tests for src/handlers/items.py — CRUD, the rich query, and the capability each one needs.
+
+A read needs ``scope.read``; a write needs ``app.items.write`` (the capability that claims the
+items table). The person's capabilities come from ``person_db`` (tests/conftest.py ROLES).
+"""
 
 import json
 import pytest
@@ -6,23 +10,25 @@ import pytest
 from src.handlers.items import (
     query_items, create_item, get_item, update_item, delete_item,
 )
-from tests.conftest import FakeIbexDB, ctx, event, as_role, ITEM_PAYLOAD
+from tests.conftest import FakeIbexDB, ctx, event, ITEM_PAYLOAD
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
 def _create(db, role="admin", payload=None):
-    with as_role(role):
-        return create_item(
-            event(body=payload or ITEM_PAYLOAD),
-            ctx(db, role),
-        )
+    return create_item(event(body=payload or ITEM_PAYLOAD), ctx(db, role))
 
 
 def _created_id(db, role="admin", payload=None):
     resp = _create(db, role, payload)
     assert resp["statusCode"] == 201, json.loads(resp["body"])
     return json.loads(resp["body"])["id"]
+
+
+def _forbidden(resp, capability="app.items.write"):
+    assert resp["statusCode"] == 403, resp
+    body = json.loads(resp["body"])
+    assert body["code"] == "forbidden" and body["capability"] == capability
 
 
 # ── create_item ────────────────────────────────────────────────────────────────
@@ -38,16 +44,18 @@ def test_create_item_success_admin():
     assert "created_at" in body
 
 
-def test_create_item_success_super_admin():
-    db = FakeIbexDB()
-    resp = _create(db, "super_admin")
+def test_create_item_with_the_app_capability_only():
+    """The starter role: a member plus app.items.write may write items."""
+    resp = _create(FakeIbexDB(), "item_editor")
     assert resp["statusCode"] == 201
 
 
-def test_create_item_forbidden_for_user():
+@pytest.mark.parametrize("role", ["viewer", "member"])
+def test_create_item_forbidden_without_the_capability(role):
+    """A member holds data.write, but the items table is claimed by app.items.write."""
     db = FakeIbexDB()
-    resp = _create(db, "user")
-    assert resp["statusCode"] == 403
+    _forbidden(_create(db, role))
+    assert db._tables == {}
 
 
 def test_create_item_requires_name():
@@ -76,23 +84,20 @@ def test_create_item_optional_fields_are_accepted():
 
 # ── query_items ──────────────────────────────────────────────────────────────
 
-def test_query_items_returns_all_for_read_roles():
+def test_query_items_returns_all_for_every_role():
     db = FakeIbexDB()
     _create(db, "admin")
     _create(db, "admin", {**ITEM_PAYLOAD, "code": "ITM-002", "name": "Gadget"})
 
-    for role in ("super_admin", "admin", "user"):
-        with as_role(role):
-            resp = query_items(event(method="GET"), ctx(db, role))
+    for role in ("viewer", "member", "item_editor", "admin", "owner"):
+        resp = query_items(event(method="GET"), ctx(db, role))
         assert resp["statusCode"] == 200, f"role={role} got {resp['statusCode']}"
         assert len(json.loads(resp["body"])["data"]) == 2
 
 
-def test_query_items_unauthenticated_role_forbidden():
-    db = FakeIbexDB()
-    with as_role("unknown_role"):
-        resp = query_items(event(method="GET"), ctx(db, "unknown_role"))
-    assert resp["statusCode"] == 403
+def test_query_items_without_a_session_is_401():
+    resp = query_items(event(method="GET", signed_in=False), ctx(FakeIbexDB(), "admin"))
+    assert resp["statusCode"] == 401
 
 
 def test_query_items_with_filter():
@@ -100,11 +105,10 @@ def test_query_items_with_filter():
     _create(db, "admin")
     _create(db, "admin", {**ITEM_PAYLOAD, "code": "ITM-002", "name": "Gadget"})
 
-    with as_role("admin"):
-        resp = query_items(
-            event(body={"filters": [{"field": "code", "operator": "eq", "value": "ITM-002"}]}),
-            ctx(db, "admin"),
-        )
+    resp = query_items(
+        event(body={"filters": [{"field": "code", "operator": "eq", "value": "ITM-002"}]}),
+        ctx(db, "viewer"),
+    )
     assert resp["statusCode"] == 200
     records = json.loads(resp["body"])["data"]
     assert len(records) == 1
@@ -116,16 +120,13 @@ def test_query_items_pagination():
     for i in range(5):
         _create(db, "admin", {**ITEM_PAYLOAD, "code": f"ITM-{i:03d}", "name": f"Item {i}"})
 
-    with as_role("admin"):
-        resp = query_items(event(body={"limit": 2, "offset": 0}), ctx(db, "admin"))
+    resp = query_items(event(body={"limit": 2, "offset": 0}), ctx(db, "viewer"))
     assert resp["statusCode"] == 200
     assert len(json.loads(resp["body"])["data"]) == 2
 
-    with as_role("admin"):
-        resp = query_items(event(body={"limit": 2, "offset": 2}), ctx(db, "admin"))
+    resp = query_items(event(body={"limit": 2, "offset": 2}), ctx(db, "viewer"))
     assert resp["statusCode"] == 200
     assert len(json.loads(resp["body"])["data"]) == 2
-
 
 
 class _RecordingDB(FakeIbexDB):
@@ -142,8 +143,7 @@ class _RecordingDB(FakeIbexDB):
 
 def test_query_items_list_read_uses_the_sdk_default_cache():
     db = _RecordingDB()
-    with as_role("admin"):
-        resp = query_items(event(body={"limit": 10}), ctx(db, "admin"))
+    resp = query_items(event(body={"limit": 10}), ctx(db, "viewer"))
     assert resp["statusCode"] == 200
     assert "use_cache" not in db.query_calls[-1]
 
@@ -152,11 +152,11 @@ def test_query_items_with_projection_bypasses_the_cache():
     # The SDK cache key does not include the projection, so a caller-chosen column set
     # must not be served from (or stored into) the shared read cache.
     db = _RecordingDB()
-    with as_role("admin"):
-        resp = query_items(event(body={"projection": ["id", "name"]}), ctx(db, "admin"))
+    resp = query_items(event(body={"projection": ["id", "name"]}), ctx(db, "viewer"))
     assert resp["statusCode"] == 200
     assert db.query_calls[-1]["projection"] == ["id", "name"]
     assert db.query_calls[-1]["use_cache"] is False
+
 
 # ── get_item ───────────────────────────────────────────────────────────────────
 
@@ -164,78 +164,63 @@ def test_get_item_found():
     db = FakeIbexDB()
     iid = _created_id(db)
 
-    for role in ("super_admin", "admin", "user"):
-        with as_role(role):
-            resp = get_item(event(method="GET", path_params={"item_id": iid}), ctx(db, role))
+    for role in ("viewer", "member", "admin"):
+        resp = get_item(event(method="GET", path_params={"item_id": iid}), ctx(db, role))
         assert resp["statusCode"] == 200, f"role={role}"
         assert json.loads(resp["body"])["id"] == iid
 
 
 def test_get_item_not_found():
     db = FakeIbexDB()
-    with as_role("admin"):
-        resp = get_item(event(method="GET", path_params={"item_id": "nonexistent-id"}), ctx(db, "admin"))
+    resp = get_item(event(method="GET", path_params={"item_id": "nonexistent-id"}), ctx(db, "admin"))
     assert resp["statusCode"] == 404
 
 
 # ── update_item ─────────────────────────────────────────────────────────────────
 
-def test_update_item_success_admin():
+@pytest.mark.parametrize("role", ["item_editor", "admin", "owner"])
+def test_update_item_with_the_capability(role):
     db = FakeIbexDB()
     iid = _created_id(db)
-    with as_role("admin"):
-        resp = update_item(
-            event(method="PUT", body={"description": "Updated"}, path_params={"item_id": iid}),
-            ctx(db, "admin"),
-        )
+    resp = update_item(
+        event(method="PUT", body={"description": "Updated"}, path_params={"item_id": iid}),
+        ctx(db, role),
+    )
     assert resp["statusCode"] == 200
 
 
-def test_update_item_success_super_admin():
+@pytest.mark.parametrize("role", ["viewer", "member"])
+def test_update_item_forbidden_without_the_capability(role):
     db = FakeIbexDB()
     iid = _created_id(db)
-    with as_role("super_admin"):
-        resp = update_item(
-            event(method="PUT", body={"description": "SA"}, path_params={"item_id": iid}),
-            ctx(db, "super_admin"),
-        )
-    assert resp["statusCode"] == 200
-
-
-def test_update_item_forbidden_for_user():
-    db = FakeIbexDB()
-    iid = _created_id(db)
-    with as_role("user"):
-        resp = update_item(
-            event(method="PUT", body={"description": "Hacked"}, path_params={"item_id": iid}),
-            ctx(db, "user"),
-        )
-    assert resp["statusCode"] == 403
+    _forbidden(update_item(
+        event(method="PUT", body={"description": "Hacked"}, path_params={"item_id": iid}),
+        ctx(db, role),
+    ))
+    assert db._tables["app_items"][0]["description"] == ITEM_PAYLOAD["description"]
 
 
 def test_update_item_rejects_empty_body():
     db = FakeIbexDB()
     iid = _created_id(db)
-    with as_role("admin"):
-        resp = update_item(
-            event(method="PUT", body={}, path_params={"item_id": iid}),
-            ctx(db, "admin"),
-        )
+    resp = update_item(
+        event(method="PUT", body={}, path_params={"item_id": iid}),
+        ctx(db, "admin"),
+    )
     assert resp["statusCode"] == 400
 
 
 def test_update_item_strips_id_and_created_at():
     db = FakeIbexDB()
     iid = _created_id(db)
-    with as_role("admin"):
-        resp = update_item(
-            event(
-                method="PUT",
-                body={"description": "Safe", "id": "injected-id", "created_at": "1970-01-01"},
-                path_params={"item_id": iid},
-            ),
-            ctx(db, "admin"),
-        )
+    resp = update_item(
+        event(
+            method="PUT",
+            body={"description": "Safe", "id": "injected-id", "created_at": "1970-01-01"},
+            path_params={"item_id": iid},
+        ),
+        ctx(db, "admin"),
+    )
     assert resp["statusCode"] == 200
     record = db._tables["app_items"][0]
     assert record["id"] == iid
@@ -243,74 +228,52 @@ def test_update_item_strips_id_and_created_at():
 
 # ── delete_item ─────────────────────────────────────────────────────────────────
 
-def test_delete_item_success_admin():
+@pytest.mark.parametrize("role", ["item_editor", "admin"])
+def test_delete_item_with_the_capability(role):
     db = FakeIbexDB()
     iid = _created_id(db)
-    with as_role("admin"):
-        resp = delete_item(
-            event(method="DELETE", path_params={"item_id": iid}),
-            ctx(db, "admin"),
-        )
+    resp = delete_item(event(method="DELETE", path_params={"item_id": iid}), ctx(db, role))
     assert resp["statusCode"] == 204
 
 
-def test_delete_item_success_super_admin():
+@pytest.mark.parametrize("role", ["viewer", "member"])
+def test_delete_item_forbidden_without_the_capability(role):
     db = FakeIbexDB()
     iid = _created_id(db)
-    with as_role("super_admin"):
-        resp = delete_item(
-            event(method="DELETE", path_params={"item_id": iid}),
-            ctx(db, "super_admin"),
-        )
-    assert resp["statusCode"] == 204
+    _forbidden(delete_item(event(method="DELETE", path_params={"item_id": iid}), ctx(db, role)))
+    assert len(db._tables["app_items"]) == 1
 
 
-def test_delete_item_forbidden_for_user():
-    db = FakeIbexDB()
-    iid = _created_id(db)
-    with as_role("user"):
-        resp = delete_item(
-            event(method="DELETE", path_params={"item_id": iid}),
-            ctx(db, "user"),
-        )
-    assert resp["statusCode"] == 403
+# ── The access matrix (documents the capability contract) ─────────────────────
 
-
-# ── Role permission matrix (documents RBAC contract) ─────────────────────────
-
-RBAC_MATRIX = [
-    # (role,           create, read, update, delete)
-    ("super_admin",    201,    200,  200,    204),
-    ("admin",          201,    200,  200,    204),
-    ("user",           403,    200,  403,    403),
+ACCESS_MATRIX = [
+    # (role,          create, read, update, delete)
+    ("viewer",        403,    200,  403,    403),
+    ("member",        403,    200,  403,    403),
+    ("item_editor",   201,    200,  200,    204),
+    ("admin",         201,    200,  200,    204),
+    ("owner",         201,    200,  200,    204),
 ]
 
 
-@pytest.mark.parametrize("role,exp_create,exp_read,exp_update,exp_delete", RBAC_MATRIX)
-def test_item_rbac_matrix(role, exp_create, exp_read, exp_update, exp_delete):
+@pytest.mark.parametrize("role,exp_create,exp_read,exp_update,exp_delete", ACCESS_MATRIX)
+def test_item_access_matrix(role, exp_create, exp_read, exp_update, exp_delete):
     db = FakeIbexDB()
 
-    with as_role(role):
-        create_resp = create_item(event(body=ITEM_PAYLOAD), ctx(db, role))
+    create_resp = create_item(event(body=ITEM_PAYLOAD), ctx(db, role))
     assert create_resp["statusCode"] == exp_create, f"create: role={role}"
 
-    # Seed an item via admin for the read/update/delete tests
+    # Seed an item as an admin for the read/update/delete checks
     iid = _created_id(db, "admin")
 
-    with as_role(role):
-        read_resp = get_item(event(method="GET", path_params={"item_id": iid}), ctx(db, role))
+    read_resp = get_item(event(method="GET", path_params={"item_id": iid}), ctx(db, role))
     assert read_resp["statusCode"] == exp_read, f"read: role={role}"
 
-    with as_role(role):
-        upd_resp = update_item(
-            event(method="PUT", body={"description": "X"}, path_params={"item_id": iid}),
-            ctx(db, role),
-        )
+    upd_resp = update_item(
+        event(method="PUT", body={"description": "X"}, path_params={"item_id": iid}),
+        ctx(db, role),
+    )
     assert upd_resp["statusCode"] == exp_update, f"update: role={role}"
 
-    with as_role(role):
-        del_resp = delete_item(
-            event(method="DELETE", path_params={"item_id": iid}),
-            ctx(db, role),
-        )
+    del_resp = delete_item(event(method="DELETE", path_params={"item_id": iid}), ctx(db, role))
     assert del_resp["statusCode"] == exp_delete, f"delete: role={role}"
