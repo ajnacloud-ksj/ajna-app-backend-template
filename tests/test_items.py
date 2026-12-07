@@ -169,19 +169,13 @@ class _RefusingDB(FakeIbexDB):
         raise data_error(DataAccessDenied, "QUERY", table, "AUTH_SCOPE")
 
 
-def test_query_items_never_answers_a_data_error_with_its_text():
-    """A refused read is not caught and answered with the error text (it was a 500 that
-    carried the exception message)."""
-    resp = query_items(event(body={"limit": 10}), ctx(_RefusingDB(), "viewer"))
-    assert resp["statusCode"] != 200
-    body = resp["body"] or ""
-    assert "DataAccessDenied" not in body and "AUTH_SCOPE" not in body and "app_items" not in body
+def test_query_items_lets_a_data_error_raise():
+    """A refused read is not caught and answered as a 500 with the error text: it raises, and
+    the SDK Router answers it by name."""
+    with pytest.raises(DataAccessDenied):
+        query_items(event(body={"limit": 10}), ctx(_RefusingDB(), "viewer"))
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "ajna-cloud-sdk feat/data-call-errors: ajna_cloud.logger.log_handler answers every "
-    "Exception with 500, so a DataCallFailed in a @log_handler route never reaches the "
-    "Router's named answer. Remove this mark when log_handler re-raises DataCallFailed."))
 def test_query_items_data_refusal_is_answered_by_name_at_the_router():
     """Uncaught, the refusal reaches the SDK Router, which answers 403 forbidden_data."""
     ev = {**event(body={"limit": 10}), "resource": "/v1/items/query", "path": "/v1/items/query"}
