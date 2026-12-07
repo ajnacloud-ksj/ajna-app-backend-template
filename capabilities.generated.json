@@ -1,0 +1,25 @@
+{
+  "capabilities": [
+    {
+      "checked_in": [
+        "handlers/items.py"
+      ],
+      "label": "Change items",
+      "name": "app.items.write",
+      "reads": [],
+      "tables": [
+        "app_items"
+      ]
+    }
+  ],
+  "starter_roles": [
+    {
+      "base": "member",
+      "capabilities": [
+        "app.items.write"
+      ],
+      "name": "item_editor"
+    }
+  ],
+  "version": 1
+}

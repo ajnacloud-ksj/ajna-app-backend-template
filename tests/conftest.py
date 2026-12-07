@@ -1,11 +1,13 @@
 """Shared fixtures for {{app-name}} backend tests."""
 
 import atexit
+import base64
 import json
 import shutil
 import sys
 import os
 import tempfile
+import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List
@@ -27,9 +29,8 @@ os.environ["AUTH_MODE"] = "cognito"
 os.environ.setdefault("COGNITO_REGION", "ap-south-1")
 os.environ.setdefault("COGNITO_CLIENT_ID", "test-client-id")
 os.environ.setdefault("COGNITO_USER_POOL_ID", "test-pool-id")
-# Every deployed app has APP_PREFIX (the Pulumi AppStack injects it), and both the
-# app (src/handlers/auth.py) and the SDK's Cognito provider read it. Pin it here so
-# the tests build Cognito group names from the same value the code parses them with.
+# Every deployed app has APP_PREFIX (the cockpit's app record; the stack injects it), and
+# src/handlers/auth.py names the app with it. Pin it here, as the deploy would.
 os.environ.setdefault("APP_PREFIX", "{{app-name}}")
 APP_PREFIX = os.environ["APP_PREFIX"]
 
@@ -66,13 +67,17 @@ if not os.environ.get("AJNA_MANIFEST_PATH"):
     os.environ["AJNA_MANIFEST_PATH"] = str(_manifest_path_for_tests())
 MANIFEST_PATH = Path(os.environ["AJNA_MANIFEST_PATH"])
 
+# The SDK is imported after the environment above is set.
+from ajna_cloud.auth import set_trusted_auth
+from ajna_cloud.capabilities import base_capabilities
+from ajna_cloud.cookie_session import ID_KEY
+from ajna_cloud.testing import person_db
+
 # ── Fake IbexDB ────────────────────────────────────────────────────────────────
 
 class FakeIbexDB:
     def __init__(self):
         self._tables: Dict[str, List[Dict]] = {}
-        self._roles: Dict[str, List] = {}
-        self._user_context = None
 
     def write(self, table, records, tenant_id=None, **kw):
         self._tables.setdefault(table, []).extend(records)
@@ -103,77 +108,73 @@ class FakeIbexDB:
         ]
         return {"success": True, "data": {"deleted": before - len(self._tables[table])}}
 
-    def rbac_bootstrap(self, tenant_id=None):
-        self._roles.setdefault(tenant_id, [])
-        return {"success": True}
-
-    def rbac_list_roles(self, tenant_id=None):
-        return {"success": True, "data": {"roles": self._roles.get(tenant_id, [])}}
-
-    def rbac_create_role(self, role_id, role_name, tenant_id=None, **kw):
-        self._roles.setdefault(tenant_id, []).append({"role_id": role_id})
-        return {"success": True}
-
-    def rbac_assign_role(self, user_id, role_id, tenant_id=None, **kw):
-        return {"success": True}
-
 
 @pytest.fixture
 def fake_db():
     return FakeIbexDB()
 
 
-# ── Auth context builders ─────────────────────────────────────────────────────
+# ── A signed-in person (the roles release: ajna-cloud-sdk docs/ROLES_MIGRATION.md) ──
+# Access is the person's capabilities in the request's tenant, from their membership record (the
+# data service's swap). ``person_db`` (the SDK's test helper) stands in for that swap; there is no
+# role list, no group and no tenant in the token.
 
-def ctx(db, role, tenant_id="acme", user_id="u-test"):
-    return {
-        "db": db,
-        "auth": {
-            "user_id": user_id,
-            "role": role,
-            "tenant_id": tenant_id,
-            "groups": [],
-        },
-    }
+#: An admin or owner holds every app capability on the menu (src/capabilities.py).
+APP_CAPABILITIES = frozenset({"app.items.write"})
+
+#: role name -> capabilities, as the data service would answer them.
+ROLES = {
+    "viewer": base_capabilities("viewer"),
+    "member": base_capabilities("member"),
+    "item_editor": base_capabilities("member") | {"app.items.write"},   # the starter role
+    "admin": base_capabilities("admin") | APP_CAPABILITIES,
+    "owner": base_capabilities("owner") | APP_CAPABILITIES,
+}
 
 
-def event(method="POST", body=None, path_params=None, query_params=None, headers=None):
-    return {
+def id_token(sub: str = "u-test", auth_time: float | None = None) -> str:
+    """An ID token's shape with ``auth_time`` (read for step-up only; never verified here)."""
+    claims = {"sub": sub, "auth_time": int(time.time() if auth_time is None else auth_time)}
+    body = base64.urlsafe_b64encode(json.dumps(claims).encode()).decode().rstrip("=")
+    return f"h.{body}.s"
+
+
+#: An old sign-in: older than the SDK's step-up window (one hour).
+OLD_SIGN_IN_S = 2 * 3600
+
+
+def ctx(db, role: str, tenant_id: str = "acme", *, fresh: bool = True) -> Dict[str, Any]:
+    """The request context of a person holding ``role`` (its capabilities) in ``tenant_id``.
+    ``db`` (a fake) serves the data calls. ``fresh``: signed in just now, else two hours ago
+    (step-up reads the session's ``auth_time``, the data service's sign-in stamp)."""
+    signed_in = int(time.time()) - (0 if fresh else OLD_SIGN_IN_S)
+    return {"db": person_db(tenant_id, role, ROLES[role], base=db, auth_time=signed_in)}
+
+
+def event(method="POST", body=None, path_params=None, query_params=None, headers=None,
+          tenant_id: str | None = "acme", signed_in: bool = True, fresh: bool = True):
+    """A request. ``signed_in``: a verified person (``set_trusted_auth``); ``tenant_id``: the
+    ``X-Tenant-ID`` selector; ``fresh``: signed in just now (step-up capabilities pass)."""
+    headers = dict(headers or {})
+    if tenant_id is not None:
+        headers["X-Tenant-ID"] = tenant_id
+    ev = {
         "httpMethod": method,
         "body": json.dumps(body) if body else "{}",
         "pathParameters": path_params or {},
         "queryStringParameters": query_params or {},
-        "headers": headers or {},
+        "headers": headers,
     }
-
-
-@contextmanager
-def as_role(role: str, tenant_id: str = "acme", user_id: str = "u-test"):
-    """Context manager that patches AuthFactory so @require_roles sees the given role."""
-    auth_info = {
-        "user_id": user_id,
-        "email": f"{role}@test.local",
-        "role": role,
-        "tenant_id": tenant_id,
-        "groups": [],
-        "auth_mode": "test",
-    }
-    mock_provider = type("MockProvider", (), {
-        "authenticate": staticmethod(lambda ev: auth_info),
-        "get_user_id": staticmethod(lambda ev: user_id),
-    })()
-    with patch("ajna_cloud.auth.AuthFactory.get_provider", return_value=mock_provider):
-        yield
+    if fresh:
+        ev[ID_KEY] = id_token()
+    if signed_in:
+        set_trusted_auth(ev, {"user_id": "u-test", "email": "u-test@test.local"})
+    return ev
 
 
 # ── Cognito pool mock for auth tests ──────────────────────────────────────────
-# Maps username → {role, tenant_id}. The app has no password door: people sign in at the
-# platform portal, so the tests mint the session token that the portal sign-in would give.
-_COGNITO_USERS = {
-    "admin":      {"role": "super_admin", "tenant_id": "acme"},
-    "org_admin":  {"role": "admin",       "tenant_id": "acme"},
-    "member":     {"role": "user",        "tenant_id": "acme"},
-}
+# The app has no sign-in code: people sign in at the platform sign-in host, so the tests mint
+# the session token that sign-in would give. The token names the person only (no role, no group).
 
 
 # A test RSA key pair stands in for the Cognito user pool's signing key. /v1/auth/me
@@ -222,23 +223,13 @@ def _jwt(claims: Dict[str, Any]) -> str:
 
 
 def access_token(username: str) -> str:
-    """An RS256 AccessToken for a test user, signed by the test pool key.
-
-    It carries the claims a real Cognito AccessToken carries: the pool issuer,
-    ``token_use=access``, the app client id, and the ``cognito:groups`` claim the cockpit
-    provisions as ``{APP_PREFIX}-{tenant_id}-{role}``.
-    """
-    user = _COGNITO_USERS[username]
-    # Plain concatenation, not an f-string literal: in an f-string the template
-    # placeholder's doubled braces collapse to single ones, so the group would no
-    # longer match the prefix that the SDK parses with.
-    group = "-".join([APP_PREFIX, user["tenant_id"], user["role"]])
+    """An RS256 AccessToken for a test person, signed by the test pool key: the pool issuer,
+    ``token_use=access`` and the app client id. No role and no group."""
     return _jwt({
         "sub": username,
         "username": username,
         "token_use": "access",
         "client_id": os.environ["COGNITO_CLIENT_ID"],
-        "cognito:groups": [group],
     })
 
 

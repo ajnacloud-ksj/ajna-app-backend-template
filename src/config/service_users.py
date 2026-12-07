@@ -17,8 +17,7 @@ enforces the REGISTERED manifest (the cockpit reads it from the deployed commit)
 There is no public service user yet: declare one (level ``public`` plus the manifest's
 ``public`` section) only when the app serves data without a sign-in.
 
-Add a table to a user only when its code reads or writes that table. Never give a service user
-``app_users`` or role tables.
+Add a table to a user only when its code reads or writes that table.
 """
 
 JOB_USER = "app-jobs"

@@ -7,7 +7,11 @@ import re
 
 import pytest
 
-from tests.conftest import REPO_ROOT
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+pytestmark = pytest.mark.no_sdk
 
 ENV_EXAMPLE = REPO_ROOT / ".env.example"
 COMPOSE = REPO_ROOT / "docker-compose.local.yml"
@@ -25,15 +29,38 @@ def _env_example() -> dict:
     return out
 
 
+def _admin_key_function() -> str:
+    """dev.sh's kit_admin_key: the ONE place that holds the LOCAL data service's admin key."""
+    text = (REPO_ROOT / "dev.sh").read_text(encoding="utf-8")
+    match = re.search(r"^kit_admin_key\(\) \{\n.*?^\}\n", text, re.M | re.S)
+    assert match, "dev.sh defines no kit_admin_key"
+    return match.group(0)
+
+
 @pytest.mark.parametrize("path", [
     ".env.example", "dev.sh", "docker-compose.local.yml", "Dockerfile", "local_dev.py",
     *sorted(str(p.relative_to(REPO_ROOT)) for p in (REPO_ROOT / "src").rglob("*.py")),
 ])
 def test_no_data_service_key_is_read_or_written(path):
     lines = (REPO_ROOT / path).read_text(encoding="utf-8").splitlines()
-    # The one allowed mention: dev.sh REMOVES a key line that an older dev.sh wrote into .env.
-    used = [ln for ln in lines if _KEY_NAMES.search(ln) and not _REMOVES_KEY.match(ln)]
+    # Allowed: dev.sh REMOVES a key line that an older dev.sh wrote into .env; and dev.sh's
+    # kit_admin_key gives the local data service ITS admin key (the stack refuses to start
+    # without one). The app never holds a key: see the test below.
+    allowed = set(_admin_key_function().splitlines()) if path == "dev.sh" else set()
+    used = [ln for ln in lines
+            if _KEY_NAMES.search(ln) and not _REMOVES_KEY.match(ln) and ln not in allowed]
     assert not used, f"{path} still names a data-service key: {used}"
+
+
+def test_the_local_admin_key_never_reaches_the_app():
+    """The local admin key goes to the data service's compose through the process env only:
+    never into .env, never into the app's compose, never printed."""
+    body = _admin_key_function()
+    assert "kit_local admin-key --print" in body and "export IBEX_ADMIN_KEY" in body
+    text = (REPO_ROOT / "dev.sh").read_text(encoding="utf-8")
+    assert not re.search(r"_set_env_kv\s+IBEX_ADMIN_KEY", text)
+    assert not re.search(r"(echo|info|warn|error|printf)[^\n]*\$\{?IBEX_ADMIN_KEY", text)
+    assert "IBEX_ADMIN_KEY" not in COMPOSE.read_text(encoding="utf-8")
 
 
 def test_dev_sh_removes_a_stale_key_line():

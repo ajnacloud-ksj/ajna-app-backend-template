@@ -13,6 +13,9 @@
 services:
   # ── Backend: the prod Dockerfile, run as uvicorn (hot-reload) instead of Lambda ──
   backend:
+    # dev.sh names the image (<project>-backend), so the one-shot deploy service below runs
+    # exactly what the backend built.
+    image: ${APP_IMAGE:?dev.sh sets APP_IMAGE}
     build:
       context: .
       dockerfile: Dockerfile
@@ -26,21 +29,56 @@ services:
         # (the CI test job) reads the SDK version from it, and dev.sh reads the image from it.
         # SDK 4 is token only: no IbexDB key anywhere (see .env.example). A dev build tag
         # (py312-X.Y.Z.devN) is accepted: it is the PEP 440 version CodeArtifact holds.
-        BASE_IMAGE: ghcr.io/ajnacloud-ksj/ajna-lambda-base:py312-4.10.0
-    # The dev stage's CMD already runs uvicorn --reload; no entrypoint/command override needed.
+        BASE_IMAGE: ghcr.io/ajnacloud-ksj/ajna-lambda-base:py312-6.0.0
+    # Hot reload for the app AND the platform libraries: the mounted ajna-cloud-sdk (and
+    # ajna-cloud-bricks, when present) are installed editable over the image's baked copy at
+    # start, and uvicorn watches src plus each mounted package. The start stops when the import
+    # does not come from the mount (a stale baked copy would hide an SDK edit). The version
+    # comes from the host's git (dev.sh): a worktree mount has no usable .git.
+    command: ["sh", "/var/task/local_start.sh"]
     ports:
-      - "${PORT_BACKEND:-8000}:8000"
+      # Loopback only by default: a local app is never reachable from the network the laptop is
+      # on. AJNA_BIND_ADDR names another address on purpose (e.g. the Tailscale address, when the
+      # platform's door on another machine is this app's upstream).
+      - "${AJNA_BIND_ADDR:-127.0.0.1}:${PORT_BACKEND:-8000}:8000"
     env_file:
       - .env
+      # The scheduler's dispatch token for the app's job receiver (POST /_ajna/scheduler/<fn>):
+      # ONE line in the local kit's own 0600 file (ajna-cloud-bricks local/ gen_local writes it).
+      # Only the PATH is interpolated here, never the token, and never from .env. The backend
+      # only: the one-shot deploy service runs no jobs. `required: false`: with IBEX_MODE=remote
+      # there is no local kit, so compose must not fail on it; in local mode dev.sh's
+      # kit_runtime_env refuses a start without the file (never an empty token).
+      - path: ${AJNA_KIT_RUNTIME_ENV:?dev.sh sets AJNA_KIT_RUNTIME_ENV}
+        required: false
     environment:
       ENVIRONMENT: development
+      AJNA_SDK_VERSION: ${AJNA_SDK_VERSION:-0.0.0+local}
+      AJNA_BRICKS_VERSION: ${AJNA_BRICKS_VERSION:-0.0.0+local}
+      # No AWS on a developer machine (freelancers have GitHub only): nothing may fall back to
+      # the instance metadata service or a ~/.aws profile.
+      AWS_EC2_METADATA_DISABLED: "true"
+      AJNA_KIT_ROLE: runtime
+      AJNA_KIT_KEY_FILE: /ajna-kit/runtime.pem
     volumes:
       # Hot-reload: bind-mount over the Dockerfile's baked COPY so edits reflect immediately.
       - ./src:/var/task/src:ro
       - ./local_dev.py:/var/task/local_dev.py:ro
-      # AWS creds: local talks to the REAL shared dev Cognito pool (true parity). Each dev
-      # needs their own scoped creds in ~/.aws. IbexDB/S3/DynamoDB still run fully local.
-      - ~/.aws:/root/.aws:ro
+      - ./local_start.sh:/var/task/local_start.sh:ro
+      - ./local_kit_key.sh:/var/task/local_kit_key.sh:ro
+      # The platform libraries, read-write: `pip install -e` writes an .egg-info folder into
+      # each tree (both repos gitignore *.egg-info/ and build/).
+      - ${AJNA_SDK_PATH:?dev.sh sets AJNA_SDK_PATH}:/ajna-cloud-sdk
+      - ${AJNA_BRICKS_PATH:?dev.sh sets AJNA_BRICKS_PATH}:/ajna-cloud-bricks
+      # The app's RUNTIME kit key ONLY (ajna_cloud.kit_local; owner-only, outside every repo).
+      # Never the deploy key or the local admin key: the running app must not be able to act
+      # as its deploy identity (the cloud's runtime role is not the deploy role either).
+      - ${AJNA_KIT_RUNTIME_KEY:?dev.sh sets AJNA_KIT_RUNTIME_KEY}:/ajna-kit/runtime.pem:ro
+      # The local stack's public CA bundle (system roots + the local CA; ajna-cloud-bricks
+      # local/scripts/gen_local.py). local_start.sh trusts it only when it is there.
+      - ${AJNA_LOCAL_CERTS:?dev.sh sets AJNA_LOCAL_CERTS}:/certs:ro
+      # No ~/.aws mount: sign-in uses the public Cognito API (no credentials), and IbexDB, files
+      # and email run locally.
       # Tenant-plugins repo bind-mounted for hot-reloaded local dev (dev.sh sets LOCAL_PLUGINS_DIR).
       - ${LOCAL_PLUGINS_DIR:-./local-plugins}:/app/local-plugins:ro
     restart: unless-stopped
@@ -49,26 +87,86 @@ services:
         - CMD
         - python
         - -c
-        - "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"
+        # With the kit's AJNA_ORIGIN_VERIFY_SECRET set, the SDK refuses a request without the
+        # origin header (the proxy stamps it on /api/*); this direct call sends it too. The secret
+        # comes from the container's env (local mode: the kit's runtime.env), else from the tmpfs
+        # file the remote-platform hand-over writes (local_kit_key.sh; never in the container's
+        # config). No secret anywhere (IBEX_MODE=remote): no header, as the SDK then checks none.
+        - "import os, urllib.request; f = '/run/ajna-kit/origin-verify'; s = os.environ.get('AJNA_ORIGIN_VERIFY_SECRET') or (open(f).read().strip() if os.path.isfile(f) else None); urllib.request.urlopen(urllib.request.Request('http://localhost:8000/health', headers={'X-Ajna-Origin-Verify': s} if s else {}))"
       interval: 10s
       timeout: 5s
       retries: 5
       # Generous grace for a cold first build (new deps like pyarrow/duckdb can be slow).
       start_period: 120s
 
+  # ── Deploy steps (db-setup): one-shot, the app's DEPLOY identity, nothing else ──
+  # `./dev.sh db-setup` runs `docker compose run --rm deploy ...` (the cloud: a backend BUILD as
+  # the deploy role). Only the deploy key is mounted; the container ends with the step.
+  deploy:
+    image: ${APP_IMAGE:?dev.sh sets APP_IMAGE}
+    profiles: ["deploy"]
+    entrypoint: ["sh", "/var/task/local_start.sh"]
+    env_file:
+      - .env
+      # The login brick's settings ONLY (dev.sh kit_deploy_env copies them from the kit's
+      # runtime.env into a 0600 file): the SDK needs them to build the app, as the cloud deploy
+      # build reads them from the runtime config. Never the scheduler's dispatch token.
+      - path: ${AJNA_KIT_DEPLOY_ENV:?dev.sh sets AJNA_KIT_DEPLOY_ENV}
+        required: false
+    environment:
+      ENVIRONMENT: development
+      AJNA_SDK_VERSION: ${AJNA_SDK_VERSION:-0.0.0+local}
+      AJNA_BRICKS_VERSION: ${AJNA_BRICKS_VERSION:-0.0.0+local}
+      AWS_EC2_METADATA_DISABLED: "true"
+      AJNA_KIT_ROLE: deploy
+      AJNA_KIT_KEY_FILE: /ajna-kit/deploy.pem
+    volumes:
+      - ./src:/var/task/src:ro
+      - ./local_dev.py:/var/task/local_dev.py:ro
+      - ./local_start.sh:/var/task/local_start.sh:ro
+      - ${AJNA_SDK_PATH:?dev.sh sets AJNA_SDK_PATH}:/ajna-cloud-sdk
+      - ${AJNA_BRICKS_PATH:?dev.sh sets AJNA_BRICKS_PATH}:/ajna-cloud-bricks
+      - ${AJNA_KIT_DEPLOY_KEY:?dev.sh sets AJNA_KIT_DEPLOY_KEY}:/ajna-kit/deploy.pem:ro
+      - ${AJNA_LOCAL_CERTS:?dev.sh sets AJNA_LOCAL_CERTS}:/certs:ro
+    restart: "no"
+
   # ── UI (Vite + React) — the ${PROJECT_NAME}-ui repo, cloned as a sibling by dev.sh ──
   ui:
     image: node:20-alpine
     working_dir: /app
     ports:
-      - "${PORT_UI:-5173}:5173"
+      - "${AJNA_BIND_ADDR:-127.0.0.1}:${PORT_UI:-5173}:5173"
     environment:
       NODE_ENV: development
-      VITE_API_URL: "http://localhost:${PORT_BACKEND:-8000}/v1"
+      # The cloud's shape: the page calls its OWN host at /api/v1 (CloudFront, and the local
+      # stack's door, route /api/* to the backend and strip /api). On the plain dev port the Vite
+      # server does the same: it proxies /api/* to the backend on this compose network. No UI
+      # .env edit, no backend port in the page.
+      VITE_API_URL: "/api/v1"
+      VITE_BACKEND_URL: "http://backend:8000"
+      # The page is served on 443 by the local stack's door (https://<org>.<app>.<zone>):
+      # the HMR socket uses the page's port, not this container's.
+      VITE_HMR_CLIENT_PORT: "443"
+      # The kit's ONE zone setting (ajna-cloud-bricks local/scripts/kit_zone.py): the dev server
+      # accepts the door's host names only for it (the UI's dev-server-hosts.ts). A kit on a real
+      # zone (the Mac mini: mini.samagra.cloud) exports it; unset, today's localtest.me.
+      AJNA_LOCAL_ZONE: ${AJNA_LOCAL_ZONE:-localtest.me}
+      # The UI's package-lock.json hash (dev.sh ui_lock_hash). In the env so a changed lockfile
+      # recreates this container; the command below then reinstalls (its stamp differs).
+      UI_LOCK_HASH: ${UI_LOCK_HASH:?dev.sh sets UI_LOCK_HASH}
     volumes:
       - ${UI_DIR:-../ui}:/app
       - ui_node_modules:/app/node_modules
-    command: sh -c "npm install --silent && npm run dev -- --host 0.0.0.0 --port 5173"
+    # node_modules is a volume that outlives the container: reinstall exactly the lockfile
+    # (npm ci) whenever its hash differs from the stamp the last install wrote there.
+    command:
+      - sh
+      - -c
+      - >-
+        if [ "$$UI_LOCK_HASH" = missing ]; then echo "ui: package-lock.json is missing (npm ci needs it)"; exit 1; fi;
+        if [ "$$(cat node_modules/.ajna-lock-hash 2>/dev/null)" != "$$UI_LOCK_HASH" ]; then
+        npm ci --no-audit --no-fund && echo "$$UI_LOCK_HASH" > node_modules/.ajna-lock-hash || exit 1; fi;
+        exec npm run dev -- --host 0.0.0.0 --port 5173
     depends_on:
       backend:
         condition: service_healthy

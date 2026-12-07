@@ -13,8 +13,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Derive a stable project name from the backend folder (strips -backend suffix)
-PROJECT_NAME="$(basename "$SCRIPT_DIR" | sed 's/-backend$//')"
+# The app name: PROJECT_NAME if set, else the git remote's repo name, else the folder name
+# (strips -backend). The remote works from a worktree too (.claude/worktrees/<name>), where the
+# folder name is not the app's.
+_remote_repo="$(git -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null | sed -E 's#.*/##; s#\.git$##' || true)"
+PROJECT_NAME="${PROJECT_NAME:-$(basename "${_remote_repo:-$SCRIPT_DIR}" | sed 's/-backend$//')}"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.local.yml"
 PORTS_FILE="$SCRIPT_DIR/.dev_ports"
 # Marker that db-setup has run. Survives 'stop' (unlike .dev_ports) so setup runs once,
@@ -23,8 +26,12 @@ SETUP_MARKER="$SCRIPT_DIR/.db_setup_done"
 # .env lives alongside dev.sh inside {app}-backend/
 BACKEND_ENV="$SCRIPT_DIR/.env"
 BACKEND_ENV_EXAMPLE="$SCRIPT_DIR/.env.example"
+# The remote-platform mode (AJNA_PLATFORM_HOST): its own file, see there.
+# shellcheck source=dev_platform.sh
+. "$SCRIPT_DIR/dev_platform.sh"
 # UI repo is expected as a sibling directory
-UI_DIR="$SCRIPT_DIR/../${PROJECT_NAME}-ui"
+# Override UI_DIR to use another checkout (for example a worktree of the UI repo).
+UI_DIR="${UI_DIR:-$SCRIPT_DIR/../${PROJECT_NAME}-ui}"
 # Derived from the app name (PROJECT_NAME strips -backend) → the "{app}-plugins" convention,
 # so this stays generic across apps (no hard-coded app name). Override PLUGINS_DIR to relocate.
 PLUGINS_DIR="${PLUGINS_DIR:-$SCRIPT_DIR/../${PROJECT_NAME}-plugins}"
@@ -56,6 +63,10 @@ if [ -z "${AJNA_SDK_PATH:-}" ]; then
   fi
 fi
 
+# ajna-cloud-bricks: REQUIRED and mounted for hot reload like the SDK (AJNA_BRICKS_PATH, else
+# $IBEX_BASE/ajna-cloud-bricks). The local adapters live there (secrets.env, the oidc login).
+AJNA_BRICKS_PATH="${AJNA_BRICKS_PATH:-$IBEX_BASE/ajna-cloud-bricks}"
+
 # Read the FastAPI host port directly from ibex-db-lambda's compose file (e.g. "9000:8000" → 9000)
 # Falls back to 9000 if the compose file is absent or the pattern isn't found.
 _ibex_port() {
@@ -85,10 +96,12 @@ resolve_ibex_paths() {
 resolve_ibex_paths
 
 # ── Per-repo tracking branches ────────────────────────────────────────────────
-# NOTE: ibex-policy-lib and ibex-query-engine-lib are main-only (no develop branch).
-# Override any of these via env vars before running dev.sh.
+# Override any of these via env vars before running dev.sh. Libraries (the SDK, the engine, the
+# policy lib) are released from main. ibex-db-lambda is a deployed SERVICE: local runs develop,
+# which is what the dev cells run (main is what prod runs).
 SDK_BRANCH="${SDK_BRANCH:-main}"
-IBEX_DB_BRANCH="${IBEX_DB_BRANCH:-main}"
+BRICKS_BRANCH="${BRICKS_BRANCH:-main}"
+IBEX_DB_BRANCH="${IBEX_DB_BRANCH:-develop}"
 IBEX_POLICY_BRANCH="${IBEX_POLICY_BRANCH:-main}"
 IBEX_QE_BRANCH="${IBEX_QE_BRANCH:-main}"
 UI_BRANCH="${UI_BRANCH:-develop}"
@@ -98,21 +111,27 @@ SELF_BRANCH="${SELF_BRANCH:-develop}"
 # Repos required for the local IbexDB stack — auto-cloned when missing.
 # Each entry: "<local-path>|<git-remote>|<branch>". ibex-policy-lib and
 # ibex-query-engine-lib are bind-mounted by ibex-db-lambda's compose file.
+# Each path can be overridden (a worktree in place of a clone): IBEX_LAMBDA_PATH,
+# IBEX_POLICY_PATH, IBEX_ENGINE_PATH. ibex-db-lambda's compose reads the last two.
+IBEX_POLICY_PATH="${IBEX_POLICY_PATH:-$IBEX_BASE/ibex-policy-lib}"
+IBEX_ENGINE_PATH="${IBEX_ENGINE_PATH:-$IBEX_BASE/ibex-query-engine-lib}"
+export IBEX_POLICY_PATH IBEX_ENGINE_PATH
 IBEX_REPOS=(
-  "$IBEX_BASE/ibex-db-lambda|git@github.com:ajnacloud-ksj/ibex-db-lambda.git|$IBEX_DB_BRANCH"
-  "$IBEX_BASE/ibex-policy-lib|git@github.com:ajnacloud-ksj/ibex-policy-lib.git|$IBEX_POLICY_BRANCH"
-  "$IBEX_BASE/ibex-query-engine-lib|git@github.com:ajnacloud-ksj/ibex-query-engine-lib.git|$IBEX_QE_BRANCH"
+  "${IBEX_LAMBDA_PATH:-$IBEX_BASE/ibex-db-lambda}|git@github.com:ajnacloud-ksj/ibex-db-lambda.git|$IBEX_DB_BRANCH"
+  "$IBEX_POLICY_PATH|git@github.com:ajnacloud-ksj/ibex-policy-lib.git|$IBEX_POLICY_BRANCH"
+  "$IBEX_ENGINE_PATH|git@github.com:ajnacloud-ksj/ibex-query-engine-lib.git|$IBEX_QE_BRANCH"
 )
 
 # App repos needed regardless of DB mode — auto-cloned on every 'start':
 #   SDK is bind-mounted into the backend (editable install); UI is its own service.
 APP_REPOS=(
   "$AJNA_SDK_PATH|git@github.com:ajnacloud-ksj/ajna-cloud-sdk.git|$SDK_BRANCH"
+  "$AJNA_BRICKS_PATH|git@github.com:ajnacloud-ksj/ajna-cloud-bricks.git|$BRICKS_BRANCH"
   "$UI_DIR|git@github.com:ajnacloud-ksj/${PROJECT_NAME}-ui.git|$UI_BRANCH"
-  # Per-app tenant-plugins repo ({app}-plugins, HTTPS, derived from PROJECT_NAME → generic).
+  # Per-app tenant-plugins repo ({app}-plugins, SSH like the others — it is private, derived from PROJECT_NAME → generic).
   # Bind-mounted into the backend as /app/local-plugins for hot-reloaded local dev;
   # edit here → commit → CI publishes to /v1/plugins.
-  "$PLUGINS_DIR|https://github.com/ajnacloud-ksj/${PROJECT_NAME}-plugins.git|$PLUGINS_BRANCH"
+  "$PLUGINS_DIR|git@github.com:ajnacloud-ksj/${PROJECT_NAME}-plugins.git|$PLUGINS_BRANCH"
 )
 
 # Everything './dev.sh setup' clones, so a fresh machine bootstraps in one command.
@@ -195,18 +214,27 @@ load_ports() {
 # "Bind for :::8000 failed: port is already allocated". We remove our own and
 # any *stale* (non-running) container holding the port (volumes/data untouched);
 # a RUNNING container from another compose project is reported by name, not killed.
+# Free the host ports of the services being started ("$1": backend | ui | empty = all) from
+# STALE containers only. A running container of THIS compose project is left alone: compose
+# recreates it itself, and removing it would stop a service nobody asked to restart (restart
+# backend used to remove the running UI).
 preflight_free_ports() {
   command -v docker &>/dev/null || return 0
-  local pair nm pt cid cname cstate cproj nm_uc
+  local only="${1:-}" pair nm pt cid cname cstate cproj nm_uc
   for pair in "backend:$PORT_BACKEND" "UI:$PORT_UI"; do
     nm=${pair%%:*}; pt=${pair##*:}
+    if [ -n "$only" ] && [ "$(printf '%s' "$nm" | tr '[:upper:]' '[:lower:]')" != "$only" ]; then
+      continue
+    fi
     # Uppercase via tr (NOT ${nm^^}) — macOS ships bash 3.2 where ^^ is a "bad substitution".
     nm_uc=$(printf '%s' "$nm" | tr '[:lower:]' '[:upper:]')
     for cid in $(docker ps -aq --filter "publish=${pt}" 2>/dev/null); do
       cname=$(docker inspect -f '{{.Name}}' "$cid" 2>/dev/null | sed 's#^/##')
       cstate=$(docker inspect -f '{{.State.Status}}' "$cid" 2>/dev/null)
       cproj=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$cid" 2>/dev/null)
-      if [ "$cproj" = "$PROJECT_NAME" ] || [ "$cstate" != "running" ]; then
+      if [ "$cproj" = "$PROJECT_NAME" ] && [ "$cstate" = "running" ]; then
+        continue
+      elif [ "$cstate" != "running" ]; then
         warn "Freeing port ${pt} (${nm}): removing ${cstate:-stale} container '${cname:-$cid}'"
         docker rm -f "$cid" &>/dev/null || true
       else
@@ -333,14 +361,16 @@ clone_repos() {
   for entry in "$@"; do
     IFS='|' read -r repo_path remote branch <<< "$entry"
     name="$(basename "$repo_path")"
-    if [ -d "$repo_path/.git" ]; then
+    if [ -e "$repo_path/.git" ]; then
       continue
     fi
     info "Cloning $name ($branch) from $remote ..."
     mkdir -p "$(dirname "$repo_path")"
     # Clone the target branch; fall back to the default branch if it doesn't exist.
-    if git clone -b "$branch" "$remote" "$repo_path" 2>/dev/null \
-       || git clone "$remote" "$repo_path"; then
+    # Only a missing branch falls back to the default branch; an access error is
+    # printed, not hidden, so a new machine sees WHY a repo did not clone.
+    if git clone -b "$branch" "$remote" "$repo_path" \
+       || { warn "Branch $branch not cloneable — trying the default branch"; git clone "$remote" "$repo_path"; }; then
       _CLONED=$((_CLONED + 1))
     else
       warn "Could not clone $remote — check your SSH key / GitHub access."
@@ -386,7 +416,7 @@ PY
 # Never moves or deletes a real checkout; only an empty directory is replaced.
 migrate_ibex_policy_dir() {
   local old="$IBEX_BASE/ibex-policy" new="$IBEX_BASE/ibex-policy-lib"
-  [ -d "$old/.git" ] || return 0                      # nothing to migrate from
+  [ -e "$old/.git" ] || return 0                      # nothing to migrate from
   if [ -d "$new" ] && [ ! -L "$new" ] && [ -z "$(ls -A "$new" 2>/dev/null)" ]; then
     rmdir "$new"                                      # empty dir left by a bind mount
   fi
@@ -401,13 +431,17 @@ ibex_clone_if_missing() {
   [ "${_CLONED:-0}" -gt 0 ] && resolve_ibex_paths || true
 }
 
+#: The bucket step (minio-init) must finish within this; past it, the start is a FAIL.
+INIT_WAIT_S="${INIT_WAIT_S:-120}"
+
 ibex_start() {
   # Auto-clone the stack first so a fresh checkout "just works" (request: like SDK/UI).
   ibex_clone_if_missing
   if ! ibex_available; then
-    warn "IbexDB local stack unavailable — using remote IBEX_API_URL from .env"
-    warn "  (clone failed or repos missing — check SSH access to github.com:ajnacloud-ksj)"
-    return
+    error "IbexDB local stack unavailable (clone failed or repos missing: check SSH access to"
+    error "  github.com:ajnacloud-ksj, or set IBEX_LAMBDA_PATH). To use the remote dev cluster"
+    error "  on purpose, run with IBEX_MODE=remote."
+    exit 1
   fi
   # Self-heal (general, not service-specific): the shared IbexDB stack must NEVER
   # publish a host port that an app needs (PORT_BACKEND/PORT_UI) — its services
@@ -423,9 +457,8 @@ ibex_start() {
   done
   _squat=$(echo $_squat | xargs 2>/dev/null)
   if [ -n "$_squat" ]; then
-    warn "IbexDB container(s) on an app port: $_squat — evicting + recreating on their own ports ..."
-    docker rm -f $_squat >/dev/null 2>&1 || true
-    dc_ibex up -d fastapi minio minio-init iceberg-rest dynamodb-local >/dev/null 2>&1 || true
+    warn "IbexDB container(s) on an app port: $_squat — evicting; the start below recreates them on their own ports ..."
+    docker rm -f $_squat >/dev/null
   fi
   # Idempotent: if the stack is already healthy, reuse it as-is. Recreating the
   # fixed-name containers (container_name in the compose) would otherwise conflict.
@@ -440,6 +473,39 @@ ibex_start() {
   [ -n "$stale" ] && docker rm -f $stale >/dev/null 2>&1 || true
   info "Starting IbexDB local stack (MinIO + Iceberg + FastAPI) ..."
   dc_ibex up -d --build fastapi minio minio-init iceberg-rest
+  # The bucket step is a one-shot: `up -d` does not report its exit code, and it now exits
+  # non-zero when a bucket command fails (ibex-db-lambda #541). Read the REAL exit code of its
+  # container once it has exited (`docker inspect`). Not `compose wait`: it answers 1 "no
+  # containers" for a one-shot that has already exited, whatever its code. The data service's
+  # health alone would pass a stack whose buckets were never made.
+  local init_cid init_state="" init_code waited=0
+  # The NEWEST container of the service: an older exited one-shot (an earlier run or restart)
+  # can still be listed next to it.
+  init_cid="$(dc_ibex ps -a -q minio-init)" \
+    || { error "IbexDB local stack: could not list the bucket step (minio-init)"; exit 1; }
+  [ -n "$init_cid" ] || { error "IbexDB local stack: no bucket step (minio-init) container after up"; exit 1; }
+  init_cid="$(docker inspect -f '{{.Created}} {{.Id}}' $init_cid | sort | tail -1 | cut -d' ' -f2)"
+  # Bounded: a container that never starts would block `docker wait` forever.
+  while :; do
+    init_state="$(docker inspect -f '{{.State.Status}}' "$init_cid")" \
+      || { error "IbexDB local stack: could not read the bucket step's (minio-init) state"; exit 1; }
+    case "$init_state" in
+      exited) break ;;
+      created|running|restarting) ;;
+      *) error "IbexDB local stack: the bucket step (minio-init) is '$init_state'"; exit 1 ;;
+    esac
+    if [ "$waited" -ge "$INIT_WAIT_S" ]; then
+      error "IbexDB local stack: the bucket step (minio-init) did not finish in ${INIT_WAIT_S}s (state: $init_state)"
+      exit 1
+    fi
+    sleep 1; waited=$((waited+1))
+  done
+  init_code="$(docker inspect -f '{{.State.ExitCode}}' "$init_cid")" \
+    || { error "IbexDB local stack: could not read the bucket step's (minio-init) exit code"; exit 1; }
+  if [ "$init_code" != "0" ]; then
+    error "IbexDB local stack: the bucket step (minio-init) exited $init_code — see: docker compose -p ibex-db-local logs minio-init"
+    exit 1
+  fi
   # Wait for FastAPI to be healthy
   local retries=0
   until curl -sf "$IBEX_LOCAL_URL/health" &>/dev/null || [ $retries -ge 30 ]; do
@@ -448,26 +514,26 @@ ibex_start() {
   if curl -sf "$IBEX_LOCAL_URL/health" &>/dev/null; then
     info "IbexDB local stack ready at $IBEX_LOCAL_URL"
   else
-    warn "IbexDB local stack did not become healthy in time — check: docker compose -p ibex-db-local logs"
+    error "IbexDB local stack did not become healthy — see: docker logs ibex-local-fastapi"
+    exit 1
   fi
 }
 
 ibex_stop() {
   info "Stopping IbexDB local stack ..."
-  ibex_available && dc_ibex down --remove-orphans 2>/dev/null || true
-  # Belt-and-suspenders: remove any ibex-local-* containers even if they were started
-  # outside this compose project (fixed container_names otherwise linger and block the
-  # next start). This is what makes `stop` then `start --local` switch cleanly.
-  local stale
-  stale=$(docker ps -aq --filter "name=ibex-local-" 2>/dev/null || true)
-  [ -n "$stale" ] && docker rm -f $stale >/dev/null 2>&1 || true
-}
-
-# The value of KEY in an env FILE, or empty. Never fails: under `set -euo pipefail` a bare
-# grep-and-cut command substitution exits the whole script SILENTLY when the line or the file is
-# missing. Callers check for empty and say which setting is missing.
-_env_val() {
-  { grep "^${1}=" "$2" 2>/dev/null || true; } | head -1 | cut -d= -f2-
+  # Every container of the data service's compose project, by its label (the one-shots
+  # kek-init and minio-init included), and any ibex-local-* container started outside it.
+  # Not `compose down`: it must interpolate the stack's settings (its admin key), which a
+  # reset loads only after this stop, and its failure was hidden (2>/dev/null || true), so the
+  # one-shots kept holding the KEK volume. A failed listing or removal is an error.
+  local ids
+  ids="$( { docker ps -aq --filter "label=com.docker.compose.project=ibex-db-local" \
+            && docker ps -aq --filter "name=ibex-local-"; } | sort -u )" \
+    || { error "Could not list the local IbexDB containers (is Docker up?)"; return 1; }
+  [ -n "$ids" ] || return 0
+  # shellcheck disable=SC2086  # one id per word
+  docker rm -f $ids >/dev/null \
+    || { error "Could not remove the local IbexDB containers: $(echo $ids)"; return 1; }
 }
 
 # Point the backend at the local ibex stack by overriding IBEX_API_URL in .env.
@@ -477,9 +543,289 @@ _env_val() {
 # only when the value actually changed — so callers can force a backend recreate (Docker
 # Compose does NOT recreate a running container when env_file *contents* change, so a stale
 # container would otherwise keep the old value until a manual stop/start).
+# ── Local tokens: the kit workload proof (SDK ajna_cloud.kit_local, docs/LOCAL_DEV_TOKENS.md) ──
+# The SDK is token only, and a laptop has no AWS: the app proves itself to the local data
+# service with its own P-256 kit key. ajna_cloud.kit_local makes the per-developer admin key and
+# the app's two keys (runtime, deploy) in ONE owner-only folder outside every repo
+# (AJNA_LOCAL_DIR, default ~/.ajna/local), registers the public keys with the local data service,
+# and prints the app's env lines. It runs in the base image (it has the crypto library) from the
+# mounted SDK, so the host needs nothing but Docker.
+AJNA_LOCAL_DIR="${AJNA_LOCAL_DIR:-$HOME/.ajna/local}"
+
+kit_local() {
+  local img
+  img="$(awk '/BASE_IMAGE:[[:space:]]*ghcr\.io/{print $2; exit}' "$COMPOSE_FILE" 2>/dev/null)"
+  [ -n "$img" ] || { error "No BASE_IMAGE in $COMPOSE_FILE"; return 1; }
+  mkdir -p "$AJNA_LOCAL_DIR" && chmod 700 "$AJNA_LOCAL_DIR"
+  docker run --rm --entrypoint python \
+    -e PYTHONPATH=/ajna-cloud-sdk -e PYTHONDONTWRITEBYTECODE=1 \
+    -v "$AJNA_SDK_PATH":/ajna-cloud-sdk:ro -v "$AJNA_LOCAL_DIR":/ajna-local \
+    "$img" -m ajna_cloud.kit_local --dir /ajna-local "$@"
+}
+
+# The app's REGISTRY id: APP_NAME, required (the SDK reads only APP_NAME; never APP_PREFIX). The
+# kit identity, the install and the data area all use it, as the cockpit does in the cloud.
+# APP_PREFIX names only the app's secrets prefix.
+kit_app() {
+  local app
+  app=$(_env_val APP_NAME "$BACKEND_ENV" | tr -d ' ')
+  [ -n "$app" ] || { error "APP_NAME (the app's registry id) must be set in .env"; return 1; }
+  printf '%s\n' "$app"
+}
+
+# Export the local data service's admin key into THIS process only (the compose needs it; it is
+# never written into a repo or a log).
+kit_admin_key() {
+  IBEX_ADMIN_KEY="$(kit_local admin-key --print)" || { error "kit_local admin-key failed"; return 1; }
+  export IBEX_ADMIN_KEY
+}
+
+# Make and register the app's kit keys (its runtime and deploy identities; the cockpit installs
+# the app), then write the app's kit settings into .env. Only an ALLOW-LIST of names is written:
+# the key file and the role are set per service by the compose (the backend has only the runtime
+# key, the one-shot deploy service only the deploy key), and no data-service key ever reaches .env,
+# whatever kit_local prints.
+KIT_ENV_NAMES="AJNA_WORKLOAD_PROOF IBEX_CELL_ID APP_NAME"
+kit_setup() {
+  local app line
+  app="$(kit_app)"
+  [ -n "$app" ] || { error "APP_NAME (the app's registry id) must be set in .env"; return 1; }
+  # ONLY the kit identities. Installing the app into a tenant is the COCKPIT's tenant provision
+  # (app_install), as in the cloud: dev.sh never installs, so the cockpit stays the one installer.
+  info "Kit tokens: registering $app's runtime and deploy identities (the cockpit installs the app) ..."
+  kit_local identities --app "$app" --api-url "$IBEX_CONTAINER_URL" \
+    || { error "kit_local identities failed (is the local data service running with this machine's admin key?)"; return 1; }
+  # Write only when every line passed (kit_env_lines), so a refused run leaves .env as it was.
+  local lines
+  lines="$(kit_env_lines "$app")" || return 1
+  while IFS= read -r line; do
+    [ -n "$line" ] && _set_env_kv "${line%%=*}" "${line#*=}"
+  done <<< "$lines"
+}
+
+# The app's kit settings from kit_local (KIT_ENV_NAMES only), printed as NAME=value lines. ALL of
+# kit_local's output is read and checked first: a key name anywhere refuses the whole run.
+kit_env_lines() {
+  local app="$1" out line name
+  out="$(kit_local env --app "$app")" || { error "kit_local env failed"; return 1; }
+  while IFS= read -r line; do
+    name="${line%%=*}"
+    case "$name" in
+      *_KEY|*SECRET*|*TOKEN*)   # any key (the data service's admin or app key included)
+        error "kit_local printed $name: a key never goes into .env (refused; .env unchanged)"; return 1 ;;
+    esac
+  done <<< "$out"
+  while IFS= read -r line; do
+    name="${line%%=*}"
+    case "$name" in ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE) continue ;; esac   # per service (compose)
+    case " $KIT_ENV_NAMES " in
+      *" $name "*) printf '%s\n' "$line" ;;
+      *) warn "kit_local printed $name, which is not a kit setting: not used" ;;
+    esac
+  done <<< "$out"
+}
+
+# The app's runtime env from the local kit: the scheduler's dispatch token for the app's job
+# receiver, in the kit's own 0600 file (ajna-cloud-bricks local/ gen_local writes it). dev.sh never
+# reads or writes the token; it checks the file is there and owner-only, so a start never runs
+# without it (no fallback) and never with a file another user can read.
+# A SHA-256 of stdin, hex only (GNU sha256sum, or macOS shasum).
+_sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi
+}
+
+# What the app backend runs against, as one hash: the local data service's container id and the
+# kit's runtime key and runtime env (its identity and scheduler token). When it differs from the
+# last start's, start recreates the backend: a reset or recreated data service, or a new key after
+# a re-seed, must never meet an old container that still caches a token or an install from
+# before. Only the hash is printed or stored, never a key. An unreadable input is an error.
+backend_runtime_fingerprint() {
+  local app data_id key env_file
+  app="$(kit_app)"
+  data_id="$(docker inspect -f '{{.Id}}' ibex-local-fastapi)" \
+    || { error "Could not read the local data service's container id (ibex-local-fastapi)"; return 1; }
+  [ -n "$data_id" ] || { error "The local data service (ibex-local-fastapi) has no container id"; return 1; }
+  key="$AJNA_LOCAL_DIR/kit/$app/runtime.pem"; env_file="$AJNA_LOCAL_DIR/kit/$app/runtime.env"
+  [ -r "$key" ] && [ -r "$env_file" ] \
+    || { error "Could not read the kit's runtime key or runtime env for $app"; return 1; }
+  { printf '%s\n' "$data_id"; _sha256 < "$key"; _sha256 < "$env_file"; } | _sha256
+}
+
+kit_runtime_env() {
+  local file
+  file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  [ -f "$file" ] || { error "No $file: run the local stack's gen_local (ajna-cloud-bricks local/), which writes the app's scheduler token"; return 1; }
+  # The mode bits, portably: GNU stat first (-c %a; BSD stat has no -c and fails), then BSD
+  # (-f %Lp). Not the other order: GNU `stat -f` succeeds and prints file-SYSTEM data.
+  local mode
+  mode="$(stat -c %a "$file" 2>/dev/null)" || mode="$(stat -f %Lp "$file")"
+  case "$mode" in
+    600|400) ;;
+    *) error "$file must be owner-only (chmod 600): it holds the scheduler's dispatch token"; return 1 ;;
+  esac
+}
+
+# Settings the cockpit's APP RECORD owns (one source each): the app's prefix in group names
+# ({prefix}-{org}-{role}) and its data area (per-app: {tenant}_{app}). The cloud stack sets them
+# from the record; locally the kit writes them into runtime.env, which compose loads after .env,
+# so the record's values are the ones the app runs with. A local start therefore needs each in
+# runtime.env, and refuses a .env value that DIFFERS (two values for one fact: a person's groups
+# or the data's namespace would match neither). An equal one is harmless (remote mode still
+# reads .env).
+KIT_RECORD_SETTINGS="APP_PREFIX AJNA_DATA_AREA"
+kit_record_settings_check() {
+  local file key kit_value env_value
+  file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  for key in $KIT_RECORD_SETTINGS; do
+    kit_value="$(_env_val "$key" "$file" | tr -d ' ')"
+    [ -n "$kit_value" ] || { error "$file has no $key: the local kit writes the cockpit record's value there (ajna-cloud-bricks local/ gen_local)"; return 1; }
+    env_value="$(_env_val "$key" "$BACKEND_ENV" | tr -d ' ')"
+    if [ -n "$env_value" ] && [ "$env_value" != "$kit_value" ]; then
+      error "$BACKEND_ENV sets $key=$env_value, but the cockpit record's value is $kit_value: remove the line from .env (the record is the one source)"
+      return 1
+    fi
+  done
+}
+
+# The deploy step's share of the kit's runtime.env: the login brick's settings ONLY (the adapter,
+# the cockpit issuer, the audience, the SSO JWKS URL; none is a secret). The one-shot deploy
+# service builds the app in-process (provision_cli), and the SDK needs them to build it; the cloud
+# deploy build reads the same from the app's runtime config. Never the scheduler's dispatch token
+# or any *SECRET*/*TOKEN*/*KEY* name: the deploy identity runs no jobs. No kit: an empty file.
+# The KEY filter also drops a *KEYCLOAK* name: none is a login setting the SDK needs to build.
+kit_deploy_env() {
+  local src out
+  src="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  out="$SCRIPT_DIR/.local/kit-deploy.env"
+  mkdir -p "$SCRIPT_DIR/.local"
+  rm -f "$out"   # a fresh 0600 file every time, never an old one with other mode bits
+  (
+    umask 077
+    { grep -E '^(AJNA_LOGIN_[A-Z0-9_]*|COCKPIT_SSO_[A-Z0-9_]*|APP_PREFIX|AJNA_DATA_AREA)=' "$src" 2>/dev/null \
+        | grep -vE '^[A-Z0-9_]*(SECRET|TOKEN|KEY)[A-Z0-9_]*=' || true; } > "$out"
+  )
+  chmod 600 "$out"
+}
+
+# The login and user-admin bricks come from the KIT locally (runtime.env: Keycloak behind the
+# portal), as the runtime config does in the cloud. An app .env that still selects or configures
+# them (AUTH_MODE, AJNA_LOGIN_*, AJNA_USER_ADMIN_*, COGNITO_*, COCKPIT_SSO_*) would point a local app at another
+# provider (cloud Cognito) or conflict with the kit's choice, so a local start refuses it.
+local_login_env_check() {
+  local lines rc=0 found
+  # grep's exit 1 means "no such line" (the intended, clean case) and passes; 2 or more means the
+  # .env could not be read, an error. Under `set -euo pipefail` a grep inside a pipeline in an
+  # assignment would end dev.sh SILENTLY on the clean case (the reset window's step 3).
+  lines="$(grep -E '^[[:space:]]*(export[[:space:]]+)?(AUTH_MODE|AJNA_LOGIN_[A-Z0-9_]*|AJNA_USER_ADMIN_[A-Z0-9_]*|COGNITO_[A-Z0-9_]*|COCKPIT_SSO_[A-Z0-9_]*)[[:space:]]*=' "$BACKEND_ENV")" || rc=$?
+  if [ "$rc" -gt 1 ]; then
+    error "Could not read $BACKEND_ENV to check its login settings"
+    return 1
+  fi
+  found="$(printf '%s\n' "$lines" | sed -E 's/^[[:space:]]*(export[[:space:]]+)?([A-Z0-9_]+).*/\2/' | sort -u | tr '\n' ' ')"
+  found="${found# }"
+  if [ -n "${found// /}" ]; then
+    error "$BACKEND_ENV sets ${found% }: locally the login and user-admin bricks come from the local kit (Keycloak), never from .env. Remove those lines."
+    return 1
+  fi
+}
+
+# ── Current code ──────────────────────────────────────────────────────────────
+# A stale checkout of a platform library runs old code that nobody tests (a month-old data
+# service, an engine without a module the service needs). So: a LIBRARY or SERVICE checkout that
+# is behind its branch on origin stops the start; an app checkout (the code you work on) only
+# warns. './dev.sh pull' brings every clone up to date. A worktree on another commit counts by
+# its HEAD, the same way.
+# ── Pinned commits ────────────────────────────────────────────────────────────
+# A run that needs exact, unreleased commits (an end-to-end run against unreleased branches)
+# pins a repo with <REPO>_COMMIT (SDK_COMMIT, BRICKS_COMMIT, IBEX_DB_COMMIT, IBEX_POLICY_COMMIT,
+# IBEX_QE_COMMIT, UI_COMMIT, PLUGINS_COMMIT, SELF_COMMIT: one per *_BRANCH). A pinned repo must be
+# checked out at exactly that commit (check_current refuses it otherwise, by name) and is never
+# pulled. The value is a full 40-hex sha: a short sha or a branch name is refused, never matched
+# as a prefix. Unset: the branch rules below, unchanged.
+
+# The pin variable of a repo, from its remote (a URL or a bare repo name); empty for none.
+pin_var() {
+  local repo="${1##*/}"; repo="${repo%.git}"
+  case "$repo" in
+    ibex-db-lambda) echo IBEX_DB_COMMIT ;;
+    ibex-policy-lib) echo IBEX_POLICY_COMMIT ;;
+    ibex-query-engine-lib) echo IBEX_QE_COMMIT ;;
+    ajna-cloud-sdk) echo SDK_COMMIT ;;
+    ajna-cloud-bricks) echo BRICKS_COMMIT ;;
+    "${PROJECT_NAME}-ui") echo UI_COMMIT ;;
+    "${PROJECT_NAME}-plugins") echo PLUGINS_COMMIT ;;
+    "${PROJECT_NAME}-backend") echo SELF_COMMIT ;;
+  esac
+}
+
+# The pinned commit of a repo (its remote), or empty when it is not pinned. A set pin that is not
+# a full 40-hex sha stops dev.sh, naming the variable.
+pinned_commit() {
+  local var value
+  var="$(pin_var "$1")"
+  [ -n "$var" ] || return 0
+  value="${!var:-}"
+  [ -n "$value" ] || return 0
+  if ! [[ "$value" =~ ^[0-9a-f]{40}$ ]]; then
+    # stderr: this runs inside $(...), whose stdout is the captured value.
+    error "$var must be a full 40-character commit sha, not '$value' (no short sha, no branch)" >&2
+    exit 1
+  fi
+  echo "$value"
+}
+
+check_current() {
+  local entry repo_path remote branch kind name behind pin head stale=0 data=()
+  # The local data service's repos count only when this machine runs it: in the remote-platform
+  # mode (AJNA_PLATFORM_HOST) the data service is the platform machine's.
+  [ -n "${AJNA_PLATFORM_HOST:-}" ] || data=("${IBEX_REPOS[@]/%/|lib}")
+  for entry in ${data[@]+"${data[@]}"} "$AJNA_SDK_PATH|ajna-cloud-sdk|$SDK_BRANCH|lib" \
+               "$AJNA_BRICKS_PATH|ajna-cloud-bricks|$BRICKS_BRANCH|lib" \
+               "$UI_DIR|${PROJECT_NAME}-ui|$UI_BRANCH|app" \
+               "$PLUGINS_DIR|${PROJECT_NAME}-plugins|$PLUGINS_BRANCH|app" \
+               "$SCRIPT_DIR|${PROJECT_NAME}-backend|$SELF_BRANCH|app"; do
+    IFS='|' read -r repo_path remote branch kind <<< "$entry"
+    [ -e "$repo_path/.git" ] || continue
+    name="$(basename "$(git -C "$repo_path" rev-parse --show-toplevel 2>/dev/null || echo "$repo_path")")"
+    # `|| exit 1`: a bad pin's exit happens in the $(...) subshell; stop here too, never go on.
+    pin="$(pinned_commit "$remote")" || exit 1
+    if [ -n "$pin" ]; then
+      # A pinned repo: exactly that commit, or a refusal naming the repo, the pin and the HEAD.
+      head="$(git -C "$repo_path" rev-parse HEAD 2>/dev/null || echo none)"
+      if [ "$head" = "$pin" ]; then
+        info "  $name is pinned at $(pin_var "$remote")=${pin:0:12} ✓"
+      else
+        error "  $name is not at its pin: $(pin_var "$remote")=$pin, HEAD=$head (check it out at the pin)"
+        stale=1
+      fi
+      continue
+    fi
+    if ! git -C "$repo_path" fetch --quiet origin "$branch" 2>/dev/null; then
+      warn "  $name: could not fetch origin/$branch, so its age is not checked"
+      continue
+    fi
+    behind="$(git -C "$repo_path" rev-list --count HEAD..FETCH_HEAD 2>/dev/null || echo 0)"
+    [ "$behind" -gt 0 ] || continue
+    if [ "$kind" = lib ]; then
+      error "  $name is $behind commits behind origin/$branch: run ./dev.sh pull (or move your worktree)"
+      stale=1
+    else
+      warn "  $name is $behind commits behind origin/$branch (your working copy; ./dev.sh pull updates it)"
+    fi
+  done
+  [ "$stale" = 0 ] || exit 1
+}
+
+# The value of KEY in an env FILE, or empty. Never fails: under `set -euo pipefail` a bare
+# grep-and-cut command substitution exits the whole script SILENTLY when the line or the file is
+# missing. Callers check for empty and say which setting is missing.
+_env_val() {
+  { grep "^${1}=" "$2" 2>/dev/null || true; } | head -1 | cut -d= -f2-
+}
+
 _set_env_kv() {
   local key="$1" val="$2" cur
-  cur=$(_env_val ${key} "$BACKEND_ENV")
+  cur=$(_env_val "${key}" "$BACKEND_ENV")
   [ "$cur" = "$val" ] && return 0
   if grep -q "^${key}=" "$BACKEND_ENV" 2>/dev/null; then
     sed -i.bak "s|^${key}=.*|${key}=${val}|" "$BACKEND_ENV" && rm -f "$BACKEND_ENV.bak"
@@ -502,7 +848,7 @@ ibex_inject_env() {
   if ! ibex_available; then return; fi
   _set_env_kv IBEX_API_URL "$IBEX_CONTAINER_URL"
   info "IBEX_API_URL → $IBEX_CONTAINER_URL (local stack via host.docker.internal)"
-  # No key: the SDK is token only. Drop one an older dev.sh wrote.
+  # No key: the SDK is token only (docs/LOCAL_DEV_TOKENS.md). Drop one an older dev.sh wrote.
   _unset_env_kv IBEX_API_KEY
 }
 
@@ -519,32 +865,6 @@ ibex_restore_env() {
   _unset_env_kv IBEX_API_KEY
 }
 
-# Keep the UI's VITE_API_URL pointed at the ACTUAL backend port. dev.sh shifts the backend
-# off :8000 when it's busy, so without this the UI would call a dead port. Runs on every
-# start so switching ports/modes needs no manual .env edits.
-ui_sync_api_url() {
-  [ -f "$UI_ENV" ] || return 0
-  local base="http://localhost:${PORT_BACKEND}"
-  if grep -q "^VITE_API_URL=" "$UI_ENV" 2>/dev/null; then
-    local cur suffix want
-    cur=$(_env_val VITE_API_URL "$UI_ENV")
-    # Preserve whatever path suffix the app expects (e.g. "/v1" or "") — only
-    # swap the host:port. Some UIs put /v1 in baseURL, others put it
-    # in each request path (green-box-telemetry) → never assume a suffix here.
-    suffix=$(printf '%s' "$cur" | sed -E 's#^https?://[^/]+##')
-    want="${base}${suffix}"
-    [ "$cur" = "$want" ] && return 0
-    sed -i.bak "s|^VITE_API_URL=.*|VITE_API_URL=$want|" "$UI_ENV" && rm -f "$UI_ENV.bak"
-    info "UI VITE_API_URL → $want (synced to backend port)"
-  else
-    # Ensure the file ends with a newline before appending — otherwise the new
-    # line glues onto the last entry (e.g. VITE_AWS_REGION) and corrupts both.
-    [ -n "$(tail -c1 "$UI_ENV" 2>/dev/null)" ] && echo >> "$UI_ENV"
-    echo "VITE_API_URL=${base}/v1" >> "$UI_ENV"
-    info "UI VITE_API_URL → ${base}/v1 (synced to backend port)"
-  fi
-}
-
 # Local UI URL INCLUDING the tenant subdomain. The app derives the tenant from the first
 # host label (resolveTenant), so plain localhost:PORT won't resolve a tenant — devs must
 # open {tenant}.{app}.localhost. *.localhost resolves to 127.0.0.1 automatically.
@@ -557,18 +877,68 @@ ui_local_url() {
 
 # Run docker compose with dynamic port + SDK env vars
 # Project name is pinned so it's stable regardless of which directory dev.sh is invoked from.
+# The version of a mounted platform library for its editable install in the container: the
+# highest release tag merged into the checkout, marked +local (a worktree mount has no usable .git inside
+# the container, so setuptools-scm cannot read it there).
+local_pkg_version() {
+  local tag
+  tag="$(git -C "${1:-.}" tag --merged HEAD -l 'v[0-9]*' --sort=-v:refname 2>/dev/null | head -1 || true)"
+  echo "${tag#v}${tag:+"+local"}"
+}
+
+# The UI's package-lock.json hash, for the UI service (docker-compose.local.yml UI_LOCK_HASH):
+# a changed lockfile changes the service's env, so Compose recreates the container, which then
+# runs `npm ci` (its stamp in the node_modules volume differs). No lockfile: "missing", and the
+# UI container stops with that name (npm ci needs a lockfile); other commands still work.
+ui_lock_hash() {
+  if [ -f "$UI_DIR/package-lock.json" ]; then _sha256 < "$UI_DIR/package-lock.json"; else echo missing; fi
+}
+
 dc() {
   load_ports
   # Bind-mount the per-app plugins repo as /app/local-plugins (normalized to an absolute path);
   # fall back to the in-repo ./local-plugins if the plugins repo isn't cloned.
   local lp="$PLUGINS_DIR"
   [ -d "$lp" ] && lp="$(cd "$lp" && pwd)" || lp="./local-plugins"
+  mkdir -p "$SCRIPT_DIR/.local/no-certs"
+  # The local stack's public CA bundle (ajna-cloud-bricks local/), or an empty folder.
+  local certs="${AJNA_LOCAL_CERTS:-$AJNA_LOCAL_DIR/certs}"
+  [ -s "$certs/ca-bundle.pem" ] || certs="$SCRIPT_DIR/.local/no-certs"
+  # One key FILE per service. A key that is not there yet mounts an empty placeholder (the SDK
+  # then stops with a clear error): a bind mount of a missing path would make Docker create a
+  # root-owned directory there, which breaks kit_local.
+  local app runtime_key deploy_key
+  app="$(kit_app)"
+  runtime_key="$AJNA_LOCAL_DIR/kit/$app/runtime.pem"; deploy_key="$AJNA_LOCAL_DIR/kit/$app/deploy.pem"
+  local runtime_env="$AJNA_LOCAL_DIR/kit/$app/runtime.env" files=(-f "$COMPOSE_FILE")
+  if [ "${PLATFORM_MODE:-0}" = "1" ]; then
+    # Remote platform: no local kit file at all (the values are in dev.sh's memory).
+    runtime_key=/nonexistent; deploy_key=/nonexistent
+    runtime_env="$SCRIPT_DIR/.local/no-kit-env"
+    [ -f "$runtime_env" ] || { : > "$runtime_env"; chmod 600 "$runtime_env"; }
+    files+=(-f "$PLATFORM_OVERLAY")
+  fi
+  if [ -z "$app" ] || [ ! -f "$runtime_key" ] || [ ! -f "$deploy_key" ]; then
+    [ -f "$SCRIPT_DIR/.local/no-kit-key" ] || { : > "$SCRIPT_DIR/.local/no-kit-key"; chmod 600 "$SCRIPT_DIR/.local/no-kit-key"; }
+    [ -n "$app" ] && [ -f "$runtime_key" ] || runtime_key="$SCRIPT_DIR/.local/no-kit-key"
+    [ -n "$app" ] && [ -f "$deploy_key" ] || deploy_key="$SCRIPT_DIR/.local/no-kit-key"
+  fi
+  APP_IMAGE="$PROJECT_NAME-backend" \
+  AJNA_KIT_RUNTIME_ENV="$runtime_env" \
+  AJNA_KIT_DEPLOY_ENV="$SCRIPT_DIR/.local/kit-deploy.env" \
+  AJNA_KIT_RUNTIME_KEY="$runtime_key" \
+  AJNA_KIT_DEPLOY_KEY="$deploy_key" \
+  AJNA_LOCAL_CERTS="$certs" \
   AJNA_SDK_PATH="$AJNA_SDK_PATH" \
+  AJNA_SDK_VERSION="$(local_pkg_version "$AJNA_SDK_PATH")" \
+  AJNA_BRICKS_PATH="$AJNA_BRICKS_PATH" \
+  AJNA_BRICKS_VERSION="$(local_pkg_version "$AJNA_BRICKS_PATH")" \
   LOCAL_PLUGINS_DIR="$lp" \
   UI_DIR="$UI_DIR" \
+  UI_LOCK_HASH="$(ui_lock_hash)" \
   PORT_BACKEND=$PORT_BACKEND \
   PORT_UI=$PORT_UI \
-    docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" "$@"
+    docker compose -p "$PROJECT_NAME" "${files[@]}" "$@"
 }
 
 # ── Commands ──────────────────────────────────────────────────────────────────
@@ -581,7 +951,7 @@ cmd_setup() {
   resolve_ibex_paths
   for entry in "${SETUP_REPOS[@]}"; do
     repo_path="${entry%%|*}"
-    [ -d "$repo_path/.git" ] && info "  $(basename "$repo_path") ✓" \
+    [ -e "$repo_path/.git" ] && info "  $(basename "$repo_path") ✓" \
       || warn "  $(basename "$repo_path") — not cloned (check SSH access)"
   done
 
@@ -609,50 +979,42 @@ cmd_setup() {
   echo ""
   info "Setup complete. Next steps:"
   echo "  1. Run: ./dev.sh start"
+  echo "  2. First run only (start runs it too): ./dev.sh db-setup"
   echo ""
-  echo "  No IbexDB key: the SDK is token only. Data calls, and the database setup, need the"
-  echo "  app's AWS workload identity, so they work on the deployed app, not from a laptop yet."
-  echo "  The deploy-time db-setup creates the tables and roles of every org (see README)."
+  echo "  No IbexDB key: the SDK is token only. See docs/LOCAL_DEV_TOKENS.md."
 }
 
-# Pull one repo onto its target branch, stashing local changes if the tree is dirty.
-# Never discards work: dirty changes are stashed and popped back (conflicts left in
-# the stash with a warning). Increments $_PULL_FAILED on a failed pull.
+# Pull one repo: a FAST-FORWARD of its target branch, and nothing else. It never stashes, never
+# switches branches and never merges, because the clones under IBEX_BASE are shared (other tools
+# and sessions keep worktrees and work in them). Refused, with the reason, when:
+#   - tracked files have local changes (commit or stash them yourself);
+#   - the checkout is on another branch, or detached (a worktree on purpose);
+#   - the branch has diverged from origin (no fast-forward).
+# Untracked files (for example .claude/worktrees/) are left alone. Increments $_PULL_FAILED.
 pull_repo() {
-  local dir="$1" branch="$2" stashed=0 cur
-  cur="$(git -C "$dir" rev-parse --abbrev-ref HEAD 2>/dev/null || echo '?')"
-
-  # Stash local changes (including untracked) if the working tree is dirty
-  if [ -n "$(git -C "$dir" status --porcelain 2>/dev/null)" ]; then
-    info "  Stashing local changes ..."
-    git -C "$dir" stash push -u -m "dev.sh auto-stash $(date +%F_%T)" >/dev/null 2>&1 && stashed=1
+  local dir="$1" branch="$2" cur
+  cur="$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || echo "")"
+  if [ -z "$cur" ]; then
+    warn "  Detached HEAD (a worktree on a fixed commit?) — not pulled"
+    _PULL_FAILED=$((_PULL_FAILED + 1)); return
   fi
-
-  # Switch to the target branch if not already on it
   if [ "$cur" != "$branch" ]; then
-    info "  Switching $cur → $branch ..."
-    if ! git -C "$dir" checkout "$branch" >/dev/null 2>&1; then
-      warn "  Could not checkout '$branch' (does it exist?) — staying on '$cur'"
-      branch="$cur"
-    fi
+    warn "  On branch '$cur', not '$branch' — not pulled (switch it yourself if you mean to)"
+    _PULL_FAILED=$((_PULL_FAILED + 1)); return
   fi
-
-  # Fast-forward pull (won't create surprise merge commits)
-  if git -C "$dir" pull --ff-only origin "$branch" >/dev/null 2>&1; then
-    info "  Pulled origin/$branch ✓"
+  if [ -n "$(git -C "$dir" status --porcelain --untracked-files=no 2>/dev/null)" ]; then
+    warn "  Local changes to tracked files — not pulled (commit or stash them first)"
+    _PULL_FAILED=$((_PULL_FAILED + 1)); return
+  fi
+  if ! git -C "$dir" fetch --quiet origin "$branch" 2>/dev/null; then
+    warn "  Could not fetch origin/$branch (network or SSH access?)"
+    _PULL_FAILED=$((_PULL_FAILED + 1)); return
+  fi
+  if git -C "$dir" merge --ff-only --quiet FETCH_HEAD >/dev/null 2>&1; then
+    info "  Up to date with origin/$branch ✓ ($(git -C "$dir" rev-parse --short HEAD))"
   else
-    warn "  Pull failed for '$branch' (diverged or no upstream?) — check: git -C $dir status"
+    warn "  '$branch' has diverged from origin/$branch — not pulled (no fast-forward)"
     _PULL_FAILED=$((_PULL_FAILED + 1))
-  fi
-
-  # Restore stashed changes
-  if [ "$stashed" = "1" ]; then
-    if git -C "$dir" stash pop >/dev/null 2>&1; then
-      info "  Restored stashed changes ✓"
-    else
-      warn "  Stash pop hit conflicts — your changes are safe: git -C $dir stash list"
-      _PULL_FAILED=$((_PULL_FAILED + 1))
-    fi
   fi
 }
 
@@ -665,8 +1027,15 @@ cmd_pull() {
   for entry in "${PULL_REPOS[@]}"; do
     IFS='|' read -r repo_path remote branch <<< "$entry"
     name="$(basename "$repo_path")"
-    if [ ! -d "$repo_path/.git" ]; then
+    if [ ! -e "$repo_path/.git" ]; then
       warn "  $name — not cloned (run './dev.sh setup')"
+      continue
+    fi
+    local pin
+    pin="$(pinned_commit "$remote")" || exit 1
+    if [ -n "$pin" ]; then
+      info "  $name is pinned ($(pin_var "$remote")=${pin:0:12}) — not pulled"
+      echo ""
       continue
     fi
     printf "${CYAN}── %s (→ %s) ──${NC}\n" "$name" "$branch"
@@ -675,7 +1044,7 @@ cmd_pull() {
   done
   [ "${_PULL_FAILED:-0}" -eq 0 ] \
     && info "All repos up to date." \
-    || warn "$_PULL_FAILED issue(s) — see warnings above (work is stashed, never lost)."
+    || warn "$_PULL_FAILED issue(s) — see warnings above (nothing was changed in those repos)."
 }
 
 # Pull all repos then rebuild + restart services.
@@ -693,6 +1062,7 @@ cmd_start() {
     case "$arg" in
       --local)  IBEX_MODE=local ;;
       --remote) IBEX_MODE=remote ;;
+      --platform=*) AJNA_PLATFORM_HOST="${arg#--platform=}" ;;
       *)        svc="$arg" ;;
     esac
   done
@@ -716,56 +1086,99 @@ cmd_start() {
   # IBEX_ENV_CHANGED is set by the inject/restore helpers when .env actually changes,
   # so we can force-recreate the backend below (Compose ignores env_file content changes).
   IBEX_ENV_CHANGED=0
-  if [ -z "$svc" ] || [ "$svc" = "backend" ]; then
+  if [ -n "${AJNA_PLATFORM_HOST:-}" ]; then
+    # Remote platform (dev_platform.sh): the platform machine's kit; no local data service, no
+    # kit identities made here, no deploy key. Every check passes before compose runs.
+    check_current
+    platform_load "$AJNA_PLATFORM_HOST" || exit 1
+    local_login_env_check
+    BACKEND_FP="$(platform_fingerprint)"
+    _FIRST_START=0   # the platform's runner deploys the app (db-setup refuses here)
+  elif [ -z "$svc" ] || [ "$svc" = "backend" ]; then
     if ibex_use_local; then
-      ibex_start        # auto-clones + boots the stack; no-op falls back to remote
-      ibex_inject_env   # points IBEX_API_URL + key at the local stack (only if it came up)
+      check_current     # stale library or service checkouts stop the start
+      kit_admin_key     # the local data service's admin key (this machine's one key)
+      ibex_start        # auto-clones + boots the stack; refuses to go on without it
+      ibex_inject_env   # points IBEX_API_URL at the local stack
+      kit_setup         # the app's kit keys and env (token only: no key ever goes to the app)
+      kit_runtime_env   # the kit's runtime env file (the scheduler's dispatch token) is there
+      kit_record_settings_check   # APP_PREFIX, AJNA_DATA_AREA from the cockpit record (runtime.env)
+      local_login_env_check   # no login/user-admin brick settings in .env (the kit gives them)
+      BACKEND_FP="$(backend_runtime_fingerprint)"   # what the backend runs against (see there)
     else
       info "IBEX_MODE=remote — using remote IbexDB from .env"
       ibex_restore_env  # ensure .env points at the remote dev cluster
     fi
   fi
 
-  ui_sync_api_url   # point the UI at the actual backend port (no manual .env edits)
-
-  preflight_free_ports   # clear leftover/stale containers holding our ports (self-heal)
+  preflight_free_ports "$svc"   # clear STALE containers holding the ports being started
 
   info "Starting ${svc:-all services} ..."
   info "SDK path: $AJNA_SDK_PATH"
 
   # Force-recreate so the backend picks up an .env that ibex_inject/restore just changed
   # (Docker Compose does NOT recreate a running container when only env_file contents change).
-  local recreate=""
+  local recreate="" old_fp=""
+  local BACKEND_FP_FILE="$SCRIPT_DIR/.local/backend-runtime.fp"
   [ "${IBEX_ENV_CHANGED:-0}" = "1" ] && { recreate="--force-recreate"; info "IbexDB env changed — recreating backend to apply it"; }
+  if [ -n "${BACKEND_FP:-}" ]; then
+    [ -f "$BACKEND_FP_FILE" ] && old_fp="$(cat "$BACKEND_FP_FILE")"
+    if [ "$old_fp" != "$BACKEND_FP" ]; then
+      recreate="--force-recreate"
+      info "The data service or the kit's runtime identity changed — recreating the backend"
+    fi
+  fi
+  # Remote platform: the backend starts ALONE first and gets the key and runtime env
+  # (dev_platform.sh platform_up); only then the rest, which waits for a healthy backend. The
+  # second `up` must not recreate the backend (its tmpfs would be empty again).
+  if [ "${PLATFORM_MODE:-0}" = "1" ] && { [ -z "$svc" ] || [ "$svc" = "backend" ]; }; then
+    platform_up || exit 1
+    recreate=""
+  fi
   if [ -n "$svc" ]; then
     dc up -d --build $recreate "$svc"
   else
     dc up -d --build $recreate
   fi
+  # Recorded only after a successful up: a failed start recreates again next time.
+  if [ -n "${BACKEND_FP:-}" ]; then
+    mkdir -p "$SCRIPT_DIR/.local"
+    ( umask 077; printf '%s\n' "$BACKEND_FP" > "$BACKEND_FP_FILE" )
+  fi
 
   echo ""
   info "Services running:"
-  echo "  Backend  →  http://localhost:$PORT_BACKEND"
+  echo "  Backend  →  http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND"
   echo "  UI       →  $(ui_local_url)"
-  echo "  API docs →  http://localhost:$PORT_BACKEND/docs"
-  if ibex_available; then
+  echo "  API docs →  http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND/docs"
+  if [ "${PLATFORM_MODE:-0}" = "1" ]; then
+    echo "  Platform →  https://cockpit.$PLATFORM_ZONE  (on $AJNA_PLATFORM_HOST)"
+    echo "  The platform's door for this app needs this machine as its upstream:"
+    echo "    backend $AJNA_BIND_ADDR:$PORT_BACKEND   ui $AJNA_BIND_ADDR:$PORT_UI"
+  elif ibex_available; then
     echo "  IbexDB   →  $IBEX_LOCAL_URL  (local — zero latency)"
     echo "  MinIO    →  http://localhost:9005  (console: http://localhost:9006)"
   fi
   echo ""
-  echo -e "${CYAN}── Sign-in ──${NC}"
+
+  echo -e "${CYAN}── Dev login ──${NC}"
   echo "  UI       →  $(ui_local_url)"
   echo "  (open the tenant subdomain above — NOT plain localhost — so the app resolves your tenant)"
-  echo "  Sign-in  →  at the platform portal; the app never sees a password."
-  echo "             Local sign-in moves to the Keycloak kit (next template PR)."
+  echo "  Sign in  →  your own account at the org portal (no shared password; password sign-in is closed)"
   echo ""
 
-  # No auto db-setup: the SDK is token only, and the local stack cannot issue the deploy actor's
-  # token to a laptop yet, so a local setup call is refused. The deploy-time db-setup creates the
-  # tables and roles (README, "Data access: token only").
+  # Auto-run db setup only the first time (no setup marker yet). cmd_db_setup creates the
+  # marker, so subsequent restarts skip this.
   if [ "${_FIRST_START:-0}" = "1" ]; then
-    info "First start: no local database setup (token only; the deployed app's db-setup does it)."
-    touch "$SETUP_MARKER"   # say it once, not on every start
+    info "First start (no db-setup marker) — running database setup ..."
+    # The containers are up either way; a failed setup is reported (and retried on the
+    # next start, since no marker is written) instead of aborting `start` under set -e.
+    if cmd_db_setup; then
+      echo ""
+      info "Database ready. You can re-run anytime: ./dev.sh db-setup"
+    else
+      warn "Containers are running, but the database is NOT set up yet — see the error above."
+    fi
   fi
 
   info "Commands:"
@@ -795,7 +1208,7 @@ cmd_restart() {
   # so --local / --remote are honored.
   local svc="" arg
   for arg in "$@"; do
-    case "$arg" in --local|--remote) ;; *) svc="$arg" ;; esac
+    case "$arg" in --local|--remote|--platform=*) ;; *) svc="$arg" ;; esac
   done
   cmd_stop "$svc" || true
   cmd_start "$@"
@@ -818,7 +1231,7 @@ cmd_status() {
   if [ -f "$PORTS_FILE" ]; then
     echo ""
     info "Ports:"
-    echo "  Backend  →  http://localhost:$PORT_BACKEND"
+    echo "  Backend  →  http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND"
     echo "  UI       →  $(ui_local_url)"
   fi
   if ibex_available; then
@@ -845,59 +1258,171 @@ cmd_build() {
   fi
 }
 
-cmd_db_setup() {
-  load_ports
-  local url="http://localhost:$PORT_BACKEND/v1/admin/database/setup"
-  local tenant
-  tenant=$(_env_val TENANT_ID "$BACKEND_ENV" | tr -d ' ')
-  local -a tenant_header=()
-  if [ -n "$tenant" ]; then
-    tenant_header=(-H "X-Tenant-ID: $tenant")
-    info "Using tenant context for db-setup: $tenant"
-  else
-    warn "TENANT_ID not found in .env — db-setup will use token-derived tenant context"
+# Wait until the backend answers GET /health (the app's own route). A restart returns before
+# local_start.sh has installed the SDK and the bricks, so a command run at once would use the
+# image's baked copies. Not healthy in time is an error, never a silent go-ahead.
+BACKEND_WAIT_S="${BACKEND_WAIT_S:-90}"
+# The kit's origin secret for a DIRECT call to the backend (the proxy stamps it on /api/*), read
+# from the app's runtime.env and never printed; empty with no kit (remote mode: the SDK checks none).
+kit_origin_secret() {
+  local file
+  if [ "${PLATFORM_MODE:-0}" = "1" ]; then   # the platform's kit, in memory (dev_platform.sh)
+    printf '%s\n' "$PLATFORM_RUNTIME_ENV" | sed -n 's/^AJNA_ORIGIN_VERIFY_SECRET=//p' | head -1 | tr -d ' '
+    return 0
   fi
-  if ! command -v curl &>/dev/null; then
-    error "curl is not installed: db-setup needs it. Install curl, or run: curl -X POST $url"
+  file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  [ -r "$file" ] || return 0
+  _env_val AJNA_ORIGIN_VERIFY_SECRET "$file" | tr -d ' '
+}
+
+# GET the backend's /health directly; with the kit's origin secret it sends the origin header,
+# passed to curl through a file descriptor so the secret is in no process list and no log.
+backend_health() {
+  local secret
+  secret="$(kit_origin_secret)"
+  if [ -n "$secret" ]; then
+    curl -sf -H @<(printf 'X-Ajna-Origin-Verify: %s\n' "$secret") "http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND/health"
+  else
+    curl -sf "http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND/health"
+  fi
+}
+
+wait_backend() {
+  local waited=0
+  until backend_health &>/dev/null; do
+    if [ "$waited" -ge "$BACKEND_WAIT_S" ]; then
+      error "The backend is not healthy on http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND/health after ${BACKEND_WAIT_S}s. Check: ./dev.sh logs backend"
+      return 1
+    fi
+    sleep 1; waited=$((waited+1))
+  done
+}
+
+cmd_db_setup() {
+  if [ -n "${AJNA_PLATFORM_HOST:-}" ]; then
+    error "Remote platform: the platform machine's runner deploys this app (./dev.sh deploy there); no deploy key comes to this machine"
     return 1
   fi
-  info "Running database setup at $url ..."
-  # No sign-in here: the app has no password door (people sign in at the platform portal), so
-  # this script cannot get a session for you. The setup call goes without one.
-  warn "local sign-in moves to the Keycloak kit (next template PR); until then use a dev session from the deployed dev app"
-  warn "Calling setup without a session (it fails where auth is enforced)."
-  # The setup answer decides the marker: only an HTTP 200 marks setup done. A failed call (or no
-  # answer: "000") leaves no marker and fails the command, so the next run tries again.
-  local body status
-  body=$(mktemp)
-  status=$(curl -s -o "$body" -w '%{http_code}' -X POST "$url" \
-             ${tenant_header[@]+"${tenant_header[@]}"}) \
-    || status="${status:-000}"
-  if command -v python3 &>/dev/null && python3 -m json.tool "$body" 2>/dev/null; then :; else cat "$body"; echo; fi
-  rm -f "$body"
-  if [ "$status" != "200" ]; then
-    error "db-setup failed (HTTP $status): not marking setup as done."
+  load_ports
+  wait_backend || return 1
+  local tenant
+  tenant=$(_env_val TENANT_ID "$BACKEND_ENV" | tr -d ' ')
+  if [ -z "$tenant" ]; then
+    warn "TENANT_ID not set in .env — set it to your dev tenant, then: ./dev.sh db-setup"
+    return 1
+  fi
+  info "Database setup for tenant: $tenant"
+
+  # db-setup is DEPLOY-actor work (contract section 14 (a)): the SDK's provision CLI runs the
+  # app's own `_provision` in-process as the deploy actor, the same step the backend build runs.
+  # It runs in the one-shot `deploy` service, which alone has the deploy key: the running
+  # backend has only its runtime key.
+  local provision_out
+  [ -f "$AJNA_LOCAL_DIR/kit/$(kit_app)/deploy.pem" ] || { error "No deploy kit key: run ./dev.sh start first"; return 1; }
+  kit_deploy_env   # the login brick's settings for the deploy step (never the dispatch token)
+  provision_out=$(dc run --rm --no-deps -T deploy \
+    python -m ajna_cloud.provision_cli --handler src.app:lambda_handler \
+      --tenant "$tenant" --action db_setup 2>/dev/null | tail -1 || true)
+  # `|| true`: the CLI exits 1 on a failed setup, and under pipefail the assignment would end
+  # dev.sh SILENTLY here. The answer line is printed and judged below instead.
+  echo "  $provision_out"
+
+  # Only mark setup done on a reported success: the marker suppresses the retry on every later
+  # start, so a silent failure would leave the tables uncreated.
+  if ! echo "$provision_out" | grep -qE '"status": ?"ok"'; then
+    error "db-setup did not report success — not marking it done. Check: ./dev.sh logs backend"
     return 1
   fi
   touch "$SETUP_MARKER"   # mark setup done so it isn't re-run on every restart
-  info "db-setup done."
+}
+
+# A local DEPLOY, as the cloud's push deploy: the local runner (ajna-cloud-bricks local/, the
+# CodeBuild stand-in) records the build at this checkout's HEAD and tells the local cockpit, which
+# then runs its own deploy path (db_setup, service users, register_jobs) through the runner.
+# COMMITTED code only, as in the cloud: a dirty tree is refused (a local commit is enough, no
+# push). The runner's deploy token stays in its file; it is never echoed or logged.
+LOCAL_RUNNER_URL="${LOCAL_RUNNER_URL:-http://127.0.0.1:8700}"
+cmd_deploy() {
+  load_ports
+  local app dirty token_file answer code
+  app="$(kit_app)"
+  [[ "$app" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { error "APP_NAME must be the app's registry id (got '$app')"; return 1; }
+  dirty="$(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)" || { error "$SCRIPT_DIR is not a git checkout"; return 1; }
+  if [ -n "$dirty" ]; then
+    error "Deploy runs COMMITTED code: commit your changes first (a local commit is enough). Uncommitted:"
+    printf '%s\n' "$dirty" | head -10 >&2
+    return 1
+  fi
+  token_file="$AJNA_LOCAL_DIR/runner_deploy_token"
+  [ -s "$token_file" ] || { error "No local runner token at $token_file (the local stack's gen_local.py makes it)"; return 1; }
+  wait_backend || return 1
+  info "Deploying $app at $(git -C "$SCRIPT_DIR" rev-parse --short HEAD) through the local runner ..."
+  answer="$(curl -sS -m 900 -X POST "$LOCAL_RUNNER_URL/v1/deploy" \
+    -H @<(printf 'Authorization: Bearer %s\n' "$(cat "$token_file")") \
+    -H 'Content-Type: application/json' -d "{\"app\":\"$app\",\"env\":\"dev\"}" \
+    -w '\n%{http_code}' 2>&1 || true)"
+  code="${answer##*$'\n'}"
+  echo "  ${answer%$'\n'*}"
+  case "$code" in
+    2??) info "Deploy accepted (HTTP $code)." ;;
+    *) error "The local runner refused or failed the deploy (HTTP ${code:-none})."; return 1 ;;
+  esac
 }
 
 # Wipe local IbexDB data (MinIO warehouse + Iceberg catalog) and rebuild a fresh DB.
 # Local-only — does NOT touch the remote dev cluster. Volumes are named ibex-db-local_*.
+# `reset-db --data-only`: wipe, then start the data service ONLY. A fresh local stack starts in
+# this order: the data service, the cockpit's seed (PLATFORM_BOOTSTRAP), then the apps
+# (./dev.sh start --local). So no kit identities, no app container and no db-setup run here.
 cmd_reset_db() {
+  local data_only=0
+  case "${1:-}" in
+    "") ;;
+    --data-only) data_only=1 ;;
+    *) error "reset-db: unknown option '$1' (only --data-only)"; return 1 ;;
+  esac
   check_docker
-  warn "RESET: deleting ALL local IbexDB data (MinIO warehouse + Iceberg catalog)."
+  load_ports   # the data service's start reads the app's ports (its port-squat check)
+  warn "RESET: deleting ALL local IbexDB data: the MinIO warehouse, the Iceberg catalog, and the"
+  warn "       data service's side-state (identities, keys, namespace owners in DynamoDB Local)."
+  warn "       A partial reset would leave side-state that names tables that no longer exist."
   warn "       This is local-only — the remote dev cluster is untouched."
   ibex_stop   # frees the volumes
-  local removed=0 v
-  for v in ibex-db-local_minio_data ibex-db-local_iceberg_catalog; do
-    if docker volume rm "$v" >/dev/null 2>&1; then info "removed volume $v"; removed=$((removed+1)); fi
+  local removed=0 v held="" holders vols
+  # Every volume of the data service's compose project (minio, catalog, DynamoDB, the KEK; the
+  # KEK is made again by kek-init at start), by label, so a new volume is never missed.
+  # A failed listing is an error, never "already clean".
+  vols="$(docker volume ls -q --filter "label=com.docker.compose.project=ibex-db-local")" \
+    || { error "reset-db: could not list the local IbexDB volumes (is Docker up?); nothing was removed"; return 1; }
+  # A container of ANOTHER project can mount one of these volumes (the local kit's scheduler
+  # mounts ibex_kek): Docker then refuses the removal. Name every holder BEFORE anything is
+  # removed, so a reset is all or nothing (never a partial wipe that calls itself complete).
+  for v in $vols; do
+    holders="$(docker ps -a --filter "volume=$v" --format '{{.Names}}' 2>/dev/null | tr '\n' ' ')"
+    [ -n "${holders// /}" ] && held="$held $v (held by: ${holders% })"
+  done
+  if [ -n "$held" ]; then
+    error "reset-db: these volumes are still held by containers, so nothing was removed:$held"
+    error "  Remove those containers first (docker rm <name>; a running one: stop it first), then reset again."
+    return 1
+  fi
+  for v in $vols; do
+    docker volume rm "$v" >/dev/null || { error "reset-db: could not remove volume $v; the reset stopped"; return 1; }
+    info "removed volume $v"; removed=$((removed+1))
   done
   [ "$removed" -eq 0 ] && info "no local IbexDB volumes present (already clean)"
-  rm -f "$SETUP_MARKER"       # a fresh stack: the next start says again that setup is not local
+  rm -f "$SETUP_MARKER"       # force a fresh db-setup on the next start
+  if [ "$data_only" = "1" ]; then
+    IBEX_MODE=local
+    check_current               # the same checks as a start, before the data service runs
+    kit_admin_key
+    ibex_start
+    info "Local IbexDB reset: the data service runs on empty volumes; no app was started."
+    info "Next: the cockpit's seed (PLATFORM_BOOTSTRAP), then: ./dev.sh start --local"
+    return 0
+  fi
   info "Rebooting local stack on a fresh DB ..."
-  cmd_start --local           # recreates the stack + empty volumes
+  cmd_start --local           # recreates the stack + empty volumes, then auto-runs db-setup
   info "Local IbexDB reset complete."
 }
 
@@ -915,7 +1440,8 @@ case "$CMD" in
   status)   cmd_status ;;
   build)    cmd_build    "${1:-}" ;;
   db-setup) cmd_db_setup ;;
-  reset-db) cmd_reset_db ;;
+  deploy)   cmd_deploy ;;
+  reset-db) cmd_reset_db "$@" ;;
   help|*)
     echo ""
     echo "Usage: $0 <command> [service] [--local|--remote]"
@@ -931,7 +1457,9 @@ case "$CMD" in
     echo "  status             Show running containers and URLs"
     echo "  build  [svc]       Rebuild image(s) without starting"
     echo "  db-setup           Run database setup (idempotent — safe to re-run)"
+    echo "  deploy             Local deploy of the COMMITTED HEAD via the local runner and cockpit"
     echo "  reset-db           Wipe local IbexDB data (volumes) + rebuild fresh — local only"
+    echo "  reset-db --data-only  Wipe, then start ONLY the data service (the cockpit seeds next)"
     echo ""
     echo "IbexDB backend selection (start/restart/update):"
     echo "  --local            Force the local IbexDB stack (auto-clones it if missing)"
@@ -942,7 +1470,7 @@ case "$CMD" in
     echo "  ajna-cloud-sdk → \$SDK_BRANCH (main)         ibex-db-lambda → \$IBEX_DB_BRANCH (develop)"
     echo "  ibex-policy-lib → \$IBEX_POLICY_BRANCH (main)     ibex-query-engine-lib → \$IBEX_QE_BRANCH (main)"
     echo "  ${PROJECT_NAME}-ui → \$UI_BRANCH (develop)          ${PROJECT_NAME}-backend → \$SELF_BRANCH (develop)"
-    echo "  pull stashes local changes before pulling and pops them back afterwards."
+    echo "  pull only fast-forwards: a repo with local changes, on another branch or diverged is left as it is."
     echo ""
     echo "Environment variables:"
     echo "  IBEX_MODE          auto (default) | local | remote — same as the flags above"

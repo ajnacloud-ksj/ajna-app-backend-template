@@ -1,9 +1,9 @@
-"""Tenant routes: an app can read and update its own tenant config, but never create a tenant.
+"""Tenant routes: the app reads and updates the request tenant's own record, never creates one.
 
 A customer is added to an app only in the cockpit ("add org to app"). The cockpit writes its
-tenant row and the org, then provisions the app through the `_provision` Lambda event. The
-SDK's app-side create wrote only `app_tenant_config` + Cognito groups, so the tenant had no
-org and the cockpit login gate reported it as `unknown` (ajna-app-backend-template#13).
+tenant row and the org, then provisions the app through the `_provision` Lambda event
+(ajna-app-backend-template#13). Reading needs ``scope.read``; changing needs ``settings.write``
+with a sign-in within the hour (step-up).
 """
 import json
 import os
@@ -12,73 +12,79 @@ import pytest
 
 from src.app import router
 from src.handlers import admin
-from tests.conftest import FakeIbexDB, as_role, ctx, event
+from tests.conftest import FakeIbexDB, ctx, event
 
 CREATE_KEY = ('POST', '/v1/admin/tenants')
+UPDATE_KEY = ('PUT', '/v1/admin/tenants/{tenant_id}')
+GET_KEY = ('GET', '/v1/admin/tenants/{tenant_id}')
 CREATE_BODY = {"tenant_id": "acme", "company_name": "Acme", "contact_email": "a@acme.test"}
 
 
-def _post_create(db):
-    """Dispatch through the route table, as the Lambda does."""
-    with as_role("super_admin"):
-        return router.route_table[CREATE_KEY](event(body=CREATE_BODY), ctx(db, "super_admin"))
+def _db_with_acme():
+    db = FakeIbexDB()
+    db.write("app_tenant_config", [{"tenant_id": "acme", "company_name": "Old"}])
+    return db
+
+
+def _update(db, role, *, tenant_id="acme", fresh=True):
+    return router.route_table[UPDATE_KEY](
+        event(method="PUT", body={"company_name": "New"}, path_params={"tenant_id": "acme"},
+              tenant_id=tenant_id, fresh=fresh),
+        ctx(db, role, tenant_id=tenant_id, fresh=fresh),
+    )
 
 
 def test_create_returns_410_and_points_to_the_cockpit():
-    resp = _post_create(FakeIbexDB())
+    db = FakeIbexDB()
+    resp = router.route_table[CREATE_KEY](event(body=CREATE_BODY), ctx(db, "owner"))
     assert resp["statusCode"] == 410, resp
     error = json.loads(resp["body"])["error"].lower()
     assert "cockpit" in error
     assert "add org to app" in error
-
-
-def test_create_writes_no_tenant_row():
-    db = FakeIbexDB()
-    _post_create(db)
     assert db._tables == {}
 
 
-def test_the_app_provisions_no_login_groups():
-    """Org login groups are the cockpit's ("add org to app"); the app holds no provisioner."""
-    assert admin._tenant_admin.cognito is None
-    assert not hasattr(admin, "_cognito_provisioner")
-
-
-def test_bootstrap_route_is_gone():
-    """SDK 4 is token only: runtime DDL is never allowed, a person's token acts for its own
-    tenant only, and org groups are the cockpit's. Tables and roles come from the deploy-time
-    db-setup instead (see test_db_setup_reconciles_the_role_catalog)."""
-    assert ('POST', '/v1/admin/tenants/{tenant_id}/bootstrap') not in router.route_table
-    assert not hasattr(admin, "bootstrap_tenant")
-
-
-def test_db_setup_reconciles_the_role_catalog():
-    """db-setup runs per org on every deploy, so the declared roles heal every org."""
-    import src.app as app_module
-
-    assert app_module._db_admin._default_roles == admin.DEFAULT_ROLES
-    assert admin._rbac._default_roles == admin.DEFAULT_ROLES
-
-
-@pytest.mark.parametrize("key, handler_name", [
-    (('GET', '/v1/admin/tenants'), 'list_tenants'),
-    (('GET', '/v1/admin/tenants/{tenant_id}'), 'get_tenant'),
-    (('PUT', '/v1/admin/tenants/{tenant_id}'), 'update_tenant'),
-])
-def test_read_and_update_still_use_the_sdk(key, handler_name):
+@pytest.mark.parametrize("key, handler_name", [(GET_KEY, 'get_tenant'), (UPDATE_KEY, 'update_tenant')])
+def test_read_and_update_are_the_sdk_handlers(key, handler_name):
     assert router.route_table[key] is getattr(admin._tenant_admin, handler_name)
 
 
-def test_tenant_admin_can_still_update_its_own_config():
-    db = FakeIbexDB()
-    db.write("app_tenant_config", [{"tenant_id": "acme", "company_name": "Old"}])
-    with as_role("admin", tenant_id="acme"):
-        resp = router.route_table[('PUT', '/v1/admin/tenants/{tenant_id}')](
-            event(method="PUT", body={"company_name": "New"}, path_params={"tenant_id": "acme"}),
-            ctx(db, "admin", tenant_id="acme"),
-        )
+def test_a_viewer_reads_its_own_tenant():
+    resp = router.route_table[GET_KEY](
+        event(method="GET", path_params={"tenant_id": "acme"}), ctx(_db_with_acme(), "viewer"))
+    assert resp["statusCode"] == 200, resp
+    assert json.loads(resp["body"])["data"]["company_name"] == "Old"
+
+
+def test_an_admin_updates_its_own_tenant():
+    db = _db_with_acme()
+    resp = _update(db, "admin")
     assert resp["statusCode"] == 200, resp
     assert db._tables["app_tenant_config"][0]["company_name"] == "New"
+
+
+@pytest.mark.parametrize("role", ["viewer", "member", "item_editor"])
+def test_without_settings_write_the_update_is_403(role):
+    db = _db_with_acme()
+    resp = _update(db, role)
+    assert resp["statusCode"] == 403
+    assert json.loads(resp["body"])["capability"] == "settings.write"
+    assert db._tables["app_tenant_config"][0]["company_name"] == "Old"
+
+
+def test_an_old_sign_in_must_sign_in_again():
+    """settings.write needs a sign-in within the hour: 403 reauth, nothing written."""
+    db = _db_with_acme()
+    resp = _update(db, "admin", fresh=False)
+    assert resp["statusCode"] == 403
+    assert json.loads(resp["body"])["code"] == "reauth"
+    assert db._tables["app_tenant_config"][0]["company_name"] == "Old"
+
+
+def test_another_tenant_in_the_path_is_refused():
+    resp = _update(_db_with_acme(), "admin", tenant_id="other")
+    assert resp["statusCode"] == 403
+    assert json.loads(resp["body"])["code"] == "TENANT_MISMATCH"
 
 
 def test_no_onboarding_script_bypasses_the_cockpit():

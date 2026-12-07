@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+pytestmark = pytest.mark.no_sdk
+
 DEV_SH = Path(__file__).resolve().parent.parent / "dev.sh"
 BASH = shutil.which("bash")
 

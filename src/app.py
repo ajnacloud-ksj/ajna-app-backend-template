@@ -1,20 +1,16 @@
-"""Lambda entry point for {{app-name}} backend."""
-import json
-import os
-from ajna_cloud import (
-    create_lambda_app, Router,
-    make_database_admin_handlers, make_crud_handlers,
-    make_tenant_config_handlers,
-)
+"""Lambda entry point for {{app-name}} backend.
+
+Access is by CAPABILITY, never by a role name (ajna-cloud-sdk docs/ROLES_MIGRATION.md): every
+route that is not public needs ``scope.read`` (the Router's default), and a handler that needs
+more names its capability with ``@require`` (the SDK's handlers do it themselves; the app's own
+are in src/handlers/items.py, labelled in src/capabilities.py).
+"""
+from ajna_cloud import create_lambda_app, Router, make_database_admin_handlers, make_tenant_config_handlers
 from ajna_cloud.app import make_tenant_db_factory
-from src.config.roles import MASTER_DATA_WRITE_ROLES
 from src.config.service_users import SEED_USER
 from src.config.settings import settings
-from src.config.tables import (
-    TABLE_PREFIX, ESSENTIAL_TABLES, SCHEMA_DIR, url_segment,
-    ITEMS, USERS,
-)
-from src.handlers import health, items, admin, users, storage, audit, auth, field_config
+from src.config.tables import TABLE_PREFIX, ESSENTIAL_TABLES, SCHEMA_DIR, url_segment
+from src.handlers import health, items, admin, storage, audit, auth, field_config, people
 from src.handlers import imports, exports
 # Side effect: registers the @scheduled example job (runs as the job service user).
 from src.handlers import housekeeping  # noqa: F401
@@ -22,38 +18,16 @@ from src.seed import seed_defaults
 
 _SCHEMA_DIR = SCHEMA_DIR
 
-
-def _load_schema(name: str) -> dict:
-    path = os.path.join(_SCHEMA_DIR, f'{name}.json')
-    with open(path) as f:
-        return json.load(f)
-
-
-# Schemas the CRUD factory validates against (keyed by logical table name)
-_SCHEMAS = {name: _load_schema(name) for name in (ITEMS, USERS)}
-
-# Attach write-role enforcement to schemas so make_crud_handlers can enforce them
-_SCHEMAS[ITEMS]['write_roles'] = MASTER_DATA_WRITE_ROLES
-
+# Setup and health need settings.write; reset and cleanup need scope.delete (the SDK gates them).
 _db_admin = make_database_admin_handlers(
     essential_tables=ESSENTIAL_TABLES,
     table_prefix=TABLE_PREFIX,
     confirm_token='DELETE_{{APP_NAME}}',
     schemas_dir=_SCHEMA_DIR,
-    # Every deploy, for every org: reconcile the declared role catalog (bare ids here; the SDK
-    # writes them app-scoped in per-app mode).
-    default_roles=admin.DEFAULT_ROLES,
     # Token only: the deploy actor writes no rows, so the seed runs as a one-shot job as this
     # declared job service user (ajna.manifest.json). seed_defaults must stay idempotent.
     seed_fn=seed_defaults,
     seed_service_user=SEED_USER,
-)
-
-# Schema-aware CRUD — handles validation, timestamps, and write-role checks
-_crud = make_crud_handlers(
-    table_prefix=TABLE_PREFIX,
-    schemas=_SCHEMAS,
-    default_write_roles=MASTER_DATA_WRITE_ROLES,
 )
 
 # COCKPIT_API_URL unset/empty = no cockpit: the handler reads tenant branding from the
@@ -63,11 +37,6 @@ _tenant_config = make_tenant_config_handlers(
     app_name='{{app-name}}',
 )
 
-# Sign-in is a platform feature: the SDK switch (password_sign_in=False in handlers/auth.py and
-# handlers/users.py, SDK >= 4.9.0) closes every SDK password route in this table (sign-in keys,
-# change-password, the users reset-password and password-policy of ajna-cloud-sdk#647): each
-# answers 410, and /v1/auth/config says the password door is off. tests/test_password_door_closed.py
-# walks the live table, so a route added later that names a password fails until it is closed.
 router = Router({
     # ── Health ─────────────────────────────────────────────────────────────────
     ('GET',  '/health'):  health.check,
@@ -77,12 +46,13 @@ router = Router({
     # ── Public — tenant branding (no auth required) ────────────────────────────
     ('GET',  '/v1/public/tenant/{slug}/config'):  _tenant_config.get_config,
 
-    # ── Auth ───────────────────────────────────────────────────────────────────
-    # The SDK's canonical map: the org-door sign-in (oidc/*), logout, me, permissions and
-    # config; its password keys answer 410 (SDK switch in handlers/auth.py).
-    # Never hand-list /v1/auth routes: a route advertised public at the edge but
-    # missing here 404s, and logout then leaves the token valid. See handlers/auth.py.
+    # ── Auth and the person's own routes (a session only) ──────────────────────
+    # The SDK's canonical maps: /v1/auth/* (me, logout, config, the org-door sign-in) and
+    # /v1/me/*. Never hand-list them: see handlers/auth.py.
     **auth.routes,
+    **auth.me_routes,
+    # The people in this scope (an assignee or a filter picks from it; scope.read). handlers/people.py.
+    **people.routes,
 
     # ── Database Admin ─────────────────────────────────────────────────────────
     ('POST',   '/v1/admin/database/setup'):        _db_admin.setup_database,
@@ -93,33 +63,27 @@ router = Router({
     ('POST',   '/v1/admin/database/reset-table'):  _db_admin.reset_table,
     ('POST',   '/v1/admin/database/optimize'):     _db_admin.optimize_table,
     ('POST',   '/v1/admin/database/optimize-all'): _db_admin.optimize_all_tables,
-    ('POST',   '/v1/admin/database/query'):        _db_admin.execute_query,
 
-    # ── Tenant Management ──────────────────────────────────────────────────────
+    # ── The request tenant's own record ────────────────────────────────────────
     # Create is disabled (410): customers are added in the cockpit ("add org to app").
+    # Members and roles are the cockpit's (/v1/scopes/{scope}/...), never the app's.
     ('POST',   '/v1/admin/tenants'):                       admin.create_tenant,
-    ('GET',    '/v1/admin/tenants'):                       admin.list_tenants,
     ('GET',    '/v1/admin/tenants/{tenant_id}'):           admin.get_tenant,
     ('PUT',    '/v1/admin/tenants/{tenant_id}'):           admin.update_tenant,
-
-    # ── RBAC Management ────────────────────────────────────────────────────────
-    ('POST',   '/v1/admin/rbac/roles'):                  admin.create_role,
-    ('GET',    '/v1/admin/rbac/roles'):                  admin.list_roles,
-    ('POST',   '/v1/admin/rbac/roles/{role_id}/assign'): admin.assign_role,
-
-    # ── User Management (tenant-scoped) + user sync ────────────────────────────
-    # The SDK's canonical map (handlers/users.py): never hand-list these. No route sets or
-    # resets a sign-in here: the platform portal owns sign-in (#647).
-    **users.routes,
 
     # ── Field Config (per-tenant custom fields) ────────────────────────────────
     ('GET',    '/v1/field-config/{entity_type}'):              field_config.get_field_config,
     ('POST',   '/v1/field-config/{entity_type}'):              field_config.upsert_field_config,
     ('DELETE', '/v1/field-config/{entity_type}/{field_key}'):  field_config.delete_field_config,
 
-    # ── Items (rich query via dedicated handler; standard CRUD via _crud below) ──
-    # This is the example RICH-entity feature. Rename `items` to your domain entity.
-    ('POST',   '/v1/items/query'):  items.query_items,
+    # ── Items: the EXAMPLE rich entity (rename `items` to your domain entity) ────
+    # A read needs scope.read; a write needs app.items.write (src/handlers/items.py).
+    ('GET',    '/v1/items'):            items.list_items,
+    ('POST',   '/v1/items'):            items.create_item,
+    ('GET',    '/v1/items/{item_id}'):  items.get_item,
+    ('PUT',    '/v1/items/{item_id}'):  items.update_item,
+    ('DELETE', '/v1/items/{item_id}'):  items.delete_item,
+    ('POST',   '/v1/items/query'):      items.query_items,
 
     # ── Export / Import routes are registered below from the handler registries ─
 
@@ -131,10 +95,6 @@ router = Router({
     ('POST', '/v1/storage/upload-url'):   storage.get_upload_url,
     ('POST', '/v1/storage/download-url'): storage.get_download_url,
 })
-
-# ── Schema-aware CRUD (validates required fields + enforces write roles) ───────
-_CRUD_METHODS = ('list', 'create', 'get', 'update', 'delete')
-router.crud('/v1/items', ITEMS, _crud, id_param='item_id', methods=_CRUD_METHODS)
 
 # ── Bulk export/import — one POST route per table, from the handler registries ─
 # URL segment is derived from the table name (tenant_config -> tenant-config),

@@ -1,23 +1,27 @@
-"""`./dev.sh db-setup` (cmd_db_setup) under `set -euo pipefail`: it fails loud, never silently,
-and marks setup done ONLY when the setup call answers HTTP 200.
+"""`./dev.sh db-setup` (cmd_db_setup) under `set -euo pipefail`.
 
-The real function is extracted from dev.sh and run in bash with stub helpers and a fake `curl`
-on PATH, so no backend and no network are needed.
+db-setup is DEPLOY-actor work (contract section 14 (a)): the SDK's provision CLI runs the app's own
+`_provision` in-process as the deploy actor, in the ONE-SHOT compose service `deploy`, which alone
+mounts the app's deploy kit key (the running backend has only its runtime key). The runtime actor is never used (the SDK refuses it in token-only mode), there is no
+sign-in, and setup is marked done ONLY on a reported `"status": "ok"`.
+
+The real functions are extracted from dev.sh and run in bash with a fake `dc` (the compose call)
+and a fake `kit_local`, so no container, data service or network is needed.
 """
+import json
 import re
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Optional
 
 import pytest
 
 DEV_SH = Path(__file__).resolve().parent.parent / "dev.sh"
 BASH = shutil.which("bash")
-TOOLS = ("python3", "grep", "head", "cut", "tr", "mktemp", "rm", "cat", "touch")
+TOOLS = ("grep", "head", "cut", "tr", "sed", "tail", "touch", "cat")
 
-pytestmark = pytest.mark.skipif(BASH is None or shutil.which("python3") is None,
-                                reason="needs bash and python3")
+pytestmark = [pytest.mark.no_sdk, pytest.mark.skipif(BASH is None, reason="needs bash")]
+
 
 
 def _function(name: str) -> str:
@@ -27,76 +31,135 @@ def _function(name: str) -> str:
     return match.group(0)
 
 
-def _bin(tmp_path: Path, curl_status: Optional[str] = None) -> Path:
-    """A PATH with only the tools the function needs, plus a fake curl when curl_status is set."""
+def _bin(tmp_path: Path) -> Path:
     bindir = tmp_path / "bin"
     bindir.mkdir()
     for tool in TOOLS:
         (bindir / tool).symlink_to(str(shutil.which(tool)))
-    if curl_status is not None:
-        curl = bindir / "curl"
-        # The setup call (-o FILE -w FMT): write a body, print the status. Every call is logged,
-        # so a test can prove that db-setup makes no sign-in call.
-        log = bindir.parent / "curl.log"
-        curl.write_text(f"""#!{BASH}
-echo "$*" >> "{log}"
-out=""; prev=""
-for a in "$@"; do [ "$prev" = "-o" ] && out="$a"; prev="$a"; done
-if [ -n "$out" ]; then echo '{{"ok": true}}' > "$out"; printf '%s' '{curl_status}'
-else exit 7; fi
-""")
-        curl.chmod(0o755)
     return bindir
 
 
-def _run(tmp_path: Path, bindir: Path, env_lines: str = "TENANT_ID=acme\n"):
+def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_NAME=acme-app\n",
+         deploy_key: bool = True, cli_rc: int = 0, plain: bool = False,
+         healthy: bool = True):
+    """Run cmd_db_setup. ``answer`` is the provision CLI's JSON line (a dict), or None for none."""
     env_file = tmp_path / ".env"
     env_file.write_text(env_lines, encoding="utf-8")
     marker = tmp_path / ".db_setup_done"
+    calls = tmp_path / "dc.log"
+    line = json.dumps(answer) if answer is not None else ""
+    local = tmp_path / "local"
+    (local / "kit" / "acme-app").mkdir(parents=True)
+    if deploy_key:
+        (local / "kit" / "acme-app" / "deploy.pem").write_text("k", encoding="utf-8")
     script = "\n".join([
         "set -euo pipefail",
         'info() { echo "INFO $*"; }', 'warn() { echo "WARN $*"; }', 'error() { echo "ERROR $*" >&2; }',
-        "load_ports() { :; }",
-        f'PORT_BACKEND=8000; BACKEND_ENV="{env_file}"; SETUP_MARKER="{marker}"',
-        _function("_env_val"), _function("cmd_db_setup"),
-        'if cmd_db_setup; then echo "RC=0"; else echo "RC=$?"; fi',
+        "load_ports() { :; }", "PORT_BACKEND=8000; BACKEND_WAIT_S=2; sleep() { :; }",
+        "kit_deploy_env() { :; }",   # its own tests: test_dev_sh_local.py
+        # The fake backend health check (curl): healthy or never healthy.
+        f"curl() {{ return {0 if healthy else 7}; }}",
+        f'BACKEND_ENV="{env_file}"; SETUP_MARKER="{marker}"; AJNA_LOCAL_DIR="{local}"',
+        # The fake compose call logs its arguments and prints the provision CLI's answer.
+        f"dc() {{ printf '%s\\n' \"$*\" >> \"{calls}\"; printf '%s\\n' '{line}'; return {cli_rc}; }}",
+        _function("_env_val"), _function("kit_app"), _function("kit_origin_secret"),
+        _function("backend_health"), _function("wait_backend"),
+        _function("cmd_db_setup"),
+        # plain: called as dev.sh calls it (a plain command, so `set -e` is live inside it; an
+        # `if` would switch it off); the process exit code is then the result.
+        'cmd_db_setup; echo "RC=0"' if plain else
+        'cmd_db_setup', 'echo "RC=0"',
     ])
-    env = {"PATH": str(bindir), "HOME": str(tmp_path)}
     out = subprocess.run([str(BASH), "-c", script], capture_output=True, text=True, timeout=30,
-                         env=env)
-    return out, marker
+                         env={"PATH": str(_bin(tmp_path)), "HOME": str(tmp_path)})
+    logged = calls.read_text(encoding="utf-8").splitlines() if calls.exists() else []
+    return out, marker, logged
 
 
-def test_success_marks_setup_done(tmp_path):
-    out, marker = _run(tmp_path, _bin(tmp_path, "200"))
+OK = {"status": "ok", "tenant": "acme", "tables_total": 30, "result": {"failed_tables": []}}
+
+
+def test_success_runs_the_provision_cli_in_the_one_shot_deploy_service(tmp_path):
+    out, marker, calls = _run(tmp_path, OK)
     assert "RC=0" in out.stdout, out.stdout + out.stderr
     assert marker.exists()
+    assert len(calls) == 1, calls
+    assert calls[0] == ("run --rm --no-deps -T deploy python -m ajna_cloud.provision_cli "
+                        "--handler src.app:lambda_handler --tenant acme --action db_setup")
 
 
-@pytest.mark.parametrize("status", ["500", "401", "000"])
-def test_a_failed_call_is_loud_and_leaves_no_marker(tmp_path, status):
-    out, marker = _run(tmp_path, _bin(tmp_path, status))
-    assert "RC=1" in out.stdout, out.stdout + out.stderr
-    assert f"db-setup failed (HTTP {status})" in out.stderr
+@pytest.mark.parametrize("answer", [
+    {"status": "error", "error": "db_setup failed: status=200 failures=1"},
+    {"status": "error", "error": "AUTH_ACTOR_REQUIRED"},
+    None,   # no answer at all (the container is down, the CLI crashed)
+])
+def test_a_failed_setup_is_loud_and_leaves_no_marker(tmp_path, answer):
+    out, marker, _ = _run(tmp_path, answer)
+    assert "RC=0" not in out.stdout, out.stdout + out.stderr
+    assert "db-setup did not report success" in out.stderr
     assert not marker.exists()
 
 
-def test_missing_curl_is_an_error_not_a_silent_success(tmp_path):
-    out, marker = _run(tmp_path, _bin(tmp_path, None))
-    assert "RC=1" in out.stdout, out.stdout + out.stderr
-    assert "curl is not installed" in out.stderr
-    assert not marker.exists()
+def test_no_deploy_key_is_an_error_and_runs_nothing(tmp_path):
+    out, marker, calls = _run(tmp_path, OK, deploy_key=False)
+    assert "RC=0" not in out.stdout, out.stdout + out.stderr
+    assert "No deploy kit key" in out.stderr
+    assert calls == [] and not marker.exists()
 
 
-def test_a_missing_tenant_is_named_and_the_call_still_runs(tmp_path):
-    out, marker = _run(tmp_path, _bin(tmp_path, "200"), env_lines="OTHER=1\n")
-    assert "TENANT_ID not found" in out.stdout
-    assert "RC=0" in out.stdout and marker.exists()
+def test_a_missing_tenant_is_named_and_runs_nothing(tmp_path):
+    out, marker, calls = _run(tmp_path, OK, env_lines="APP_NAME=acme-app\n")
+    assert "RC=0" not in out.stdout, out.stdout + out.stderr
+    assert "TENANT_ID not set" in out.stdout
+    assert calls == [] and not marker.exists()
 
 
-def test_db_setup_makes_only_the_setup_call_and_says_where_sign_in_went(tmp_path):
-    out, _ = _run(tmp_path, _bin(tmp_path, "200"))
-    calls = (tmp_path / "curl.log").read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 1 and "/v1/admin/database/setup" in calls[0], calls
-    assert "Authorization" not in calls[0]
-    assert "local sign-in moves to the Keycloak kit (next template PR)" in out.stdout
+def test_db_setup_never_signs_in_and_never_uses_the_runtime_actor():
+    body = _function("cmd_db_setup")
+    assert "Authorization" not in body and "/auth/" not in body
+    assert '"_provision": {' not in body          # the old runtime-actor call
+    assert "run --rm --no-deps -T deploy" in body and " exec " not in body   # never the backend
+
+
+def test_a_cli_that_exits_1_is_reported_not_a_silent_exit(tmp_path):
+    """The provision CLI exits 1 on a failed setup. Under `set -euo pipefail` the answer must
+    still be printed and judged: dev.sh must not end silently in the assignment."""
+    failed = {"status": "error", "error": "db_setup failed: status=200 failures=61"}
+    out, marker, calls = _run(tmp_path, failed, cli_rc=1, plain=True)
+    assert out.returncode == 1 and "RC=0" not in out.stdout, out.stdout + out.stderr
+    assert "failures=61" in out.stdout                  # the answer line was printed
+    assert "db-setup did not report success" in out.stderr
+    assert len(calls) == 1 and not marker.exists()
+
+
+@pytest.mark.parametrize("env_lines, app", [
+    ("TENANT_ID=acme\nAPP_NAME=acmeapp\nAPP_PREFIX=acme-app\n", "acmeapp"),   # the registry id
+    ("TENANT_ID=acme\nAPP_NAME=acme-app\n", "acme-app"),   # APP_PREFIX is never read (test_dev_sh_local)
+])
+def test_the_kit_app_is_the_registry_id(tmp_path, env_lines, app):
+    env_file = tmp_path / ".env"
+    env_file.write_text(env_lines, encoding="utf-8")
+    script = "\n".join(["set -euo pipefail", f'BACKEND_ENV="{env_file}"',
+                        _function("_env_val"), _function("kit_app"), "kit_app"])
+    out = subprocess.run([str(BASH), "-c", script], capture_output=True, text=True, timeout=30,
+                         env={"PATH": str(_bin(tmp_path)), "HOME": str(tmp_path)})
+    assert out.returncode == 0 and out.stdout.strip() == app, out.stdout + out.stderr
+
+
+def test_db_setup_waits_for_the_backend_and_an_unhealthy_one_is_an_error(tmp_path):
+    """A restart returns before local_start.sh has installed the SDK and the bricks; db-setup
+    must wait for GET /health, and a backend that never answers stops it (no CLI call)."""
+    out, marker, calls = _run(tmp_path, OK, healthy=False)
+    assert "RC=0" not in out.stdout, out.stdout + out.stderr
+    assert "not healthy on http://localhost:8000/health after 2s" in out.stderr
+    assert calls == [] and not marker.exists()
+
+
+def test_the_backend_wait_uses_the_apps_own_health_route():
+    assert "until backend_health" in _function("wait_backend")
+    body = _function("backend_health")
+    # The address the backend publishes on: loopback by default, the tailnet address in the
+    # remote-platform mode (AJNA_BIND_ADDR).
+    assert '"http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND/health"' in body
+    assert "/v1/health" not in DEV_SH.read_text(encoding="utf-8")   # the route no app serves
+
