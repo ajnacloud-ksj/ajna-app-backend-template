@@ -1,7 +1,9 @@
 """db-setup's seed (src/seed.py): runs as the seed job (SEED_USER), idempotent, fails loud."""
 import pytest
+from ajna_cloud.data_errors import DataAccessDenied, DataCallFailed, DataUnavailable
 
 from src import seed
+from tests.data_fakes import data_error
 
 
 class _Db:
@@ -15,12 +17,14 @@ class _Db:
     def query(self, table, filters=None, limit=50, use_cache=True, **kw):
         assert use_cache is False, "a read that gates a write must not use the cache"
         if not self.read_ok:
-            return {"success": False, "error": "METADATA_ERROR"}
+            raise data_error(DataUnavailable, "QUERY", table, "METADATA_ERROR")
         return {"success": True, "data": {"records": self.rows}}
 
     def upsert(self, table, records, filters=None, **kw):
+        if not self.upsert_ok:
+            raise data_error(DataAccessDenied, "UPSERT", table)
         self.upserts.append((table, records, filters))
-        return {"success": self.upsert_ok}
+        return {"success": True}
 
 
 def test_seeds_the_tenant_config_row_when_missing():
@@ -44,12 +48,18 @@ def test_an_existing_row_is_left_alone():
 @pytest.mark.parametrize("db", [
     _Db(read_ok=False),      # unreadable is not empty: never write blind
     _Db(upsert_ok=False),    # a refused write is a failed seed
-    _Db(tenant_id=""),       # the job client always acts for one tenant
 ])
-def test_a_failed_step_fails_the_seed_job(db):
-    """Raised, so the one-shot seed job is reported failed and fires again."""
-    with pytest.raises(seed.SeedFailed):
+def test_a_failed_data_call_fails_the_seed_job(db):
+    """The data error is raised, so the one-shot seed job is reported failed and fires again."""
+    with pytest.raises(DataCallFailed):
         seed.seed_defaults(db, {})
+    assert db.upserts == []
+
+
+def test_a_seed_job_without_a_tenant_fails():
+    """The job client always acts for one tenant."""
+    with pytest.raises(seed.SeedFailed):
+        seed.seed_defaults(_Db(tenant_id=""), {})
 
 
 def test_the_seed_never_reads_a_person():
