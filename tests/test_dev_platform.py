@@ -535,33 +535,46 @@ def test_the_healthcheck_sends_the_header_from_the_env_or_the_hand_over_file(tmp
         server.kill()
 
 
+def test_the_health_compose_mounts_nothing_from_the_host():
+    """The live test's compose runs a built image and bind-mounts no host path. A CI runner's Docker
+    daemon can sit outside the job's container (CodeBuild): it cannot see the job's /tmp, makes an
+    empty directory for each source it cannot see, and the backend exits 1 (ibexresident-backend#20)."""
+    text = _health_compose("ajna-kit-health-img:abc123", "'probe'")
+    assert "volumes" not in text
+    assert "image: ajna-kit-health-img:abc123\n" in text
+    assert "python:3.12-alpine" not in text
+
+
 @needs_bash
 @needs_docker
 def test_live_compose_the_healthcheck_passes_through_the_real_loader_with_the_header(tmp_path):
     """A python backend that loads the hand-over with the REAL local_kit_key.sh, then serves /health
     only WITH the header; its healthcheck is the template's own. Healthy only through the file."""
     project = f"ajna-kit-health-{secrets.token_hex(3)}"
-    (tmp_path / "server.py").write_text(_HEADER_SERVER.replace('want = sys.argv[2]',
-                                                               'want = os.environ["AJNA_ORIGIN_VERIFY_SECRET"]'))
+    image = f"{project}-img:test"
+    # The REAL loader and the server go into an image: `docker build` sends its context to the
+    # daemon, so this works where the daemon cannot see this process's files (see the test above).
+    context = tmp_path / "image"
+    context.mkdir()
+    shutil.copyfile(KIT_KEY_SH, context / "k.sh")
+    (context / "server.py").write_text(_HEADER_SERVER.replace('want = sys.argv[2]',
+                                                              'want = os.environ["AJNA_ORIGIN_VERIFY_SECRET"]'))
+    (context / "Dockerfile").write_text("FROM python:3.12-alpine\nCOPY k.sh server.py /\n")
     health = next(l for l in (ROOT / "docker-compose.local.yml").read_text().splitlines()
                   if "urllib.request.urlopen" in l and "X-Ajna-Origin-Verify" in l).strip()[2:]
     compose = tmp_path / "c.yml"
-    compose.write_text(
-        "services:\n  backend:\n    image: python:3.12-alpine\n"
-        "    tmpfs: ['/run/ajna-kit:mode=0700']\n"
-        "    environment: {AJNA_KIT_DROP: /run/ajna-kit, KIT_DROP_WAIT_S: '60'}\n"
-        f"    volumes: ['{KIT_KEY_SH}:/k.sh:ro', '{tmp_path / 'server.py'}:/server.py:ro']\n"
-        "    command: ['sh', '-c', '. /k.sh && kit_load_drop && exec python /server.py 8000']\n"
-        "    healthcheck:\n      test: [CMD, python, -c, " + health + "]\n"
-        "      interval: 1s\n      retries: 60\n"
-        "  ui:\n    image: alpine:3.20\n    command: ['sleep', '300']\n"
-        "    depends_on: {backend: {condition: service_healthy}}\n")
+    compose.write_text(_health_compose(image, health))
     token, origin = secrets.token_hex(16), secrets.token_hex(16)
     try:
+        built = subprocess.run(["docker", "build", "-q", "-t", image, str(context)],
+                               capture_output=True, text=True, timeout=300, check=False)
+        assert built.returncode == 0, built.stderr[-2000:]
         out = _harness(tmp_path, env_text=_runtime_env(token, origin), pem=_fake_pem(), body="\n".join([
             "platform_load ajna-mini",
             f'dc() {{ docker compose -p {project} -f "{compose}" "$@"; }}',
-            "platform_up", "dc up -d",
+            # On a failed start, print the backend's own output: CI logs nothing else from it.
+            'backend_output() { echo "--- backend output:" >&2; dc logs --no-color backend >&2 || true; exit 1; }',
+            "platform_up || backend_output", "dc up -d || backend_output",
             'docker inspect -f "{{.State.Health.Status}}" "$(dc ps -q backend)"']))
         assert out.returncode == 0, out.stderr[-2000:]
         assert out.stdout.splitlines()[-1] == "healthy"
@@ -572,3 +585,18 @@ def test_live_compose_the_healthcheck_passes_through_the_real_loader_with_the_he
     finally:
         subprocess.run(["docker", "compose", "-p", project, "-f", str(compose), "down", "-t", "1"],
                        capture_output=True)
+        subprocess.run(["docker", "rmi", "-f", image], capture_output=True, check=False)
+
+
+def _health_compose(image: str, health: str) -> str:
+    """The live test's compose: a backend that loads the hand-over with the real loader, then serves
+    /health with the template's own healthcheck; a UI that waits for it. No host bind mount."""
+    return (
+        f"services:\n  backend:\n    image: {image}\n"
+        "    tmpfs: ['/run/ajna-kit:mode=0700']\n"
+        "    environment: {AJNA_KIT_DROP: /run/ajna-kit, KIT_DROP_WAIT_S: '60'}\n"
+        "    command: ['sh', '-c', '. /k.sh && kit_load_drop && exec python /server.py 8000']\n"
+        "    healthcheck:\n      test: [CMD, python, -c, " + health + "]\n"
+        "      interval: 1s\n      retries: 60\n"
+        "  ui:\n    image: alpine:3.20\n    command: ['sleep', '300']\n"
+        "    depends_on: {backend: {condition: service_healthy}}\n")
