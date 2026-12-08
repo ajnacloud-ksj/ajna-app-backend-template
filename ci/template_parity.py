@@ -12,22 +12,28 @@ github_seed.py: {{app-name}}, {{APP_NAME}}, {{tenant-id}}):
 exist; its content is the app's. ``.gitignore`` must contain every line of the template's
 required block; the app may add its own lines.
 
-THE PIN. ``.ajna/template-ref`` is one line, ``vX.Y.Z <40-hex commit>``: a release tag of this
-template and the commit it points to. A release is a ``vX.Y.Z`` tag that the template's
-release-tag workflow creates when a promotion merges to ``main``. The check fetches that exact
-release (the template is public: no credentials) and refuses a tag that does not point at the
-pinned commit.
+THE PIN. ``.ajna/template-ref`` is one line: the full 40-hex template commit the app was born
+from or last moved to. The seed (ajna-app-infra github_seed.py) writes it when it creates an app.
+The check fetches exactly that commit (the template is public: no credentials).
 
-THE LATEST RELEASE. ``--require-latest`` also refuses a pin older than the newest release tag.
-Run it where an app RELEASES (its promotion PR into main) and in the fleet report: a new template
-release then never breaks an app's daily CI at once, but no app can release on an old template.
-An app moves from release N to N+1 by ONE PR: copy the N+1 files, write N+1's tag and commit into
-``.ajna/template-ref``, and let this check pass at the new pin.
+THE LATEST RELEASE. A release is a ``vX.Y.Z`` tag that the template's release-tag workflow makes
+when a promotion merges to ``main``; the latest is the highest version. ``--latest fail`` refuses a
+pin that is not the latest release's commit (run it on the app's promotion PR into main: no app
+releases on an old template). ``--latest warn`` prints the same finding as a named WARNING line
+and keeps the exit code (run it on develop: a new template release never breaks every app's daily
+CI at once). An app moves from release N to N+1 by ONE PR: copy N+1's files and write N+1's
+commit into ``.ajna/template-ref``.
 
-Usage (an app's CI, from the app's root):
-    python3 template_parity.py                    # parity with the pinned release
-    python3 template_parity.py --require-latest   # ... and the pin is the latest release
-Exit 0 = in parity; 1 = drift (each line names the app and the file); 2 = cannot check.
+REPORT MODE. ``--template <path|commit>`` compares with that template checkout or commit and reads
+no pin (an app that has no pin yet; the kit's pre-flight).
+
+Usage, from the app's root:
+    python3 template_parity.py --template-dir <checkout of the pinned commit>   # parity
+    python3 template_parity.py --latest warn                # develop: parity + a lag warning
+    python3 template_parity.py --latest fail                # promotion: parity + the latest pin
+    python3 template_parity.py --template <path|commit>     # report against a given template
+Prints "template parity: <app>: OK" (exit 0), or one line per problem naming the app and the file
+(exit 1). Exit 2 = cannot check (no pin, no manifest, an unknown commit).
 """
 from __future__ import annotations
 
@@ -49,7 +55,7 @@ BLOCK_END = "# <<< ajna required <<<"
 #: The app's SDK pin in the compose: the only line of a parity file an app may change.
 BASE_IMAGE_LINE = r"^(\s*BASE_IMAGE:\s*ghcr\.io/ajnacloud-ksj/ajna-lambda-base:)py312-\S+$"
 _RELEASE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
-_PIN = re.compile(r"^(v\d+\.\d+\.\d+) ([0-9a-f]{40})$")
+_PIN = re.compile(r"^[0-9a-f]{40}$")
 
 
 class ParityError(Exception):
@@ -105,7 +111,7 @@ def check(app_dir: Path, template_dir: Path) -> list[str]:
             want = want.replace(key, value)
         if _normal(f, theirs.read_text(encoding="utf-8")) != _normal(f, want):
             problems.append(f"{name}: {f} differs from the template release")
-    if not (app_dir / HOOKS_FILE).is_file():
+    if (template_dir / HOOKS_FILE).is_file() and not (app_dir / HOOKS_FILE).is_file():
         problems.append(f"{name}: {HOOKS_FILE} is missing")
     have = {line.strip() for line in _read(app_dir / ".gitignore").splitlines()}
     for line in required_ignores((template_dir / ".gitignore").read_text(encoding="utf-8")):
@@ -118,15 +124,15 @@ def _read(path: Path) -> str:
     return path.read_text(encoding="utf-8") if path.is_file() else ""
 
 
-def read_pin(app_dir: Path) -> tuple[str, str]:
-    """(tag, commit) from the app's .ajna/template-ref."""
+def read_pin(app_dir: Path) -> str:
+    """The template commit the app pins: .ajna/template-ref is one full 40-hex commit."""
     path = app_dir / PIN_FILE
     if not path.is_file():
-        raise ParityError(f"{PIN_FILE} is missing: pin a template release (vX.Y.Z <commit>)")
-    match = _PIN.match(path.read_text(encoding="utf-8").strip())
-    if not match:
-        raise ParityError(f"{PIN_FILE} must be one line 'vX.Y.Z <40-hex commit>'")
-    return match.group(1), match.group(2)
+        raise ParityError(f"{PIN_FILE} is missing: pin the template commit (40 hex)")
+    sha = path.read_text(encoding="utf-8").strip()
+    if not _PIN.match(sha):
+        raise ParityError(f"{PIN_FILE} must be one full 40-hex template commit, got {sha[:50]!r}")
+    return sha
 
 
 def _release_tags(ls_remote: str) -> dict[str, str]:
@@ -155,54 +161,78 @@ def latest_release(ls_remote: str) -> tuple[str, str]:
     return tag, tags[tag]
 
 
-def lag_problems(name: str, pin: tuple[str, str], ls_remote: str) -> list[str]:
-    """The pin is the commit of its tag, and the tag is the latest release."""
-    tag, sha = pin
-    tags = _release_tags(ls_remote)
-    if tags.get(tag) != sha:
-        return [f"{name}: the pinned commit {sha[:12]} is not the commit of tag {tag}"]
+def lag_problems(name: str, sha: str, ls_remote: str) -> list[str]:
+    """The pinned commit is the latest release's commit: [] when it is, else one named line."""
     latest, latest_sha = latest_release(ls_remote)
-    if _version(tag) < _version(latest):
-        return [(f"{name}: pinned to template {tag} ({sha[:12]}); the latest release is "
-                 f"{latest} ({latest_sha[:12]}): move the pin and the files by one PR")]
-    return []
+    if sha == latest_sha:
+        return []
+    mine = sorted((t for t, c in _release_tags(ls_remote).items() if c == sha), key=_version)
+    if not mine:
+        return [(f"{name}: the pinned commit {sha[:12]} is not a template release; the latest "
+                 f"release is {latest} ({latest_sha[:12]})")]
+    return [(f"{name}: pinned to template {mine[-1]} ({sha[:12]}); the latest release is "
+             f"{latest} ({latest_sha[:12]}): move the pin and the files by one PR")]
 
 
 def _git(*args: str) -> str:
     return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
 
 
-def _fetch_release(pin: tuple[str, str], into: Path) -> Path:
-    tag, sha = pin
-    _git("clone", "--quiet", "--depth", "1", "--branch", tag, TEMPLATE_URL, str(into))
-    got = _git("-C", str(into), "rev-parse", "HEAD").strip()
-    if got != sha:
-        raise ParityError(f"tag {tag} points at {got[:12]}, not the pinned {sha[:12]}")
+def _ls_remote_tags() -> str:
+    return _git("ls-remote", "--tags", TEMPLATE_URL)
+
+
+def _fetch(sha: str, into: Path) -> Path:
+    """The public template at exactly ``sha`` (no credentials)."""
+    into.mkdir(parents=True)
+    _git("-C", str(into), "init", "--quiet")
+    _git("-C", str(into), "fetch", "--quiet", "--depth", "1", TEMPLATE_URL, sha)
+    _git("-C", str(into), "checkout", "--quiet", "FETCH_HEAD")
     return into
+
+
+def _template_tree(given: str | None, pin: str | None, tmp: Path) -> Path:
+    """A template checkout: a given path, a given commit, else the app's pin."""
+    if given and Path(given).is_dir():
+        return Path(given)
+    sha = given or pin
+    if not sha or not _PIN.match(sha):
+        raise ParityError(f"--template must be a checkout path or a full 40-hex commit, got {sha!r}")
+    return _fetch(sha, tmp / "template")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--app-dir", default=".", type=Path)
-    parser.add_argument("--template-dir", type=Path,
-                        help="a checkout of the pinned release (default: fetched by its tag)")
-    parser.add_argument("--require-latest", action="store_true")
+    parser.add_argument("--template", help="REPORT mode: compare with this template checkout path "
+                        "or full commit; the app's pin is not read")
+    parser.add_argument("--template-dir", help="a checkout of the PINNED commit (CI: fetched once)")
+    parser.add_argument("--latest", choices=("fail", "warn"),
+                        help="also check the pin is the latest release: fail (a promotion into "
+                             "main) or warn (develop: a named warning line, exit unchanged)")
     args = parser.parse_args(argv)
+    warnings: list[str] = []
     try:
-        pin = read_pin(args.app_dir)
+        if args.template and args.latest:
+            raise ParityError("--latest checks the app's pin; it does not mix with --template")
+        name = app_name(args.app_dir)
+        pin = None if args.template else read_pin(args.app_dir)
         with tempfile.TemporaryDirectory() as tmp:
-            template = args.template_dir or _fetch_release(pin, Path(tmp) / "template")
-            problems = check(args.app_dir, template)
-        if args.require_latest:
-            problems += lag_problems(app_name(args.app_dir), pin,
-                                     _git("ls-remote", "--tags", TEMPLATE_URL))
+            tree = _template_tree(args.template or args.template_dir, pin, Path(tmp))
+            problems = check(args.app_dir, tree)
+        if args.latest:
+            lag = lag_problems(name, pin, _ls_remote_tags())
+            (problems if args.latest == "fail" else warnings).extend(lag)
     except (ParityError, subprocess.CalledProcessError) as exc:
-        print(f"template parity: cannot check: {exc}", file=sys.stderr)
+        detail = getattr(exc, "stderr", "") or exc
+        print(f"template parity: cannot check: {detail}", file=sys.stderr)
         return 2
+    for line in warnings:
+        print(f"template parity: WARNING: {line}", file=sys.stderr)
     for problem in problems:
         print(f"template parity: {problem}", file=sys.stderr)
     if not problems:
-        print(f"template parity: OK at {pin[0]} ({pin[1][:12]})")
+        print(f"template parity: {name}: OK")
     return 1 if problems else 0
 
 

@@ -218,20 +218,22 @@ app's SDK pin. `ci/template_parity.py` checks it, and it fails naming the app an
   it; do not edit `local_dev.py`.
 - **`.gitignore`** must contain every line of the template's required block
   (`# >>> ajna required (template parity) >>>`). Add your own lines anywhere else.
-- **The pin.** `.ajna/template-ref` is one line, `vX.Y.Z <40-hex commit>`: a release of this
-  template. A release is a `vX.Y.Z` tag that `.github/workflows/release-tag.yml` creates when a
-  promotion merges to `main`. The check fetches that release (this repo is public: no
-  credentials) and refuses a tag that does not point at the pinned commit.
-- **The latest release.** `--require-latest` also refuses a pin older than the newest release.
-  An app runs it where it releases (its promotion PR into `main`), and the fleet report runs it for
-  every app. A new template release never breaks an app's daily CI at once, but no app releases on
-  an old template.
-- **Moving from release N to N+1** is one PR in the app: copy N+1's files, write N+1's tag and
-  commit into `.ajna/template-ref`, and the check passes at the new pin.
+- **The pin.** `.ajna/template-ref` is one line: the full template commit the app was born from
+  or last moved to. The seed writes it when it creates an app. The check fetches that commit (this
+  repo is public: no credentials).
+- **The latest release.** A release is a `vX.Y.Z` tag that `.github/workflows/release-tag.yml`
+  makes when a promotion merges to `main`. `--latest fail` refuses a pin that is not the latest
+  release's commit: run it on the app's promotion PR into `main`, so no app releases on an old
+  template. `--latest warn` prints the same finding as a named WARNING line and keeps the exit
+  code: run it on develop, so a new template release never breaks every app's daily CI at once.
+- **Moving from release N to N+1** is one PR in the app: copy N+1's files and write N+1's commit
+  into `.ajna/template-ref`.
+- **Report mode** (`--template <path|commit>`) compares with a given template and reads no pin.
 
 ```bash
-python3 ci/template_parity.py                    # parity with the pinned release
-python3 ci/template_parity.py --require-latest   # ... and the pin is the latest release
+python3 ci/template_parity.py --latest warn               # develop: parity + a lag warning
+python3 ci/template_parity.py --latest fail               # promotion: parity + the latest pin
+python3 ci/template_parity.py --template <path|commit>    # report against a given template
 ```
 
 ## Environment variables
