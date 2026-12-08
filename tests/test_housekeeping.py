@@ -2,8 +2,10 @@
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from ajna_cloud.data_errors import DataAccessDenied, DataUnavailable
 
 from src.handlers import housekeeping
+from tests.data_fakes import data_error
 
 NOW = datetime(2026, 11, 18, 3, 15, tzinfo=timezone.utc)
 
@@ -41,13 +43,13 @@ def test_cutoff_compares_with_the_sdk_received_at_format():
 
 
 @pytest.mark.parametrize("answer", [
-    {"success": False, "error": "AUTH_SCOPE"},
-    None,
+    data_error(DataAccessDenied, "HARD_DELETE", "app_webhook_inbox", "AUTH_SCOPE"),
+    data_error(DataUnavailable, "HARD_DELETE", "app_webhook_inbox"),
     RuntimeError("network"),
 ])
 def test_a_refused_delete_fails_the_run(answer):
     """Raised, so the scheduler reports the run failed and the next night retries it."""
-    with pytest.raises(RuntimeError):
+    with pytest.raises(RuntimeError, match=type(answer).__name__):
         housekeeping.prune_inbox(_Db(answer), now=NOW)
 
 

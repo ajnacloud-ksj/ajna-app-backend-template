@@ -41,16 +41,14 @@ def retention_cutoff(now: datetime) -> str:
 
 def prune_inbox(db: Any, now: Optional[datetime] = None) -> Dict[str, Any]:
     """Hard-delete inbox rows received before the cutoff. RAISES when the delete is refused or
-    fails, so the scheduler reports the run failed and the next run retries it."""
+    fails (the data client raises an ``ajna_cloud.data_errors`` kind), so the scheduler reports
+    the run failed and the next run retries it."""
     cutoff = retention_cutoff(now or datetime.now(timezone.utc))
     filters = [{"field": "received_at", "operator": "lt", "value": cutoff}]
     try:
         result = db.hard_delete(WEBHOOK_INBOX_TABLE, filters=filters, confirm=True)
     except Exception as exc:  # noqa: BLE001 - re-raised with the type only, never the detail
         raise RuntimeError(f"webhook inbox retention failed ({type(exc).__name__})") from None
-    if not (isinstance(result, dict) and result.get("success") is True):
-        code = (result or {}).get("error") if isinstance(result, dict) else None
-        raise RuntimeError(f"webhook inbox retention refused ({code or 'no answer'})")
     deleted = int(((result.get("data") or {}).get("deleted")) or 0)
     logger.info(f"housekeeping: pruned {deleted} webhook inbox row(s) received before {cutoff}")
     return {"table": WEBHOOK_INBOX_TABLE, "cutoff": cutoff, "deleted": deleted}

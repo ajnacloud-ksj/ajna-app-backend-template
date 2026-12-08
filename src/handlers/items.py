@@ -22,7 +22,7 @@ from typing import Any, Dict
 
 from ajna_cloud import make_crud_handlers, require
 from ajna_cloud.http import respond
-from ajna_cloud.logger import log_handler, logger
+from ajna_cloud.logger import log_handler
 from src.lib.sanitize import sanitize
 from src.config.tables import TABLE_PREFIX, ITEMS, ITEM_TABLE
 
@@ -60,31 +60,25 @@ def query_items(event: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any
     limit  = min(int(body.get('limit', 50)), 1000)
     offset = int(body.get('offset', 0))
 
-    try:
-        # Plain list reads use the SDK's default read cache. Pass use_cache=False only when
-        # the read gates a write in this request (duplicate/existence check), supplies values
-        # written onto a record, or re-reads a record this request just wrote.
-        kwargs: Dict[str, Any] = {"limit": limit}
-        if body.get('filters'):
-            kwargs['filters'] = body['filters']
-        if body.get('sort'):
-            kwargs['sort'] = body['sort']
-        if body.get('projection'):
-            kwargs['projection'] = body['projection']
-            # The SDK cache key covers table/filters/sort/limit/offset (+ caller), NOT the
-            # projection — a cached full-row result could be replayed for a projected read
-            # (or vice versa). Bypass the cache whenever the caller picks the columns.
-            kwargs['use_cache'] = False
-        if offset > 0:
-            kwargs['offset'] = offset
+    # Plain list reads use the SDK's default read cache. Pass use_cache=False only when
+    # the read gates a write in this request (duplicate/existence check), supplies values
+    # written onto a record, or re-reads a record this request just wrote.
+    kwargs: Dict[str, Any] = {"limit": limit}
+    if body.get('filters'):
+        kwargs['filters'] = body['filters']
+    if body.get('sort'):
+        kwargs['sort'] = body['sort']
+    if body.get('projection'):
+        kwargs['projection'] = body['projection']
+        # The SDK cache key covers table/filters/sort/limit/offset (+ caller), NOT the
+        # projection — a cached full-row result could be replayed for a projected read
+        # (or vice versa). Bypass the cache whenever the caller picks the columns.
+        kwargs['use_cache'] = False
+    if offset > 0:
+        kwargs['offset'] = offset
 
-        result = db.query(ITEM_TABLE, **kwargs)
-        if result and result.get('success'):
-            records = [sanitize(r) for r in result.get('data', {}).get('records', [])]
-            return respond(200, {"success": True, "data": records, "count": len(records)}, event=event)
-
-        return respond(500, {"error": "Failed to retrieve items"}, event=event)
-
-    except Exception as e:
-        logger.error(f"query_items error: {e}")
-        return respond(500, {"error": str(e)}, event=event)
+    # A refused or failed read raises its ajna_cloud.data_errors kind (SDK 7): it is not
+    # caught here, so its text never reaches the caller.
+    result = db.query(ITEM_TABLE, **kwargs)
+    records = [sanitize(r) for r in (result.get('data') or {}).get('records', [])]
+    return respond(200, {"success": True, "data": records, "count": len(records)}, event=event)

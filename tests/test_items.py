@@ -6,11 +6,14 @@ items table). The person's capabilities come from ``person_db`` (tests/conftest.
 
 import json
 import pytest
+from ajna_cloud.data_errors import DataAccessDenied
 
+from src.app import router
 from src.handlers.items import (
     query_items, create_item, get_item, update_item, delete_item,
 )
 from tests.conftest import FakeIbexDB, ctx, event, ITEM_PAYLOAD
+from tests.data_fakes import data_error
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -157,6 +160,28 @@ def test_query_items_with_projection_bypasses_the_cache():
     assert db.query_calls[-1]["projection"] == ["id", "name"]
     assert db.query_calls[-1]["use_cache"] is False
 
+
+
+class _RefusingDB(FakeIbexDB):
+    """The data service refuses the read (SDK 7: the client raises DataAccessDenied)."""
+
+    def query(self, table, **kw):
+        raise data_error(DataAccessDenied, "QUERY", table, "AUTH_SCOPE")
+
+
+def test_query_items_lets_a_data_error_raise():
+    """A refused read is not caught and answered as a 500 with the error text: it raises, and
+    the SDK Router answers it by name."""
+    with pytest.raises(DataAccessDenied):
+        query_items(event(body={"limit": 10}), ctx(_RefusingDB(), "viewer"))
+
+
+def test_query_items_data_refusal_is_answered_by_name_at_the_router():
+    """Uncaught, the refusal reaches the SDK Router, which answers 403 forbidden_data."""
+    ev = {**event(body={"limit": 10}), "resource": "/v1/items/query", "path": "/v1/items/query"}
+    resp = router.route(ev, ctx(_RefusingDB(), "viewer"))
+    assert resp["statusCode"] == 403, resp
+    assert json.loads(resp["body"])["code"] == "forbidden_data"
 
 # ── get_item ───────────────────────────────────────────────────────────────────
 
