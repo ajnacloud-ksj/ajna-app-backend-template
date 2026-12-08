@@ -33,9 +33,9 @@ KIT_STUB = ("kit_names() { KIT_NAMES_LOADED=1; KIT_INSTANCE=main; KIT_APP=acme; 
             "KIT_APP_PORT_BACKEND=8000; KIT_APP_PORT_UI=5173; PORT_BACKEND=8000; PORT_UI=5173; "
             "KIT_APP_CELL=local-1; KIT_APP_CELL_ID=local:dev:local-1; KIT_APP_CELL_N=1; "
             "KIT_APP_CELL_PROJECT=ibex-db-local; KIT_APP_CELL_CONTAINER_PREFIX=ibex-local-; "
-            "KIT_APP_CELL_PORT_API=9000; KIT_PORT_CELL1_S3=9005; "
-            "KIT_PORT_CELL1_CONSOLE=9006; KIT_PORT_RUNNER=8700; IBEX_LOCAL_URL=http://127.0.0.1:9000; "
-            "IBEX_CONTAINER_URL=http://host.docker.internal:9000; "
+            "KIT_PORT_CELL1_S3=9005; KIT_PORT_CELL1_CONSOLE=9006; KIT_PORT_RUNNER=8700; "
+            "KIT_APP_DATA_URL=https://ibexapi.kit.test; IBEX_DATA_URL=https://ibexapi.kit.test; "
+            "IBEX_DATA_HOST=ibexapi.kit.test; "
             "KIT_APP_ADMIN_KEY_IN_KIT_LOCAL=/ajna-local/ibex_admin_key; }")
 
 TOOLS = ("grep", "awk", "cut", "tr", "sed", "tail", "touch", "cat")

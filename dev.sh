@@ -79,8 +79,8 @@ resolve_ibex_paths() {
     IBEX_LAMBDA_PATH=""
   fi
   IBEX_COMPOSE_FILE="${IBEX_LAMBDA_PATH}/docker-compose.local.yml"
-  # The data service's URLs (IBEX_LOCAL_URL from the host, IBEX_CONTAINER_URL from a container)
-  # are the app's CELL's, from the kit's table (kit_names): never a fixed port.
+  # The data service's URL (IBEX_DATA_URL) is the app's CELL's TLS door, from the kit's table
+  # (kit_names): never a host port, never http.
 }
 resolve_ibex_paths
 
@@ -404,8 +404,8 @@ ibex_start() {
   fi
   # Idempotent: if the stack is already healthy, reuse it as-is. Recreating the
   # fixed-name containers (container_name in the compose) would otherwise conflict.
-  if curl -sf "$IBEX_LOCAL_URL/health" &>/dev/null; then
-    info "IbexDB local stack already running at $IBEX_LOCAL_URL (reusing)"
+  if curl -sf --cacert "$KIT_CERTS_DIR/ca-bundle.pem" "$IBEX_DATA_URL/health" &>/dev/null; then
+    info "IbexDB local stack already running at $IBEX_DATA_URL (reusing)"
     return
   fi
   # Clear any stale container of the cell (left by an interrupted run, or started outside its
@@ -450,11 +450,11 @@ ibex_start() {
   fi
   # Wait for FastAPI to be healthy
   local retries=0
-  until curl -sf "$IBEX_LOCAL_URL/health" &>/dev/null || [ $retries -ge 30 ]; do
+  until curl -sf --cacert "$KIT_CERTS_DIR/ca-bundle.pem" "$IBEX_DATA_URL/health" &>/dev/null || [ $retries -ge 30 ]; do
     sleep 2; retries=$((retries+1))
   done
-  if curl -sf "$IBEX_LOCAL_URL/health" &>/dev/null; then
-    info "IbexDB local stack ready at $IBEX_LOCAL_URL"
+  if curl -sf --cacert "$KIT_CERTS_DIR/ca-bundle.pem" "$IBEX_DATA_URL/health" &>/dev/null; then
+    info "IbexDB local stack ready at $IBEX_DATA_URL"
   else
     error "IbexDB local stack did not become healthy — see: docker logs ${KIT_APP_CELL_CONTAINER_PREFIX}fastapi"
     exit 1
@@ -478,8 +478,8 @@ ibex_stop() {
     || { error "Could not remove the local IbexDB containers: $(echo $ids)"; return 1; }
 }
 
-# Point the backend at the app's cell by overriding IBEX_API_URL in .env. The backend runs inside
-# Docker, so it reaches the cell through the host on the cell's API port (the kit before #309).
+# Point the backend at the app's cell by overriding IBEX_API_URL in .env: the cell's TLS door
+# (KIT_APP_DATA_URL), which the backend reaches through the kit proxy on its own network.
 # Set a single .env key to a value, creating the line if absent. Marks IBEX_ENV_CHANGED=1
 # only when the value actually changed — so callers can force a backend recreate (Docker
 # Compose does NOT recreate a running container when env_file *contents* change, so a stale
@@ -510,12 +510,52 @@ kit_cell_pre309() {
   esac
 }
 
+# ── No http:// platform URL in a kit app's env (KIT_PLATFORM_URL_NOT_HTTPS) ───────────────────
+# A kit app reaches the platform as in the cloud: through the kit's TLS doors, trusting the kit CA.
+kit_platform_url_check() {
+  # `kit_platform_url_check NAME VALUE` checks one URL; with no arguments it checks every platform
+  # URL the app's container gets: .env and the kit's runtime.env (IBEX_API_URL, IBEX_SCHEDULER_URL,
+  # COCKPIT_API_URL and every URL-valued COCKPIT_SSO_*). Anything but https (any case), or the
+  # Docker host's name host.docker.internal, is refused by name. The one deliberate exception is
+  # dev.sh's own LOCAL_RUNNER_URL: the deploy runner on host loopback; no cloud URL shape to match
+  # (it is never in an app's env).
+  if [ "$#" -eq 2 ]; then
+    local name="$1" value="$2" lower
+    lower="$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')"
+    case "$lower" in
+      https://host.docker.internal|https://host.docker.internal[:/]*)
+        error "KIT_PLATFORM_URL_NOT_HTTPS: $name names host.docker.internal: a kit app reaches the platform through the kit's TLS door (https://<host>.<zone>), never the Docker host: refused"; return 1 ;;
+      https://?*) return 0 ;;
+      *) error "KIT_PLATFORM_URL_NOT_HTTPS: $name is not an https URL: a kit app reaches the platform through the kit's TLS door, trusting the kit CA: refused"; return 1 ;;
+    esac
+  fi
+  local runtime file line name value rc=0
+  runtime="$KIT_KEYS_DIR/kit/$(kit_app)/runtime.env"
+  for file in "$BACKEND_ENV" "$runtime"; do
+    [ -f "$file" ] || continue
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line#"${line%%[![:space:]]*}"}"; line="${line#export }"
+      name="${line%%=*}"; value="${line#*=}"; value="${value%\"}"; value="${value#\"}"
+      case "$name" in
+        IBEX_API_URL|IBEX_SCHEDULER_URL|COCKPIT_API_URL) ;;
+        COCKPIT_SSO_*) case "$(printf '%s' "$value" | tr '[:upper:]' '[:lower:]')" in
+                         *://*) ;;
+                         *) continue ;;
+                       esac ;;
+        *) continue ;;
+      esac
+      kit_platform_url_check "$name" "$value" || rc=1
+    done < "$file"
+  done
+  return "$rc"
+}
+
 # The names every kit flow needs, from the kit's table: all of them, or a refusal by name.
 # KIT_DOOR_ZONE and KIT_CERTS_DIR are the LIVE kit's: the zone its doors are served in and the
 # folder of its public CA (ca-bundle.pem). Before #309 they are the kit's base zone and its
 # ~/.ajna/local/certs, not KIT_ZONE / KIT_STATE_DIR (13f: the UI refused its door and every
 # sign-in failed TLS to cockpit.<zone>).
-KIT_NAMES_NEEDED="KIT_APP KIT_ZONE KIT_DOOR_ZONE KIT_CERTS_DIR KIT_STATE_DIR KIT_KEYS_DIR KIT_APP_PROJECT KIT_APP_PORT_BACKEND KIT_APP_PORT_UI KIT_APP_CELL KIT_APP_CELL_ID KIT_APP_CELL_PORT_API KIT_APP_DATA_URL_HOST KIT_APP_ADMIN_KEY_FILE"
+KIT_NAMES_NEEDED="KIT_APP KIT_ZONE KIT_DOOR_ZONE KIT_CERTS_DIR KIT_STATE_DIR KIT_KEYS_DIR KIT_APP_PROJECT KIT_APP_PORT_BACKEND KIT_APP_PORT_UI KIT_APP_CELL KIT_APP_CELL_ID KIT_APP_DATA_URL KIT_APP_ADMIN_KEY_FILE"
 kit_names() {
   require_ibex_base || return 1
   [ -n "${KIT_INSTANCE:-}" ] || { error "KIT_INSTANCE_MISSING: set KIT_INSTANCE to the kit instance (main, kit2): every kit name comes from it, and it has no default"; return 1; }
@@ -542,11 +582,13 @@ kit_names() {
   [ "$(dirname "$KIT_APP_ADMIN_KEY_FILE")" = "$KIT_KEYS_DIR" ] \
     || { error "KIT_APP_ADMIN_KEY_FILE=$KIT_APP_ADMIN_KEY_FILE is not directly in KIT_KEYS_DIR=$KIT_KEYS_DIR (the folder kit_local mounts): refused"; return 1; }
   KIT_APP_ADMIN_KEY_IN_KIT_LOCAL="/ajna-local/$(basename "$KIT_APP_ADMIN_KEY_FILE")"
-  IBEX_LOCAL_URL="$KIT_APP_DATA_URL_HOST"
-  # The kit before #309 (13e's): an app container reaches its cell through the host, on the cell's
-  # API port. KIT_APP_DATA_URL_CONTAINER (the #309 cell network) is NOT used yet: the #309
-  # cut-over PR switches to it, with the cell start below.
-  IBEX_CONTAINER_URL="http://host.docker.internal:$KIT_APP_CELL_PORT_API"
+  # The app's cell through the kit's TLS door, as in the cloud (https://ibexapi[-<region>].<door
+  # zone>, bricks #338), trusting the kit CA (KIT_CERTS_DIR): from the host (the health checks), from
+  # the app's containers (the proxy's aliases on the app's network) and from kit_local (the kit's
+  # TLS front on the host's 443). Only https: anything else is refused by name.
+  kit_platform_url_check KIT_APP_DATA_URL "$KIT_APP_DATA_URL" || return 1
+  IBEX_DATA_URL="$KIT_APP_DATA_URL"
+  IBEX_DATA_HOST="${IBEX_DATA_URL#https://}"; IBEX_DATA_HOST="${IBEX_DATA_HOST%%/*}"; IBEX_DATA_HOST="${IBEX_DATA_HOST%%:*}"
   PORT_BACKEND="$KIT_APP_PORT_BACKEND"
   PORT_UI="$KIT_APP_PORT_UI"
   KIT_NAMES_LOADED=1
@@ -578,9 +620,14 @@ kit_local() {
   img="$(awk '/BASE_IMAGE:[[:space:]]*ghcr\.io/{print $2; exit}' "$COMPOSE_FILE" 2>/dev/null)"
   [ -n "$img" ] || { error "No BASE_IMAGE in $COMPOSE_FILE"; return 1; }
   mkdir -p "$KIT_KEYS_DIR" && chmod 700 "$KIT_KEYS_DIR"
+  # The data cell's TLS door (kit_names): this one-shot runs before the app's network exists, so
+  # it reaches the door on the kit's TLS front published on the host's 443 (bricks compose: the
+  # proxy's ports 443:443), by the door's own name (SNI = the kit certificate), trusting the kit CA.
   docker run --rm --entrypoint python \
     -e PYTHONPATH=/ajna-cloud-sdk -e PYTHONDONTWRITEBYTECODE=1 \
-    -v "$AJNA_SDK_PATH":/ajna-cloud-sdk:ro -v "$KIT_KEYS_DIR":/ajna-local \
+    -e REQUESTS_CA_BUNDLE=/certs/ca-bundle.pem -e SSL_CERT_FILE=/certs/ca-bundle.pem \
+    --add-host "$IBEX_DATA_HOST:host-gateway" \
+    -v "$AJNA_SDK_PATH":/ajna-cloud-sdk:ro -v "$KIT_KEYS_DIR":/ajna-local -v "$KIT_CERTS_DIR":/certs:ro \
     "$img" -m ajna_cloud.kit_local --dir /ajna-local "$@"
 }
 
@@ -617,7 +664,7 @@ kit_setup() {
   # (app_install), as in the cloud: dev.sh never installs, so the cockpit stays the one installer.
   info "Kit tokens: registering $app's runtime and deploy identities in $KIT_APP_CELL_ID (the cockpit installs the app) ..."
   kit_local identities --app "$app" --cell "$KIT_APP_CELL_ID" \
-      --admin-key-file "$KIT_APP_ADMIN_KEY_IN_KIT_LOCAL" --api-url "$IBEX_CONTAINER_URL" \
+      --admin-key-file "$KIT_APP_ADMIN_KEY_IN_KIT_LOCAL" --api-url "$IBEX_DATA_URL" \
     || { error "kit_local identities failed (is the app's cell $KIT_APP_CELL_ID running with its admin key?)"; return 1; }
   # Write only when every line passed (kit_env_lines), so a refused run leaves .env as it was.
   local lines
@@ -881,8 +928,8 @@ _unset_env_kv() {
 
 ibex_inject_env() {
   if ! ibex_available; then return; fi
-  _set_env_kv IBEX_API_URL "$IBEX_CONTAINER_URL"
-  info "IBEX_API_URL → $IBEX_CONTAINER_URL (the app's cell $KIT_APP_CELL_ID, through the host)"
+  _set_env_kv IBEX_API_URL "$IBEX_DATA_URL"
+  info "IBEX_API_URL → $IBEX_DATA_URL (the app's cell $KIT_APP_CELL_ID, through the kit's TLS door)"
   # No key: the SDK is token only (docs/LOCAL_DEV_TOKENS.md). Drop one an older dev.sh wrote.
   _unset_env_kv IBEX_API_KEY
 }
@@ -893,7 +940,7 @@ ibex_inject_env() {
 ibex_restore_env() {
   local remote_url
   remote_url=$(_env_val IBEX_API_URL "$BACKEND_ENV_EXAMPLE")
-  if [ -n "$remote_url" ] && grep -q "^IBEX_API_URL=$IBEX_CONTAINER_URL" "$BACKEND_ENV" 2>/dev/null; then
+  if [ -n "$remote_url" ] && grep -q "^IBEX_API_URL=$IBEX_DATA_URL" "$BACKEND_ENV" 2>/dev/null; then
     _set_env_kv IBEX_API_URL "$remote_url"
     info "IBEX_API_URL restored to remote: $remote_url"
   fi
@@ -944,10 +991,10 @@ dc() {
   # and the container keeps the public roots (an empty, named folder); `files` (the kit's
   # default) = the platform kit's OWN CA, which is not delivered to this machine yet: refused by
   # name (template follow-up issue), since an empty mount would fail every sign-in's TLS.
-  local certs="$KIT_CERTS_DIR"
+  local certs="$KIT_CERTS_DIR" kit_ca=kit
   if [ "${PLATFORM_MODE:-0}" = "1" ]; then
     case "${AJNA_PLATFORM_TLS:-}" in
-      acme) certs="$SCRIPT_DIR/.local/remote-platform-public-tls"; mkdir -p "$certs" ;;
+      acme) certs="$SCRIPT_DIR/.local/remote-platform-public-tls"; mkdir -p "$certs"; kit_ca=public-roots ;;
       files) error "REMOTE_PLATFORM_CA_NOT_DELIVERED: the remote platform serves its kit's own CA (AJNA_PLATFORM_TLS=files), which dev.sh cannot deliver to this machine yet: refused"; return 1 ;;
       "") error "AJNA_PLATFORM_TLS_MISSING: set AJNA_PLATFORM_TLS to the remote platform kit's AJNA_PROXY_TLS (acme or files): it has no default; refused"; return 1 ;;
       *) error "AJNA_PLATFORM_TLS=${AJNA_PLATFORM_TLS}: must be acme or files; refused"; return 1 ;;
@@ -981,6 +1028,7 @@ dc() {
   AJNA_KIT_RUNTIME_KEY="$runtime_key" \
   AJNA_KIT_DEPLOY_KEY="$deploy_key" \
   AJNA_LOCAL_CERTS="$certs" \
+  AJNA_KIT_CA="$kit_ca" \
   AJNA_SDK_PATH="$AJNA_SDK_PATH" \
   AJNA_SDK_VERSION="$(local_pkg_version "$AJNA_SDK_PATH")" \
   AJNA_BRICKS_PATH="$AJNA_BRICKS_PATH" \
@@ -1162,6 +1210,7 @@ cmd_start() {
       kit_runtime_env   # the kit's runtime env file (the scheduler's dispatch token) is there
       kit_record_settings_check   # APP_PREFIX, AJNA_DATA_AREA from the cockpit record (runtime.env)
       local_login_env_check   # no login/user-admin brick settings in .env (the kit gives them)
+      kit_platform_url_check || exit 1   # no http:// platform URL in the app's env
       BACKEND_FP="$(backend_runtime_fingerprint)"   # what the backend runs against (see there)
     else
       info "IBEX_MODE=remote — using remote IbexDB from .env"
@@ -1214,7 +1263,7 @@ cmd_start() {
     echo "  The platform's door for this app needs this machine as its upstream:"
     echo "    backend $AJNA_BIND_ADDR:$PORT_BACKEND   ui $AJNA_BIND_ADDR:$PORT_UI"
   elif ibex_available; then
-    echo "  IbexDB   →  $IBEX_LOCAL_URL  (local — zero latency)"
+    echo "  IbexDB   →  $IBEX_DATA_URL  (the app's cell, through the kit's TLS door)"
     local s3="KIT_PORT_CELL${KIT_APP_CELL_N}_S3" console="KIT_PORT_CELL${KIT_APP_CELL_N}_CONSOLE"
     echo "  MinIO    →  http://localhost:${!s3:?kit_instance.py sets $s3}  (console: http://localhost:${!console:?kit_instance.py sets $console})"
   fi
@@ -1295,7 +1344,7 @@ cmd_status() {
     echo ""
     info "The app's data cell ($KIT_APP_CELL_ID):"
     dc_ibex ps
-    echo "  IbexDB FastAPI  →  $IBEX_LOCAL_URL"
+    echo "  IbexDB FastAPI  →  $IBEX_DATA_URL"
     echo "  MinIO API       →  http://localhost:${!s3:?kit_instance.py sets $s3}"
     echo "  MinIO Console   →  http://localhost:${!console:?kit_instance.py sets $console}"
   fi

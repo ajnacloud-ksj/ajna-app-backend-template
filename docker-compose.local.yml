@@ -59,6 +59,8 @@ services:
       # the instance metadata service or a ~/.aws profile.
       AWS_EC2_METADATA_DISABLED: "true"
       AJNA_KIT_ROLE: runtime
+      # The CA the app trusts for the platform's TLS doors (local_start.sh): kit or public-roots.
+      AJNA_KIT_CA: ${AJNA_KIT_CA:?dev.sh sets AJNA_KIT_CA}
       # The app's data cell, from the kit's table (kit_instance.py): its one source.
       IBEX_CELL_ID: ${KIT_APP_CELL_ID:?dev.sh sets KIT_APP_CELL_ID}
       AJNA_KIT_KEY_FILE: /ajna-kit/runtime.pem
@@ -122,6 +124,8 @@ services:
       AJNA_BRICKS_VERSION: ${AJNA_BRICKS_VERSION:-0.0.0+local}
       AWS_EC2_METADATA_DISABLED: "true"
       AJNA_KIT_ROLE: deploy
+      # The CA the app trusts for the platform's TLS doors (local_start.sh): kit or public-roots.
+      AJNA_KIT_CA: ${AJNA_KIT_CA:?dev.sh sets AJNA_KIT_CA}
       IBEX_CELL_ID: ${KIT_APP_CELL_ID:?dev.sh sets KIT_APP_CELL_ID}
       AJNA_KIT_KEY_FILE: /ajna-kit/deploy.pem
     volumes:

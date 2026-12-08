@@ -5,7 +5,11 @@ names of the app's kit instance: the compose project, the ports, the app's data 
 kit's runner record, ``data_region``: Taksha's is local-2) and that cell's URLs, the key folder
 and the cell's admin-key file. dev.sh reads only those. Nothing has a default: KIT_INSTANCE,
 IBEX_BASE and the script are required, and a missing setting is refused by name (no fallback to
-cell 1, the old host.docker.internal:9000, .dev_ports or a probed free port).
+cell 1, a host port, .dev_ports or a probed free port).
+
+The app reaches its data cell through the kit's TLS door, as in the cloud: KIT_APP_DATA_URL
+(https://ibexapi[-local-2].<door zone>), trusting the kit CA (KIT_CERTS_DIR). No platform URL in a
+kit app's env may be http:// or name host.docker.internal (KIT_PLATFORM_URL_NOT_HTTPS).
 
 The real dev.sh functions are extracted and run in bash with a fake kit_instance.py and a fake
 kit_local (adapted from takshaai-da's draft), as tests/test_dev_sh_local.py does.
@@ -39,13 +43,14 @@ TAKSHA = {
     "KIT_APP": "takshaai", "KIT_APP_PROJECT": "takshaai-main", "KIT_APP_NETWORK": "takshaai-main_default",
     "KIT_APP_CONTAINER_PREFIX": "takshaai-main-", "KIT_APP_PORT_BACKEND": "8802",
     "KIT_APP_PORT_UI": "8803", "KIT_APP_CELL": "local-2", "KIT_APP_CELL_ID": "local:dev:local-2",
-    "KIT_APP_CELL_PORT_API": "9100", "KIT_APP_DATA_URL": "https://ibexapi-local-2.main.kit.test",
+    # bricks #338: the data URL is the LIVE door, in the door zone (KIT_DOOR_ZONE).
+    "KIT_APP_CELL_PORT_API": "9100", "KIT_APP_DATA_URL": "https://ibexapi-local-2.kit.test",
     "KIT_APP_DATA_URL_HOST": "http://127.0.0.1:9100",
     "KIT_APP_DATA_URL_CONTAINER": "http://ibex-main-local-2-fastapi:8000",
 }
 #: Every name dev.sh needs: each one missing is refused by name.
 NEEDED = ("KIT_APP_PROJECT", "KIT_APP_PORT_BACKEND", "KIT_APP_PORT_UI", "KIT_APP_CELL_ID",
-          "KIT_APP_CELL", "KIT_APP_CELL_PORT_API", "KIT_APP_DATA_URL_HOST", "KIT_KEYS_DIR",
+          "KIT_APP_CELL", "KIT_APP_DATA_URL", "KIT_KEYS_DIR",
           "KIT_APP_ADMIN_KEY_FILE", "KIT_ZONE", "KIT_DOOR_ZONE", "KIT_CERTS_DIR")
 
 
@@ -90,7 +95,7 @@ def _values(tmp_path: Path, **change) -> dict:
     return {k: x for k, x in v.items() if x is not None}
 
 
-FUNCS = ("require_ibex_base", "kit_cell_pre309", "ui_local_url", "dc_ibex", "_env_val", "_set_env_kv", "_unset_env_kv", "kit_app", "kit_names", "kit_local",
+FUNCS = ("require_ibex_base", "kit_cell_pre309", "kit_platform_url_check", "ui_local_url", "dc_ibex", "_env_val", "_set_env_kv", "_unset_env_kv", "kit_app", "kit_names", "kit_local",
          "kit_admin_key", "kit_env_lines", "kit_setup", "kit_refuse_legacy")
 
 
@@ -139,15 +144,15 @@ def _run(tmp_path: Path, body: str, values: dict | None = None, *, rc: int = 0, 
 
 @needs_bash
 def test_the_cell_its_urls_and_the_ports_come_from_the_kit(tmp_path):
-    shown = ("LOCAL=$IBEX_LOCAL_URL", "CONTAINER=$IBEX_CONTAINER_URL", "PORTS=$PORT_BACKEND/$PORT_UI",
+    shown = ("DATA=$IBEX_DATA_URL", "HOST=$IBEX_DATA_HOST", "PORTS=$PORT_BACKEND/$PORT_UI",
              "CELLPROJ=$KIT_APP_CELL_PROJECT", "CELLPREFIX=$KIT_APP_CELL_CONTAINER_PREFIX",
              "CELLN=$KIT_APP_CELL_N", "KEY=$KIT_APP_ADMIN_KEY_IN_KIT_LOCAL")
     body = "kit_names\n" + "\n".join(f'echo "{line}"' for line in shown)
     out, _, ki_args, _ = _run(tmp_path, body)
     assert out.returncode == 0, out.stderr
-    # The kit before #309 (13e's): the container reaches its cell through the host, on the cell's
-    # API port; the cell runs under ibex-db-lambda #591's names for local-2.
-    for want in ("LOCAL=http://127.0.0.1:9100", "CONTAINER=http://host.docker.internal:9100",
+    # The app's cell through the kit's TLS door (the cloud's shape); the cell still runs under
+    # ibex-db-lambda #591's names for local-2 (the kit before #309).
+    for want in ("DATA=https://ibexapi-local-2.kit.test", "HOST=ibexapi-local-2.kit.test",
                  "PORTS=8802/8803", "CELLPROJ=ibex-db-local-2", "CELLPREFIX=ibex-local-2-", "CELLN=2",
                  "KEY=/ajna-local/ibex_admin_key.local-2"):
         assert want in out.stdout, (want, out.stdout)
@@ -178,11 +183,29 @@ def test_a_missing_kit_instance_script_is_refused_by_name(tmp_path):
 @needs_bash
 @pytest.mark.parametrize("missing", NEEDED)
 def test_a_missing_kit_setting_is_refused_by_name(tmp_path, missing):
-    out, _, _, _ = _run(tmp_path, 'kit_names; echo "CONTAINER=$IBEX_CONTAINER_URL"',
+    out, _, _, _ = _run(tmp_path, 'kit_names; echo "DATA=$IBEX_DATA_URL"',
                         values=_values(tmp_path, **{missing: None}))
     assert out.returncode != 0
     assert missing in out.stderr, out.stderr
-    assert "CONTAINER=" not in out.stdout          # no URL at all, so no fallback to cell 1
+    assert "DATA=" not in out.stdout               # no URL at all, so no fallback to cell 1
+
+
+@needs_bash
+@pytest.mark.parametrize("url", ["http://ibexapi-local-2.kit.test", "http://127.0.0.1:9100",
+                                 "https://host.docker.internal:9100"])
+def test_a_data_url_that_is_not_the_tls_door_is_refused(tmp_path, url):
+    out, _, _, _ = _run(tmp_path, 'kit_names; echo "DATA=$IBEX_DATA_URL"',
+                        values=_values(tmp_path, KIT_APP_DATA_URL=url))
+    assert out.returncode != 0 and "KIT_PLATFORM_URL_NOT_HTTPS" in out.stderr, out.stderr
+    assert "KIT_APP_DATA_URL" in out.stderr and "DATA=" not in out.stdout
+
+
+@needs_bash
+def test_the_old_host_names_are_not_needed(tmp_path):
+    """bricks still prints KIT_APP_DATA_URL_HOST / KIT_APP_CELL_PORT_API; dev.sh needs neither."""
+    out, _, _, _ = _run(tmp_path, 'kit_names; echo "DATA=$IBEX_DATA_URL"', values=_values(
+        tmp_path, KIT_APP_DATA_URL_HOST=None, KIT_APP_CELL_PORT_API=None))
+    assert out.returncode == 0 and "DATA=https://ibexapi-local-2.kit.test" in out.stdout, out.stderr
 
 
 @needs_bash
@@ -208,7 +231,7 @@ def test_kit_local_mounts_the_kit_keys_folder(tmp_path):
     keys = tmp_path / "keys"
     assert f"-v {keys}:/ajna-local" in log, log
     assert "--dir /ajna-local" in log, log
-    assert "--network" not in log, log          # the kit before #309: the cell is reached via the host
+    assert "--network" not in log, log          # the door is reached on the host's TLS front
 
 
 @needs_bash
@@ -239,11 +262,26 @@ def test_identities_and_env_name_the_apps_cell(tmp_path):
     out, log, _, env = _run(tmp_path, "kit_names; kit_setup")
     assert out.returncode == 0, out.stderr
     assert ("identities --app takshaai --cell local:dev:local-2 --admin-key-file "
-            "/ajna-local/ibex_admin_key.local-2 --api-url http://host.docker.internal:9100") in log, log
+            "/ajna-local/ibex_admin_key.local-2 --api-url https://ibexapi-local-2.kit.test") in log, log
     assert "env --app takshaai --cell local:dev:local-2" in log, log
     # The cell id comes from the kit's table (compose sets it); .env holds no second copy.
     assert "IBEX_CELL_ID" not in env, env
     assert "AJNA_WORKLOAD_PROOF=kit" in env
+
+
+@needs_bash
+def test_kit_local_reaches_the_door_on_the_hosts_tls_front_and_trusts_the_kit_ca(tmp_path):
+    """The one-shot kit_local runs before the app's network exists, so it reaches the door through
+    the kit's TLS front published on the host (bricks compose: proxy ports 443:443), by its own
+    name (SNI matches the kit certificate), trusting the kit CA. No http, no host port."""
+    out, log, _, _ = _run(tmp_path, "kit_names; kit_setup")
+    assert out.returncode == 0, out.stderr
+    run = next(line for line in log.splitlines() if " identities " in line)
+    certs = tmp_path / "kit-certs"
+    assert "--add-host ibexapi-local-2.kit.test:host-gateway" in run, run
+    assert f"-v {certs}:/certs:ro" in run, run
+    assert "-e REQUESTS_CA_BUNDLE=/certs/ca-bundle.pem" in run and "-e SSL_CERT_FILE=/certs/ca-bundle.pem" in run, run
+    assert "http://" not in run and "host.docker.internal" not in run, run
 
 
 @needs_bash
@@ -331,7 +369,86 @@ def test_no_fixed_kit_name_is_left_in_dev_sh():
     rest = text.replace(_function("kit_cell_pre309"), "")
     for name in ("ibex-local-", "ibex-db-local"):
         assert name not in rest, name
-    assert re.findall(r"host\.docker\.internal[^\s\"]*", text) == ["host.docker.internal:$KIT_APP_CELL_PORT_API"]
+    # host.docker.internal is named ONLY by the guard that refuses it.
+    rest = text.replace(_function("kit_platform_url_check"), "")
+    assert "host.docker.internal" not in rest
+    for gone in ("KIT_APP_DATA_URL_HOST", "KIT_APP_CELL_PORT_API", "IBEX_LOCAL_URL", "IBEX_CONTAINER_URL"):
+        assert gone not in text, gone
+
+
+def test_the_cells_health_is_checked_through_the_door_with_the_kit_ca():
+    fn = _function("ibex_start")
+    checks = re.findall(r"curl [^\n]*/health", fn)
+    assert checks, fn
+    for c in checks:
+        assert '--cacert "$KIT_CERTS_DIR/ca-bundle.pem"' in c and '"$IBEX_DATA_URL/health' in c, c
+
+
+# --- the guard: no kit app env holds an http:// platform URL --------------------------------
+
+def _guard(tmp_path: Path, env_lines: str, runtime_lines: str):
+    keys = tmp_path / "keys"
+    (keys / "kit" / "takshaai").mkdir(parents=True, exist_ok=True)
+    (keys / "kit" / "takshaai" / "runtime.env").write_text(runtime_lines, encoding="utf-8")
+    env_file = tmp_path / ".env"
+    env_file.write_text("APP_NAME=takshaai\n" + env_lines, encoding="utf-8")
+    lines = ["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }', f'BACKEND_ENV="{env_file}"',
+             f'KIT_KEYS_DIR="{keys}"', _function("_env_val"), _function("kit_app"),
+             _function("kit_platform_url_check"), "kit_platform_url_check && echo OK"]
+    return subprocess.run([BASH, "-c", "\n".join(lines)], capture_output=True, text=True,
+                          timeout=30, env={"PATH": "/usr/bin:/bin"}, check=False)
+
+
+GOOD_RUNTIME = ("IBEX_SCHEDULER_URL=https://scheduler.kit.test\n"
+                "COCKPIT_SSO_JWKS_URL=https://cockpit.kit.test/v1/portal/handoff/jwks\n"
+                "COCKPIT_SSO_AUDIENCE=takshaai\n")
+
+
+@needs_bash
+def test_the_guard_passes_https_platform_urls(tmp_path):
+    out = _guard(tmp_path, "IBEX_API_URL=https://ibexapi-local-2.kit.test\n", GOOD_RUNTIME)
+    assert out.returncode == 0 and "OK" in out.stdout, out.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("where,line", [
+    ("env", "IBEX_API_URL=http://host.docker.internal:9000"),
+    ("env", "IBEX_API_URL=https://host.docker.internal:9000"),
+    ("env", "COCKPIT_API_URL=http://cockpit.kit.test"),
+    ("runtime", "IBEX_SCHEDULER_URL=http://scheduler.kit.test"),
+    ("runtime", "COCKPIT_SSO_JWKS_URL=http://cockpit.kit.test/jwks"),
+    ("runtime", "COCKPIT_SSO_ISSUER=HTTP://cockpit.kit.test"),
+])
+def test_the_guard_refuses_a_plain_or_host_platform_url_by_name(tmp_path, where, line):
+    env = "IBEX_API_URL=https://ibexapi-local-2.kit.test\n"
+    runtime = GOOD_RUNTIME
+    if where == "env":
+        env = line + "\n"
+    else:
+        runtime = runtime + line + "\n"
+    out = _guard(tmp_path, env, runtime)
+    name = line.split("=", 1)[0]
+    assert out.returncode != 0 and "KIT_PLATFORM_URL_NOT_HTTPS" in out.stderr and name in out.stderr, out.stderr
+    assert line.split("=", 1)[1] not in out.stdout
+
+
+@needs_bash
+def test_a_non_url_cockpit_sso_value_is_not_a_url(tmp_path):
+    out = _guard(tmp_path, "IBEX_API_URL=https://ibexapi-local-2.kit.test\n",
+                 GOOD_RUNTIME + "COCKPIT_SSO_LEEWAY=30\n")
+    assert out.returncode == 0, out.stderr
+
+
+def test_the_start_runs_the_guard_before_compose():
+    start = _text()
+    i_guard = start.find("kit_platform_url_check || exit 1")
+    assert i_guard != -1
+    assert i_guard < start.find('dc up -d --build $recreate "$svc"')
+
+
+def test_the_runner_url_is_the_one_named_exception():
+    fn = _function("kit_platform_url_check")
+    assert "LOCAL_RUNNER_URL" in fn and "the deploy runner on host loopback; no cloud URL shape to match" in fn
 
 
 def test_the_compose_takes_its_ports_and_zone_from_the_kit():
@@ -431,3 +548,64 @@ def test_remote_platform_mode_picks_its_ca_by_the_platforms_declared_tls(tmp_pat
     else:
         assert out.returncode != 0 and want in out.stderr, out.stderr
         assert "CERTS=" not in out.stdout                  # compose never ran
+
+
+# --- the container's CA: required on a kit, refused by name when missing -----------------------
+
+LOCAL_START = ROOT / "local_start.sh"
+SH = shutil.which("sh") or ""
+
+
+def _ca_block(certs: Path) -> str:
+    text = LOCAL_START.read_text(encoding="utf-8")
+    match = re.search(r"^# >>> kit CA >>>\n.*?^# <<< kit CA <<<\n", text, re.MULTILINE | re.DOTALL)
+    assert match, "local_start.sh has no kit CA block"
+    return match.group(0).replace("/certs/", f"{certs}/")
+
+
+def _ca(tmp_path: Path, mode: str | None, bundle: str | None):
+    certs = tmp_path / "certs"
+    certs.mkdir(exist_ok=True)
+    if bundle is not None:
+        (certs / "ca-bundle.pem").write_text(bundle, encoding="utf-8")
+    env = {"PATH": "/usr/bin:/bin"}
+    if mode is not None:
+        env["AJNA_KIT_CA"] = mode
+    script = "set -eu\n" + _ca_block(certs) + 'echo "REQ=${REQUESTS_CA_BUNDLE:-}"; echo "SSL=${SSL_CERT_FILE:-}"\n'
+    return subprocess.run([SH, "-c", script], capture_output=True, text=True, env=env, timeout=30,
+                          check=False), certs
+
+
+@pytest.mark.skipif(not SH, reason="needs sh")
+def test_a_kit_container_trusts_the_kit_ca(tmp_path):
+    out, certs = _ca(tmp_path, "kit", "-----BEGIN CERTIFICATE-----\n")
+    assert out.returncode == 0, out.stderr
+    assert f"REQ={certs}/ca-bundle.pem" in out.stdout and f"SSL={certs}/ca-bundle.pem" in out.stdout
+
+
+@pytest.mark.skipif(not SH, reason="needs sh")
+@pytest.mark.parametrize("bundle", [None, ""])
+def test_a_kit_container_without_the_kit_ca_is_refused_by_name(tmp_path, bundle):
+    out, _ = _ca(tmp_path, "kit", bundle)
+    assert out.returncode != 0 and "KIT_CA_BUNDLE_MISSING" in out.stderr, out.stderr
+    assert "REQ=" not in out.stdout
+
+
+@pytest.mark.skipif(not SH, reason="needs sh")
+def test_a_remote_acme_platform_keeps_the_public_roots(tmp_path):
+    out, _ = _ca(tmp_path, "public-roots", None)
+    assert out.returncode == 0 and "REQ=\n" in out.stdout, out.stderr
+
+
+@pytest.mark.skipif(not SH, reason="needs sh")
+@pytest.mark.parametrize("mode", [None, "", "maybe"])
+def test_an_unknown_ca_mode_is_refused(tmp_path, mode):
+    out, _ = _ca(tmp_path, mode, "x")
+    assert out.returncode != 0 and "AJNA_KIT_CA" in out.stderr, out.stderr
+
+
+def test_compose_and_dev_sh_name_the_ca_mode():
+    compose = (ROOT / "docker-compose.local.yml").read_text(encoding="utf-8")
+    assert compose.count("AJNA_KIT_CA: ${AJNA_KIT_CA:?dev.sh sets AJNA_KIT_CA}") == 2   # backend + deploy
+    dc = _function("dc")
+    assert 'AJNA_KIT_CA="$kit_ca"' in dc and "kit_ca=public-roots" in dc and "kit_ca=kit" in dc
