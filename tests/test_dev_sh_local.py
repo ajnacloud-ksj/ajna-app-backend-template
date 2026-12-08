@@ -25,6 +25,7 @@ BASH = shutil.which("bash") or ""
 #: The kit's names for a cell-1 app "acme" in instance "main", as kit_instance.py prints them
 #: (bricks #319): the one stub every dev.sh harness loads instead of the real kit_names.
 KIT_STUB = ("kit_names() { KIT_NAMES_LOADED=1; KIT_INSTANCE=main; KIT_APP=acme; KIT_ZONE=main.kit.test; "
+            "KIT_DOOR_ZONE=kit.test; KIT_CERTS_DIR=${KIT_CERTS_DIR:-/nonexistent-kit-certs}; "
             "KIT_STATE_DIR=${KIT_STATE_DIR:-/nonexistent-kit-state}; KIT_APP_PROJECT=acme-main; "
             "KIT_APP_PORT_BACKEND=8000; KIT_APP_PORT_UI=5173; PORT_BACKEND=8000; PORT_UI=5173; "
             "KIT_APP_CELL=local-1; KIT_APP_CELL_ID=local:dev:local-1; KIT_APP_CELL_N=1; "
@@ -253,8 +254,10 @@ def test_dc_mounts_one_key_file_per_service_or_an_empty_placeholder(tmp_path, ha
         for role in ("runtime", "deploy"):
             (app_dir / f"{role}.pem").write_text("k", encoding="utf-8")
     (tmp_path / ".local").mkdir()
+    certs = _kit_certs(tmp_path)
     script = "\n".join([
         "set -euo pipefail",
+        f'KIT_CERTS_DIR="{certs}"',
         f'SCRIPT_DIR="{tmp_path}"; KIT_KEYS_DIR="{local}"; PROJECT_NAME=acme; PLUGINS_DIR=/nope; COMPOSE_FILE=c.yml; UI_DIR=/nope; AJNA_SDK_PATH=/s; AJNA_BRICKS_PATH=/b',
         KIT_STUB,
         "kit_app() { echo acme; }", "local_pkg_version() { echo 0; }",
@@ -269,6 +272,13 @@ def test_dc_mounts_one_key_file_per_service_or_an_empty_placeholder(tmp_path, ha
     assert out.stdout.strip() == f"IMG=acme-main-backend RT={rt} DP={dp}"
     if not have_keys:
         assert placeholder.is_file() and placeholder.stat().st_size == 0
+
+
+def _kit_certs(tmp_path):
+    """The kit's CA folder, as the kit's table names it (KIT_CERTS_DIR), with its bundle."""
+    certs = tmp_path / "kit-certs"; certs.mkdir(exist_ok=True)
+    (certs / "ca-bundle.pem").write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    return certs
 
 
 def _deploy_script(tmp_path, checkout, curl_rc=0, http="202"):
@@ -550,7 +560,7 @@ def _compose_config(tmp_path, runtime_env: Path, deploy_env: Path = None):
            # Required by the ui service (dev.sh ui_lock_hash sets it): set here as dev.sh would.
            "UI_LOCK_HASH": "0" * 64,
            # The kit's names, as dc() passes them (kit_instance.py, a cell-1 app in "main").
-           "KIT_APP_PORT_BACKEND": "8000", "KIT_APP_PORT_UI": "5173", "KIT_ZONE": "main.kit.test",
+           "KIT_APP_PORT_BACKEND": "8000", "KIT_APP_PORT_UI": "5173", "KIT_DOOR_ZONE": "kit.test",
            "KIT_APP_CELL_ID": "local:dev:local-1"}
     return subprocess.run([DOCKER, "compose", "-p", "acme-main", "--profile", "deploy", "-f",
                            str(project / "docker-compose.local.yml"), "--env-file", os.devnull,
@@ -1176,10 +1186,11 @@ def test_the_local_ports_listen_on_loopback_unless_named():
 
 
 
-def test_the_ui_gets_the_kit_zone_for_its_allowed_hosts():
-    """The kit instance's zone (KIT_ZONE = <instance>.<AJNA_LOCAL_ZONE>) is the host name the dev
-    server allows (the UI's dev-server-hosts.ts). Required: no default zone."""
-    assert "      AJNA_LOCAL_ZONE: ${KIT_ZONE:?dev.sh sets KIT_ZONE}\n" in _service("ui")
+def test_the_ui_gets_the_door_zone_for_its_allowed_hosts():
+    """The zone the kit serves its doors in (KIT_DOOR_ZONE, from the kit's table) is the host name
+    the dev server allows (the UI's dev-server-hosts.ts). Required: no default zone. 13f: the #309
+    instance zone (KIT_ZONE) made the dev server refuse the door."""
+    assert "      AJNA_LOCAL_ZONE: ${KIT_DOOR_ZONE:?dev.sh sets KIT_DOOR_ZONE}\n" in _service("ui")
 
 
 # ── The UI reinstalls when its lockfile changes (2026-12-04) ───────────────────────────────────
@@ -1208,8 +1219,10 @@ def test_dc_passes_the_ui_lockfiles_hash(tmp_path, lockfile):
         (ui / "package-lock.json").write_text('{"lockfileVersion": 3}\n', encoding="utf-8")
     local = tmp_path / "local"; (local / "kit" / "acme").mkdir(parents=True)
     (tmp_path / ".local").mkdir()
+    certs = _kit_certs(tmp_path)
     script = "\n".join([
         "set -euo pipefail",
+        f'KIT_CERTS_DIR="{certs}"',
         f'SCRIPT_DIR="{tmp_path}"; KIT_KEYS_DIR="{local}"; PROJECT_NAME=acme; PLUGINS_DIR=/nope; COMPOSE_FILE=c.yml; UI_DIR="{ui}"; AJNA_SDK_PATH=/s; AJNA_BRICKS_PATH=/b',
         KIT_STUB,
         "kit_app() { echo acme; }", "local_pkg_version() { echo 0; }",

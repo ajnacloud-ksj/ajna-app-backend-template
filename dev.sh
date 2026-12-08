@@ -507,7 +507,11 @@ kit_cell_pre309() {
 }
 
 # The names every kit flow needs, from the kit's table: all of them, or a refusal by name.
-KIT_NAMES_NEEDED="KIT_APP KIT_ZONE KIT_STATE_DIR KIT_KEYS_DIR KIT_APP_PROJECT KIT_APP_PORT_BACKEND KIT_APP_PORT_UI KIT_APP_CELL KIT_APP_CELL_ID KIT_APP_CELL_PORT_API KIT_APP_DATA_URL_HOST KIT_APP_ADMIN_KEY_FILE"
+# KIT_DOOR_ZONE and KIT_CERTS_DIR are the LIVE kit's: the zone its doors are served in and the
+# folder of its public CA (ca-bundle.pem). Before #309 they are the kit's base zone and its
+# ~/.ajna/local/certs, not KIT_ZONE / KIT_STATE_DIR (13f: the UI refused its door and every
+# sign-in failed TLS to cockpit.<zone>).
+KIT_NAMES_NEEDED="KIT_APP KIT_ZONE KIT_DOOR_ZONE KIT_CERTS_DIR KIT_STATE_DIR KIT_KEYS_DIR KIT_APP_PROJECT KIT_APP_PORT_BACKEND KIT_APP_PORT_UI KIT_APP_CELL KIT_APP_CELL_ID KIT_APP_CELL_PORT_API KIT_APP_DATA_URL_HOST KIT_APP_ADMIN_KEY_FILE"
 kit_names() {
   require_ibex_base || return 1
   [ -n "${KIT_INSTANCE:-}" ] || { error "KIT_INSTANCE_MISSING: set KIT_INSTANCE to the kit instance (main, kit2): every kit name comes from it, and it has no default"; return 1; }
@@ -898,8 +902,8 @@ ibex_restore_env() {
 ui_local_url() {
   local tenant
   tenant=$(_env_val TENANT_ID "$BACKEND_ENV" | tr -d ' ')
-  # The app's door in the kit instance's zone (the shared TLS front): <org>.<app>.<KIT_ZONE>.
-  echo "https://${tenant:-default}.${KIT_APP}.${KIT_ZONE}"
+  # The app's door in the zone the kit serves its doors in: <org>.<app>.<KIT_DOOR_ZONE>.
+  echo "https://${tenant:-default}.${KIT_APP}.${KIT_DOOR_ZONE}"
 }
 
 # Run docker compose with dynamic port + SDK env vars
@@ -927,10 +931,27 @@ dc() {
   # fall back to the in-repo ./local-plugins if the plugins repo isn't cloned.
   local lp="$PLUGINS_DIR"
   [ -d "$lp" ] && lp="$(cd "$lp" && pwd)" || lp="./local-plugins"
-  mkdir -p "$SCRIPT_DIR/.local/no-certs"
-  # The kit's public CA bundle (the kit writes it into its state folder), or an empty folder.
-  local certs="$KIT_STATE_DIR/certs"
-  [ -s "$certs/ca-bundle.pem" ] || certs="$SCRIPT_DIR/.local/no-certs"
+  # The kit's public CA (the TLS front of cockpit.<zone>, keycloak.<zone> and the doors): the
+  # folder the kit's table names. A local kit without its ca-bundle.pem is refused by name: an
+  # empty stand-in made every sign-in fail TLS to cockpit (13f).
+  # Remote platform (the MODE, never a missing file): this machine runs no kit. The platform's
+  # TLS trust is that kit's AJNA_PROXY_TLS (bricks kit_compose.sh), declared here as
+  # AJNA_PLATFORM_TLS: `acme` = a publicly trusted Let's Encrypt certificate, so no CA is needed
+  # and the container keeps the public roots (an empty, named folder); `files` (the kit's
+  # default) = the platform kit's OWN CA, which is not delivered to this machine yet: refused by
+  # name (template follow-up issue), since an empty mount would fail every sign-in's TLS.
+  local certs="$KIT_CERTS_DIR"
+  if [ "${PLATFORM_MODE:-0}" = "1" ]; then
+    case "${AJNA_PLATFORM_TLS:-}" in
+      acme) certs="$SCRIPT_DIR/.local/remote-platform-public-tls"; mkdir -p "$certs" ;;
+      files) error "REMOTE_PLATFORM_CA_NOT_DELIVERED: the remote platform serves its kit's own CA (AJNA_PLATFORM_TLS=files), which dev.sh cannot deliver to this machine yet: refused"; return 1 ;;
+      "") error "AJNA_PLATFORM_TLS_MISSING: set AJNA_PLATFORM_TLS to the remote platform kit's AJNA_PROXY_TLS (acme or files): it has no default; refused"; return 1 ;;
+      *) error "AJNA_PLATFORM_TLS=${AJNA_PLATFORM_TLS}: must be acme or files; refused"; return 1 ;;
+    esac
+  elif [ ! -s "$certs/ca-bundle.pem" ]; then
+    error "KIT_CA_BUNDLE_MISSING: $certs/ca-bundle.pem is missing or empty (KIT_CERTS_DIR from the kit's table): start the kit first; refused"
+    return 1
+  fi
   # One key FILE per service. A key that is not there yet mounts an empty placeholder (the SDK
   # then stops with a clear error): a bind mount of a missing path would make Docker create a
   # root-owned directory there, which breaks kit_local.
@@ -966,7 +987,7 @@ dc() {
   KIT_APP_PORT_BACKEND="$KIT_APP_PORT_BACKEND" \
   KIT_APP_PORT_UI="$KIT_APP_PORT_UI" \
   KIT_APP_CELL_ID="$KIT_APP_CELL_ID" \
-  KIT_ZONE="$KIT_ZONE" \
+  KIT_DOOR_ZONE="$KIT_DOOR_ZONE" \
     docker compose -p "$KIT_APP_PROJECT" "${files[@]}" "$@"
 }
 

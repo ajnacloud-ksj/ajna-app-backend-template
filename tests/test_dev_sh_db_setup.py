@@ -22,6 +22,7 @@ BASH = shutil.which("bash")
 #: The kit's names for a cell-1 app "acme" in instance "main", as kit_instance.py prints them
 #: (bricks #319): the one stub every dev.sh harness loads instead of the real kit_names.
 KIT_STUB = ("kit_names() { KIT_NAMES_LOADED=1; KIT_INSTANCE=main; KIT_APP=acme; KIT_ZONE=main.kit.test; "
+            "KIT_DOOR_ZONE=kit.test; KIT_CERTS_DIR=${KIT_CERTS_DIR:-/nonexistent-kit-certs}; "
             "KIT_STATE_DIR=${KIT_STATE_DIR:-/nonexistent-kit-state}; KIT_APP_PROJECT=acme-main; "
             "KIT_APP_PORT_BACKEND=8000; KIT_APP_PORT_UI=5173; PORT_BACKEND=8000; PORT_UI=5173; "
             "KIT_APP_CELL=local-1; KIT_APP_CELL_ID=local:dev:local-1; KIT_APP_CELL_N=1; "

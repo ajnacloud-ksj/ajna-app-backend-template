@@ -152,9 +152,9 @@ services:
       # The page is served on 443 by the local stack's door (https://<org>.<app>.<zone>):
       # the HMR socket uses the page's port, not this container's.
       VITE_HMR_CLIENT_PORT: "443"
-      # The kit instance's zone (kit_instance.py KIT_ZONE = <instance>.<AJNA_LOCAL_ZONE>): the dev
-      # server accepts the door's host names only for it (the UI's dev-server-hosts.ts). No default.
-      AJNA_LOCAL_ZONE: ${KIT_ZONE:?dev.sh sets KIT_ZONE}
+      # The zone the kit serves its doors in (kit_instance.py KIT_DOOR_ZONE): the dev server
+      # accepts the door's host names only for it (the UI's dev-server-hosts.ts). No default.
+      AJNA_LOCAL_ZONE: ${KIT_DOOR_ZONE:?dev.sh sets KIT_DOOR_ZONE}
       # The UI's package-lock.json hash (dev.sh ui_lock_hash). In the env so a changed lockfile
       # recreates this container; the command below then reinstalls (its stamp differs).
       UI_LOCK_HASH: ${UI_LOCK_HASH:?dev.sh sets UI_LOCK_HASH}

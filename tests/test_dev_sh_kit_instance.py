@@ -29,6 +29,8 @@ needs_bash = pytest.mark.skipif(not BASH, reason="needs bash")
 #: What kit_instance.py --shell --app takshaai prints for KIT_INSTANCE=main (bricks #319).
 TAKSHA = {
     "KIT_INSTANCE": "main", "KIT_PROJECT": "ajna-main", "KIT_ZONE": "main.kit.test",
+    # The LIVE kit's door zone (before #309: the kit's base zone, not the instance zone above).
+    "KIT_DOOR_ZONE": "kit.test",
     "KIT_STATE_DIR": "/kit-state/main",
     "KIT_CELL1_ID": "local:dev:local-1", "KIT_CELL1_PROJECT": "ibex-main-local-1",
     "KIT_CELL1_NETWORK": "ibex-main-local-1_default", "KIT_CELL1_CONTAINER_PREFIX": "ibex-main-local-1-",
@@ -44,7 +46,7 @@ TAKSHA = {
 #: Every name dev.sh needs: each one missing is refused by name.
 NEEDED = ("KIT_APP_PROJECT", "KIT_APP_PORT_BACKEND", "KIT_APP_PORT_UI", "KIT_APP_CELL_ID",
           "KIT_APP_CELL", "KIT_APP_CELL_PORT_API", "KIT_APP_DATA_URL_HOST", "KIT_KEYS_DIR",
-          "KIT_APP_ADMIN_KEY_FILE", "KIT_ZONE")
+          "KIT_APP_ADMIN_KEY_FILE", "KIT_ZONE", "KIT_DOOR_ZONE", "KIT_CERTS_DIR")
 
 
 def _text() -> str:
@@ -80,12 +82,15 @@ def _bricks(tmp_path: Path, values: dict | None, rc: int = 0, err: str = "",
 def _values(tmp_path: Path, **change) -> dict:
     keys = tmp_path / "keys"
     keys.mkdir(exist_ok=True)
-    v = dict(TAKSHA, KIT_KEYS_DIR=str(keys), KIT_APP_ADMIN_KEY_FILE=str(keys / "ibex_admin_key.local-2"))
+    certs = tmp_path / "kit-certs"
+    certs.mkdir(exist_ok=True)
+    v = dict(TAKSHA, KIT_KEYS_DIR=str(keys), KIT_APP_ADMIN_KEY_FILE=str(keys / "ibex_admin_key.local-2"),
+             KIT_CERTS_DIR=str(certs))
     v.update(change)
     return {k: x for k, x in v.items() if x is not None}
 
 
-FUNCS = ("require_ibex_base", "kit_cell_pre309", "dc_ibex", "_env_val", "_set_env_kv", "_unset_env_kv", "kit_app", "kit_names", "kit_local",
+FUNCS = ("require_ibex_base", "kit_cell_pre309", "ui_local_url", "dc_ibex", "_env_val", "_set_env_kv", "_unset_env_kv", "kit_app", "kit_names", "kit_local",
          "kit_admin_key", "kit_env_lines", "kit_setup", "kit_refuse_legacy")
 
 
@@ -332,7 +337,9 @@ def test_no_fixed_kit_name_is_left_in_dev_sh():
 def test_the_compose_takes_its_ports_and_zone_from_the_kit():
     compose = (ROOT / "docker-compose.local.yml").read_text(encoding="utf-8")
     assert "${KIT_APP_PORT_BACKEND:?" in compose and "${KIT_APP_PORT_UI:?" in compose
-    assert "${KIT_ZONE:?" in compose and "${KIT_APP_CELL_ID:?" in compose
+    assert "${KIT_DOOR_ZONE:?" in compose and "${KIT_APP_CELL_ID:?" in compose
+    # The doors' zone, not the #309 instance zone (13f: the dev server refused the door).
+    assert "${KIT_ZONE" not in compose
     for gone in ("PORT_BACKEND:-", "PORT_UI:-", "AJNA_LOCAL_ZONE:-"):
         assert gone not in compose, gone
 
@@ -342,3 +349,85 @@ def test_every_kit_flow_reads_the_names_before_the_admin_key():
     for flow in re.finditer(r"^\s+kit_admin_key\b", text, re.MULTILINE):
         before = text[:flow.start()]
         assert re.search(r"^\s+kit_names\b", before, re.MULTILINE), "kit_admin_key before kit_names"
+
+
+# --- the LIVE kit's door zone and CA (13f attempt 2) -------------------------------------------
+# 13f: (1) PM's dev server refused https://plantmanager.localtest.me/ (403 "This host is not
+# allowed"): the UI got KIT_ZONE (main.localtest.me, the #309 instance zone) while the kit serves
+# its doors in KIT_DOOR_ZONE. (2) Every template backend mounted an EMPTY certs folder (the CA was
+# looked for in KIT_STATE_DIR/certs, the #309 place) and its sign-in failed TLS to cockpit.<zone>.
+# Both now come from the kit's table, and a missing CA is refused by name: no empty stand-in.
+
+@needs_bash
+def test_the_printed_door_is_in_the_door_zone(tmp_path):
+    out, _, _, _ = _run(tmp_path, 'kit_names\necho "URL=$(ui_local_url)"')
+    assert out.returncode == 0, out.stderr
+    assert "URL=https://default.takshaai.kit.test" in out.stdout, out.stdout
+    assert TAKSHA["KIT_ZONE"] not in out.stdout
+
+
+def _dc_script(tmp_path: Path, certs: Path, platform: bool = False) -> str:
+    local = tmp_path / "local"; (local / "kit" / "acme").mkdir(parents=True, exist_ok=True)
+    (tmp_path / ".local").mkdir(exist_ok=True)
+    return "\n".join([
+        "set -euo pipefail", 'error() { echo "ERROR $*" >&2; }', "info() { :; }",
+        f'SCRIPT_DIR="{tmp_path}"; KIT_KEYS_DIR="{local}"; PROJECT_NAME=acme; PLUGINS_DIR=/nope; '
+        'COMPOSE_FILE=c.yml; UI_DIR=/nope; AJNA_SDK_PATH=/s; AJNA_BRICKS_PATH=/b; '
+        f'PLATFORM_OVERLAY="{tmp_path}/.local/overlay.yml"',
+        f'KIT_NAMES_LOADED=1; KIT_APP_PROJECT=acme-main; KIT_DOOR_ZONE=kit.test; KIT_CERTS_DIR="{certs}"; '
+        "KIT_APP_PORT_BACKEND=8000; KIT_APP_PORT_UI=5173; KIT_APP_CELL_ID=local:dev:local-1",
+        "PLATFORM_MODE=1" if platform else "PLATFORM_MODE=0",
+        "kit_app() { echo acme; }", "local_pkg_version() { echo 0; }", "ui_lock_hash() { echo 0; }",
+        'docker() { echo "CERTS=$AJNA_LOCAL_CERTS ZONE=$KIT_DOOR_ZONE"; }',
+        _function("dc"), "dc config",
+    ])
+
+
+@needs_bash
+def test_dc_mounts_the_kits_ca_folder_and_the_door_zone(tmp_path):
+    certs = tmp_path / "kit-certs"; certs.mkdir()
+    (certs / "ca-bundle.pem").write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    out = subprocess.run([BASH, "-c", _dc_script(tmp_path, certs)], capture_output=True, text=True,
+                         timeout=30, env={"PATH": "/usr/bin:/bin"}, check=False)
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == f"CERTS={certs} ZONE=kit.test"
+
+
+@needs_bash
+@pytest.mark.parametrize("bundle", ["missing", "empty"])
+def test_a_local_kit_without_its_ca_bundle_is_refused_by_name(tmp_path, bundle):
+    certs = tmp_path / "kit-certs"; certs.mkdir()
+    if bundle == "empty":
+        (certs / "ca-bundle.pem").write_text("", encoding="utf-8")
+    out = subprocess.run([BASH, "-c", _dc_script(tmp_path, certs)], capture_output=True, text=True,
+                         timeout=30, env={"PATH": "/usr/bin:/bin"}, check=False)
+    assert out.returncode != 0 and "KIT_CA_BUNDLE_MISSING" in out.stderr, out.stderr
+    assert str(certs / "ca-bundle.pem") in out.stderr
+    assert "CERTS=" not in out.stdout                      # compose never ran
+
+
+def test_the_empty_certs_stand_in_is_gone():
+    text = _text()
+    assert "no-certs" not in text
+    assert "$KIT_STATE_DIR/certs" not in text
+
+
+@needs_bash
+@pytest.mark.parametrize("tls,want", [
+    ("acme", "OK"), ("files", "REMOTE_PLATFORM_CA_NOT_DELIVERED"), ("", "AJNA_PLATFORM_TLS_MISSING"),
+    ("self-signed", "must be acme or files")])
+def test_remote_platform_mode_picks_its_ca_by_the_platforms_declared_tls(tmp_path, tls, want):
+    """Remote mode never mounts the local kit's folder and never decides by a missing file: the
+    remote kit's TLS mode decides. acme = public roots (an empty, named folder); files = the remote
+    kit's own CA, not delivered here yet: refused by name (an empty mount would fail TLS)."""
+    certs = tmp_path / "no-local-kit"                       # this machine runs no kit
+    script = (f'AJNA_PLATFORM_TLS="{tls}"\n' if tls else "") + _dc_script(tmp_path, certs, platform=True)
+    out = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                         env={"PATH": "/usr/bin:/bin"}, check=False)
+    assert not certs.exists()
+    if want == "OK":
+        assert out.returncode == 0, out.stderr
+        assert out.stdout.strip() == f"CERTS={tmp_path}/.local/remote-platform-public-tls ZONE=kit.test"
+    else:
+        assert out.returncode != 0 and want in out.stderr, out.stderr
+        assert "CERTS=" not in out.stdout                  # compose never ran
