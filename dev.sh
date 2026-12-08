@@ -389,6 +389,13 @@ sync_local_plugins() {
     warn "No plugins.json in $PLUGINS_DIR — skipping plugin sync (is ${PROJECT_NAME}-plugins cloned?)"
     return
   fi
+  # The plugins repo ignores the shim itself (the plugins template's required .gitignore block).
+  # dev.sh never edits another repo's tracked files: an edited .gitignore made the plugins
+  # checkout "uncommitted" and the kit deploy refused it.
+  if ! grep -qxF 'bindings.dev.json' "$PLUGINS_DIR/.gitignore" 2>/dev/null; then
+    error "${PROJECT_NAME}-plugins/.gitignore does not ignore bindings.dev.json: add the plugins template's required block (ajna-app-plugins-template .gitignore)"
+    return 1
+  fi
   python3 - "$manifest" "$PLUGINS_DIR/bindings.dev.json" "$SCRIPT_DIR/.env" "$PROJECT_NAME" <<'PY' && info "Synced local plugins from ${PROJECT_NAME}-plugins/plugins.json"
 import json, os, re, sys
 manifest, out, envfile, proj = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
@@ -403,9 +410,6 @@ mapping = {p["hook"]: p["file"] for p in data.get("plugins", []) if p.get("hook"
 json.dump({tenant: mapping}, open(out, "w"), indent=2)
 print(f"  {len(mapping)} plugin(s) -> bindings.dev.json (tenant={tenant})")
 PY
-  # keep the generated shim out of the plugins repo's git status
-  local gi="$PLUGINS_DIR/.gitignore"
-  grep -qxF 'bindings.dev.json' "$gi" 2>/dev/null || echo 'bindings.dev.json' >> "$gi"
 }
 
 # ibex-policy was renamed ibex-policy-lib, and ibex-db-lambda's compose now mounts

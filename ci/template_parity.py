@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Template parity: an app carries this template's local start-up files as they are.
+
+Every app backend starts the same way. These files must equal the template release the app
+pins in ``.ajna/template-ref``, after the seed's placeholder substitution (ajna-app-infra
+github_seed.py: {{app-name}}, {{APP_NAME}}, {{tenant-id}}):
+
+    dev.sh  dev_platform.sh  local_start.sh  local_kit_key.sh  local_dev.py
+    docker-compose.local.yml  (its BASE_IMAGE line is the app's SDK pin and may differ)
+
+``local_dev_hooks.py`` is the app's own file (its display name, app-only local routes): it must
+exist; its content is the app's. ``.gitignore`` must contain every line of the template's
+required block; the app may add its own lines.
+
+THE PIN. ``.ajna/template-ref`` is one line, ``vX.Y.Z <40-hex commit>``: a release tag of this
+template and the commit it points to. A release is a ``vX.Y.Z`` tag that the template's
+release-tag workflow creates when a promotion merges to ``main``. The check fetches that exact
+release (the template is public: no credentials) and refuses a tag that does not point at the
+pinned commit.
+
+THE LATEST RELEASE. ``--require-latest`` also refuses a pin older than the newest release tag.
+Run it where an app RELEASES (its promotion PR into main) and in the fleet report: a new template
+release then never breaks an app's daily CI at once, but no app can release on an old template.
+An app moves from release N to N+1 by ONE PR: copy the N+1 files, write N+1's tag and commit into
+``.ajna/template-ref``, and let this check pass at the new pin.
+
+Usage (an app's CI, from the app's root):
+    python3 template_parity.py                    # parity with the pinned release
+    python3 template_parity.py --require-latest   # ... and the pin is the latest release
+Exit 0 = in parity; 1 = drift (each line names the app and the file); 2 = cannot check.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+TEMPLATE_URL = "https://github.com/ajnacloud-ksj/ajna-app-backend-template.git"
+PARITY_FILES = ("dev.sh", "dev_platform.sh", "local_start.sh", "local_kit_key.sh",
+                "local_dev.py", "docker-compose.local.yml")
+HOOKS_FILE = "local_dev_hooks.py"
+PIN_FILE = Path(".ajna") / "template-ref"
+BLOCK_START = "# >>> ajna required (template parity) >>>"
+BLOCK_END = "# <<< ajna required <<<"
+#: The app's SDK pin in the compose: the only line of a parity file an app may change.
+BASE_IMAGE_LINE = r"^(\s*BASE_IMAGE:\s*ghcr\.io/ajnacloud-ksj/ajna-lambda-base:)py312-\S+$"
+_RELEASE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+_PIN = re.compile(r"^(v\d+\.\d+\.\d+) ([0-9a-f]{40})$")
+
+
+class ParityError(Exception):
+    """The check cannot run (no pin, no manifest, no release): exit 2, named."""
+
+
+def placeholder_values(app: str) -> dict[str, str]:
+    """The seed's substitution for ``app`` (ajna-app-infra github_seed.py)."""
+    return {"{{app-name}}": app, "{{APP_NAME}}": app.upper().replace("-", "_"),
+            "{{tenant-id}}": app.replace("-", "_")}
+
+
+def app_name(app_dir: Path) -> str:
+    """The app's name, from its ajna.manifest.json ("app")."""
+    path = app_dir / "ajna.manifest.json"
+    try:
+        name = json.loads(path.read_text(encoding="utf-8")).get("app")
+    except (OSError, ValueError) as exc:
+        raise ParityError(f"cannot read {path}: {exc}") from None
+    if not isinstance(name, str) or not name or "{{" in name:
+        raise ParityError(f"{path} has no app name (\"app\")")
+    return name
+
+
+def _normal(name: str, text: str) -> str:
+    if name == "docker-compose.local.yml":
+        return re.sub(BASE_IMAGE_LINE, r"\1<the app's SDK pin>", text, flags=re.MULTILINE)
+    return text
+
+
+def required_ignores(gitignore: str) -> list[str]:
+    """The lines of the template's required block (none when it has no block)."""
+    lines = [line.strip() for line in gitignore.splitlines()]
+    if BLOCK_START not in lines or BLOCK_END not in lines:
+        return []
+    start = lines.index(BLOCK_START)
+    end = lines.index(BLOCK_END, start + 1)
+    return [line for line in lines[start + 1:end] if line and not line.startswith("#")]
+
+
+def check(app_dir: Path, template_dir: Path) -> list[str]:
+    """Every parity problem of the app at ``app_dir`` against the template tree ``template_dir``."""
+    name = app_name(app_dir)
+    values = placeholder_values(name)
+    problems: list[str] = []
+    for f in PARITY_FILES:
+        theirs = app_dir / f
+        if not theirs.is_file():
+            problems.append(f"{name}: {f} is missing")
+            continue
+        want = (template_dir / f).read_text(encoding="utf-8")
+        for key, value in values.items():
+            want = want.replace(key, value)
+        if _normal(f, theirs.read_text(encoding="utf-8")) != _normal(f, want):
+            problems.append(f"{name}: {f} differs from the template release")
+    if not (app_dir / HOOKS_FILE).is_file():
+        problems.append(f"{name}: {HOOKS_FILE} is missing")
+    have = {line.strip() for line in _read(app_dir / ".gitignore").splitlines()}
+    for line in required_ignores((template_dir / ".gitignore").read_text(encoding="utf-8")):
+        if line not in have:
+            problems.append(f"{name}: .gitignore lacks the required line '{line}'")
+    return problems
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8") if path.is_file() else ""
+
+
+def read_pin(app_dir: Path) -> tuple[str, str]:
+    """(tag, commit) from the app's .ajna/template-ref."""
+    path = app_dir / PIN_FILE
+    if not path.is_file():
+        raise ParityError(f"{PIN_FILE} is missing: pin a template release (vX.Y.Z <commit>)")
+    match = _PIN.match(path.read_text(encoding="utf-8").strip())
+    if not match:
+        raise ParityError(f"{PIN_FILE} must be one line 'vX.Y.Z <40-hex commit>'")
+    return match.group(1), match.group(2)
+
+
+def _release_tags(ls_remote: str) -> dict[str, str]:
+    """{tag: commit} of the release tags in ``git ls-remote --tags`` output (peeled ^{} wins)."""
+    tags: dict[str, str] = {}
+    for line in ls_remote.splitlines():
+        sha, _, ref = line.partition("\t")
+        tag = ref.removeprefix("refs/tags/")
+        peeled = tag.endswith("^{}")
+        tag = tag.removesuffix("^{}")
+        if _RELEASE.match(tag) and (peeled or tag not in tags):
+            tags[tag] = sha.strip()
+    return tags
+
+
+def _version(tag: str) -> tuple[int, int, int]:
+    return tuple(int(x) for x in _RELEASE.match(tag).groups())  # type: ignore[union-attr]
+
+
+def latest_release(ls_remote: str) -> tuple[str, str]:
+    """(tag, commit) of the newest release."""
+    tags = _release_tags(ls_remote)
+    if not tags:
+        raise ParityError("the template has no release tag (vX.Y.Z)")
+    tag = max(tags, key=_version)
+    return tag, tags[tag]
+
+
+def lag_problems(name: str, pin: tuple[str, str], ls_remote: str) -> list[str]:
+    """The pin is the commit of its tag, and the tag is the latest release."""
+    tag, sha = pin
+    tags = _release_tags(ls_remote)
+    if tags.get(tag) != sha:
+        return [f"{name}: the pinned commit {sha[:12]} is not the commit of tag {tag}"]
+    latest, latest_sha = latest_release(ls_remote)
+    if _version(tag) < _version(latest):
+        return [(f"{name}: pinned to template {tag} ({sha[:12]}); the latest release is "
+                 f"{latest} ({latest_sha[:12]}): move the pin and the files by one PR")]
+    return []
+
+
+def _git(*args: str) -> str:
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
+
+
+def _fetch_release(pin: tuple[str, str], into: Path) -> Path:
+    tag, sha = pin
+    _git("clone", "--quiet", "--depth", "1", "--branch", tag, TEMPLATE_URL, str(into))
+    got = _git("-C", str(into), "rev-parse", "HEAD").strip()
+    if got != sha:
+        raise ParityError(f"tag {tag} points at {got[:12]}, not the pinned {sha[:12]}")
+    return into
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--app-dir", default=".", type=Path)
+    parser.add_argument("--template-dir", type=Path,
+                        help="a checkout of the pinned release (default: fetched by its tag)")
+    parser.add_argument("--require-latest", action="store_true")
+    args = parser.parse_args(argv)
+    try:
+        pin = read_pin(args.app_dir)
+        with tempfile.TemporaryDirectory() as tmp:
+            template = args.template_dir or _fetch_release(pin, Path(tmp) / "template")
+            problems = check(args.app_dir, template)
+        if args.require_latest:
+            problems += lag_problems(app_name(args.app_dir), pin,
+                                     _git("ls-remote", "--tags", TEMPLATE_URL))
+    except (ParityError, subprocess.CalledProcessError) as exc:
+        print(f"template parity: cannot check: {exc}", file=sys.stderr)
+        return 2
+    for problem in problems:
+        print(f"template parity: {problem}", file=sys.stderr)
+    if not problems:
+        print(f"template parity: OK at {pin[0]} ({pin[1][:12]})")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

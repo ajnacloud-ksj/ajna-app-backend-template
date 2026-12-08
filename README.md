@@ -206,6 +206,34 @@ README one level up for the full add-an-entity cycle.
 
 ---
 
+## Template parity: one way to start every app
+
+Every app starts locally the same way. These files are the template's, unchanged:
+`dev.sh`, `dev_platform.sh`, `local_start.sh`, `local_kit_key.sh`, `local_dev.py` and
+`docker-compose.local.yml`. The compose's `BASE_IMAGE` line is the one exception: it is the
+app's SDK pin. `ci/template_parity.py` checks it, and it fails naming the app and the file.
+
+- **Your own local settings** go in `local_dev_hooks.py`: `DISPLAY_NAME` (the dev server's title)
+  and `extend(app)` (app-only local routes, for example a static mount). `local_dev.py` imports
+  it; do not edit `local_dev.py`.
+- **`.gitignore`** must contain every line of the template's required block
+  (`# >>> ajna required (template parity) >>>`). Add your own lines anywhere else.
+- **The pin.** `.ajna/template-ref` is one line, `vX.Y.Z <40-hex commit>`: a release of this
+  template. A release is a `vX.Y.Z` tag that `.github/workflows/release-tag.yml` creates when a
+  promotion merges to `main`. The check fetches that release (this repo is public: no
+  credentials) and refuses a tag that does not point at the pinned commit.
+- **The latest release.** `--require-latest` also refuses a pin older than the newest release.
+  An app runs it where it releases (its promotion PR into `main`), and the fleet report runs it for
+  every app. A new template release never breaks an app's daily CI at once, but no app releases on
+  an old template.
+- **Moving from release N to N+1** is one PR in the app: copy N+1's files, write N+1's tag and
+  commit into `.ajna/template-ref`, and the check passes at the new pin.
+
+```bash
+python3 ci/template_parity.py                    # parity with the pinned release
+python3 ci/template_parity.py --require-latest   # ... and the pin is the latest release
+```
+
 ## Environment variables
 
 | Variable | Purpose |

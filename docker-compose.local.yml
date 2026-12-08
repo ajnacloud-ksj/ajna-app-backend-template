@@ -64,6 +64,7 @@ services:
       # Hot-reload: bind-mount over the Dockerfile's baked COPY so edits reflect immediately.
       - ./src:/var/task/src:ro
       - ./local_dev.py:/var/task/local_dev.py:ro
+      - ./local_dev_hooks.py:/var/task/local_dev_hooks.py:ro
       - ./local_start.sh:/var/task/local_start.sh:ro
       - ./local_kit_key.sh:/var/task/local_kit_key.sh:ro
       # The platform libraries, read-write: `pip install -e` writes an .egg-info folder into
@@ -123,6 +124,7 @@ services:
     volumes:
       - ./src:/var/task/src:ro
       - ./local_dev.py:/var/task/local_dev.py:ro
+      - ./local_dev_hooks.py:/var/task/local_dev_hooks.py:ro
       - ./local_start.sh:/var/task/local_start.sh:ro
       - ${AJNA_SDK_PATH:?dev.sh sets AJNA_SDK_PATH}:/ajna-cloud-sdk
       - ${AJNA_BRICKS_PATH:?dev.sh sets AJNA_BRICKS_PATH}:/ajna-cloud-bricks
