@@ -846,7 +846,8 @@ check_current() {
 # grep-and-cut command substitution exits the whole script SILENTLY when the line or the file is
 # missing. Callers check for empty and say which setting is missing.
 _env_val() {
-  { grep "^${1}=" "$2" 2>/dev/null || true; } | head -1 | cut -d= -f2-
+  # awk reads the file itself: no pipe into an early reader, so no SIGPIPE under pipefail (#107).
+  awk -v k="${1}=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' "$2" 2>/dev/null || true
 }
 
 _set_env_kv() {
@@ -908,7 +909,7 @@ ui_local_url() {
 # the container, so setuptools-scm cannot read it there).
 local_pkg_version() {
   local tag
-  tag="$(git -C "${1:-.}" tag --merged HEAD -l 'v[0-9]*' --sort=-v:refname 2>/dev/null | head -1 || true)"
+  tag="$(git -C "${1:-.}" tag --merged HEAD -l 'v[0-9]*' --sort=-v:refname 2>/dev/null | awk 'NR == 1' || true)"
   echo "${tag#v}${tag:+"+local"}"
 }
 
@@ -1296,7 +1297,7 @@ BACKEND_WAIT_S="${BACKEND_WAIT_S:-90}"
 kit_origin_secret() {
   local file
   if [ "${PLATFORM_MODE:-0}" = "1" ]; then   # the platform's kit, in memory (dev_platform.sh)
-    printf '%s\n' "$PLATFORM_RUNTIME_ENV" | sed -n 's/^AJNA_ORIGIN_VERIFY_SECRET=//p' | head -1 | tr -d ' '
+    awk -v k=AJNA_ORIGIN_VERIFY_SECRET= 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' <<< "$PLATFORM_RUNTIME_ENV" | tr -d ' '
     return 0
   fi
   file="$KIT_KEYS_DIR/kit/$(kit_app)/runtime.env"
@@ -1358,7 +1359,7 @@ cmd_db_setup() {
 
   # Only mark setup done on a reported success: the marker suppresses the retry on every later
   # start, so a silent failure would leave the tables uncreated.
-  if ! echo "$provision_out" | grep -qE '"status": ?"ok"'; then
+  if ! grep -qE '"status": ?"ok"' <<< "$provision_out"; then
     error "db-setup did not report success — not marking it done. Check: ./dev.sh logs backend"
     return 1
   fi
@@ -1380,7 +1381,7 @@ cmd_deploy() {
   dirty="$(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)" || { error "$SCRIPT_DIR is not a git checkout"; return 1; }
   if [ -n "$dirty" ]; then
     error "Deploy runs COMMITTED code: commit your changes first (a local commit is enough). Uncommitted:"
-    printf '%s\n' "$dirty" | head -10 >&2
+    awk 'NR <= 10' <<< "$dirty" >&2
     return 1
   fi
   token_file="$KIT_KEYS_DIR/runner_deploy_token"

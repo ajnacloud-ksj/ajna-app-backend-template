@@ -31,7 +31,7 @@ KIT_STUB = ("kit_names() { KIT_NAMES_LOADED=1; KIT_INSTANCE=main; KIT_APP=acme; 
             "IBEX_CONTAINER_URL=http://host.docker.internal:9000; "
             "KIT_APP_ADMIN_KEY_IN_KIT_LOCAL=/ajna-local/ibex_admin_key; }")
 
-TOOLS = ("grep", "head", "cut", "tr", "sed", "tail", "touch", "cat")
+TOOLS = ("grep", "awk", "cut", "tr", "sed", "tail", "touch", "cat")
 
 pytestmark = [pytest.mark.no_sdk, pytest.mark.skipif(BASH is None, reason="needs bash")]
 
