@@ -555,7 +555,7 @@ kit_platform_url_check() {
 # folder of its public CA (ca-bundle.pem). Before #309 they are the kit's base zone and its
 # ~/.ajna/local/certs, not KIT_ZONE / KIT_STATE_DIR (13f: the UI refused its door and every
 # sign-in failed TLS to cockpit.<zone>).
-KIT_NAMES_NEEDED="KIT_APP KIT_ZONE KIT_DOOR_ZONE KIT_CERTS_DIR KIT_STATE_DIR KIT_KEYS_DIR KIT_APP_PROJECT KIT_APP_PORT_BACKEND KIT_APP_PORT_UI KIT_APP_CELL KIT_APP_CELL_ID KIT_APP_DATA_URL KIT_APP_ADMIN_KEY_FILE"
+KIT_NAMES_NEEDED="KIT_APP KIT_ZONE KIT_DOOR_ZONE KIT_CERTS_DIR KIT_STATE_DIR KIT_KEYS_DIR KIT_APP_PROJECT KIT_APP_NETWORK KIT_APP_PORT_BACKEND KIT_APP_PORT_UI KIT_APP_CELL KIT_APP_CELL_ID KIT_APP_DATA_URL KIT_APP_ADMIN_KEY_FILE"
 kit_names() {
   require_ibex_base || return 1
   [ -n "${KIT_INSTANCE:-}" ] || { error "KIT_INSTANCE_MISSING: set KIT_INSTANCE to the kit instance (main, kit2): every kit name comes from it, and it has no default"; return 1; }
@@ -976,6 +976,21 @@ ui_lock_hash() {
   if [ -f "$UI_DIR/package-lock.json" ]; then _sha256 < "$UI_DIR/package-lock.json"; else echo missing; fi
 }
 
+# ── The app's network belongs to the kit (up.sh creates it, labelled ajna.kit.network=<app>) ──
+# The compose joins it (external) and never makes its own: so the kit's proxy is on it before the
+# app's first start, and the app reaches cockpit/keycloak/ibexapi.<zone> from its first request.
+# A missing network, or one the kit did not make (an older compose run's), is refused by name;
+# dev.sh never deletes it.
+kit_app_network_check() {
+  local label
+  label="$(docker network inspect -f '{{ index .Labels "ajna.kit.network" }}' "$KIT_APP_NETWORK" 2>/dev/null)" \
+    || { error "KIT_APP_NETWORK_MISSING: the app's network $KIT_APP_NETWORK does not exist: the kit owns the app networks (its up.sh creates them): start the kit first; refused"; return 1; }
+  if [ "$label" != "$(kit_app)" ]; then
+    error "KIT_APP_NETWORK_NOT_THE_KITS: $KIT_APP_NETWORK exists but the kit did not make it (label ajna.kit.network='$label', want '$(kit_app)'): an older compose run made it. With the app stopped: docker network rm $KIT_APP_NETWORK, then start the kit again; refused"
+    return 1
+  fi
+}
+
 dc() {
   [ "${KIT_NAMES_LOADED:-0}" = "1" ] || kit_names || return 1
   # Bind-mount the per-app plugins repo as /app/local-plugins (normalized to an absolute path);
@@ -1003,6 +1018,13 @@ dc() {
     error "KIT_CA_BUNDLE_MISSING: $certs/ca-bundle.pem is missing or empty (KIT_CERTS_DIR from the kit's table): start the kit first; refused"
     return 1
   fi
+  # The app's network: the kit's own on a kit (external, checked first); a remote platform keeps
+  # the compose's own default network (no kit on this machine).
+  local app_net="${KIT_APP_PROJECT}_default" app_net_external=false
+  if [ "${PLATFORM_MODE:-0}" != "1" ]; then
+    kit_app_network_check || return 1
+    app_net="$KIT_APP_NETWORK"; app_net_external=true
+  fi
   # One key FILE per service. A key that is not there yet mounts an empty placeholder (the SDK
   # then stops with a clear error): a bind mount of a missing path would make Docker create a
   # root-owned directory there, which breaks kit_local.
@@ -1029,6 +1051,8 @@ dc() {
   AJNA_KIT_DEPLOY_KEY="$deploy_key" \
   AJNA_LOCAL_CERTS="$certs" \
   AJNA_KIT_CA="$kit_ca" \
+  AJNA_APP_NETWORK="$app_net" \
+  AJNA_APP_NETWORK_EXTERNAL="$app_net_external" \
   AJNA_SDK_PATH="$AJNA_SDK_PATH" \
   AJNA_SDK_VERSION="$(local_pkg_version "$AJNA_SDK_PATH")" \
   AJNA_BRICKS_PATH="$AJNA_BRICKS_PATH" \

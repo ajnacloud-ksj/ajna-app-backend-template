@@ -26,7 +26,7 @@ BASH = shutil.which("bash") or ""
 #: (bricks #319): the one stub every dev.sh harness loads instead of the real kit_names.
 KIT_STUB = ("kit_names() { KIT_NAMES_LOADED=1; KIT_INSTANCE=main; KIT_APP=acme; KIT_ZONE=main.kit.test; "
             "KIT_DOOR_ZONE=kit.test; KIT_CERTS_DIR=${KIT_CERTS_DIR:-/nonexistent-kit-certs}; "
-            "KIT_STATE_DIR=${KIT_STATE_DIR:-/nonexistent-kit-state}; KIT_APP_PROJECT=acme-main; "
+            "KIT_STATE_DIR=${KIT_STATE_DIR:-/nonexistent-kit-state}; KIT_APP_PROJECT=acme-main; KIT_APP_NETWORK=acme-main_default; "
             "KIT_APP_PORT_BACKEND=8000; KIT_APP_PORT_UI=5173; PORT_BACKEND=8000; PORT_UI=5173; "
             "KIT_APP_CELL=local-1; KIT_APP_CELL_ID=local:dev:local-1; KIT_APP_CELL_N=1; "
             "KIT_APP_CELL_PROJECT=ibex-db-local; KIT_APP_CELL_CONTAINER_PREFIX=ibex-local-; "
@@ -261,8 +261,8 @@ def test_dc_mounts_one_key_file_per_service_or_an_empty_placeholder(tmp_path, ha
         f'SCRIPT_DIR="{tmp_path}"; KIT_KEYS_DIR="{local}"; PROJECT_NAME=acme; PLUGINS_DIR=/nope; COMPOSE_FILE=c.yml; UI_DIR=/nope; AJNA_SDK_PATH=/s; AJNA_BRICKS_PATH=/b',
         KIT_STUB,
         "kit_app() { echo acme; }", "local_pkg_version() { echo 0; }",
-        'docker() { echo "IMG=$APP_IMAGE RT=$AJNA_KIT_RUNTIME_KEY DP=$AJNA_KIT_DEPLOY_KEY"; }',
-        _function("dc"), "dc config",
+        'docker() { if [ "$1 $2" = "network inspect" ]; then echo acme; return 0; fi; echo "IMG=$APP_IMAGE RT=$AJNA_KIT_RUNTIME_KEY DP=$AJNA_KIT_DEPLOY_KEY"; }',
+        _function("kit_app_network_check"), _function("dc"), "dc config",
     ])
     out = _bash(script, env={"PATH": "/usr/bin:/bin"})
     assert out.returncode == 0, out.stderr
@@ -555,7 +555,7 @@ def _compose_config(tmp_path, runtime_env: Path, deploy_env: Path = None):
            "APP_IMAGE": "acme-backend", "AJNA_KIT_RUNTIME_ENV": str(runtime_env),
            "AJNA_KIT_DEPLOY_ENV": str(deploy_env or tmp_path / "missing" / "kit-deploy.env"),
            "AJNA_KIT_RUNTIME_KEY": str(key), "AJNA_KIT_DEPLOY_KEY": str(key),
-           "AJNA_LOCAL_CERTS": str(tmp_path), "AJNA_KIT_CA": "kit", "AJNA_SDK_PATH": str(tmp_path),
+           "AJNA_LOCAL_CERTS": str(tmp_path), "AJNA_KIT_CA": "kit", "AJNA_APP_NETWORK": "acme-main_default", "AJNA_APP_NETWORK_EXTERNAL": "true", "AJNA_SDK_PATH": str(tmp_path),
            "AJNA_BRICKS_PATH": str(tmp_path),
            # Required by the ui service (dev.sh ui_lock_hash sets it): set here as dev.sh would.
            "UI_LOCK_HASH": "0" * 64,
@@ -1226,8 +1226,8 @@ def test_dc_passes_the_ui_lockfiles_hash(tmp_path, lockfile):
         f'SCRIPT_DIR="{tmp_path}"; KIT_KEYS_DIR="{local}"; PROJECT_NAME=acme; PLUGINS_DIR=/nope; COMPOSE_FILE=c.yml; UI_DIR="{ui}"; AJNA_SDK_PATH=/s; AJNA_BRICKS_PATH=/b',
         KIT_STUB,
         "kit_app() { echo acme; }", "local_pkg_version() { echo 0; }",
-        'docker() { echo "UI_LOCK_HASH=$UI_LOCK_HASH"; }',
-        _function("_sha256"), _function("ui_lock_hash"), _function("dc"), "dc config",
+        'docker() { if [ "$1 $2" = "network inspect" ]; then echo acme; return 0; fi; echo "UI_LOCK_HASH=$UI_LOCK_HASH"; }',
+        _function("_sha256"), _function("ui_lock_hash"), _function("kit_app_network_check"), _function("dc"), "dc config",
     ])
     out = _bash(script, env={"PATH": "/usr/bin:/bin"})
     assert out.returncode == 0, out.stderr

@@ -49,7 +49,7 @@ TAKSHA = {
     "KIT_APP_DATA_URL_CONTAINER": "http://ibex-main-local-2-fastapi:8000",
 }
 #: Every name dev.sh needs: each one missing is refused by name.
-NEEDED = ("KIT_APP_PROJECT", "KIT_APP_PORT_BACKEND", "KIT_APP_PORT_UI", "KIT_APP_CELL_ID",
+NEEDED = ("KIT_APP_PROJECT", "KIT_APP_NETWORK", "KIT_APP_PORT_BACKEND", "KIT_APP_PORT_UI", "KIT_APP_CELL_ID",
           "KIT_APP_CELL", "KIT_APP_DATA_URL", "KIT_KEYS_DIR",
           "KIT_APP_ADMIN_KEY_FILE", "KIT_ZONE", "KIT_DOOR_ZONE", "KIT_CERTS_DIR")
 
@@ -483,20 +483,27 @@ def test_the_printed_door_is_in_the_door_zone(tmp_path):
     assert TAKSHA["KIT_ZONE"] not in out.stdout
 
 
-def _dc_script(tmp_path: Path, certs: Path, platform: bool = False) -> str:
+def _dc_script(tmp_path: Path, certs: Path, platform: bool = False, network: str = "acme") -> str:
+    """network: the label ajna.kit.network on the app's network (the kit owns the app networks),
+    "" for a network without it (an older compose run made it), None for no network at all."""
     local = tmp_path / "local"; (local / "kit" / "acme").mkdir(parents=True, exist_ok=True)
     (tmp_path / ".local").mkdir(exist_ok=True)
+    inspect = ("return 1" if network is None else f"echo '{network}'; return 0")
     return "\n".join([
         "set -euo pipefail", 'error() { echo "ERROR $*" >&2; }', "info() { :; }",
         f'SCRIPT_DIR="{tmp_path}"; KIT_KEYS_DIR="{local}"; PROJECT_NAME=acme; PLUGINS_DIR=/nope; '
         'COMPOSE_FILE=c.yml; UI_DIR=/nope; AJNA_SDK_PATH=/s; AJNA_BRICKS_PATH=/b; '
         f'PLATFORM_OVERLAY="{tmp_path}/.local/overlay.yml"',
-        f'KIT_NAMES_LOADED=1; KIT_APP_PROJECT=acme-main; KIT_DOOR_ZONE=kit.test; KIT_CERTS_DIR="{certs}"; '
+        f'KIT_NAMES_LOADED=1; KIT_APP_PROJECT=acme-main; KIT_APP_NETWORK=acme-main_default; '
+        f'KIT_DOOR_ZONE=kit.test; KIT_CERTS_DIR="{certs}"; '
         "KIT_APP_PORT_BACKEND=8000; KIT_APP_PORT_UI=5173; KIT_APP_CELL_ID=local:dev:local-1",
         "PLATFORM_MODE=1" if platform else "PLATFORM_MODE=0",
         "kit_app() { echo acme; }", "local_pkg_version() { echo 0; }", "ui_lock_hash() { echo 0; }",
-        'docker() { echo "CERTS=$AJNA_LOCAL_CERTS ZONE=$KIT_DOOR_ZONE"; }',
-        _function("dc"), "dc config",
+        ('docker() { if [ "$1 $2" = "network inspect" ]; then echo "INSPECT $*" >> "' + str(tmp_path / "inspect.log")
+         + '"; ' + inspect + '; fi; '
+         'echo "CERTS=$AJNA_LOCAL_CERTS ZONE=$KIT_DOOR_ZONE"; '
+         'echo "NET=$AJNA_APP_NETWORK EXT=$AJNA_APP_NETWORK_EXTERNAL" >&2; }'),
+        _function("kit_app_network_check"), _function("dc"), "dc config",
     ])
 
 
@@ -609,3 +616,55 @@ def test_compose_and_dev_sh_name_the_ca_mode():
     assert compose.count("AJNA_KIT_CA: ${AJNA_KIT_CA:?dev.sh sets AJNA_KIT_CA}") == 2   # backend + deploy
     dc = _function("dc")
     assert 'AJNA_KIT_CA="$kit_ca"' in dc and "kit_ca=public-roots" in dc and "kit_ca=kit" in dc
+
+
+
+# --- the kit owns the app networks: the compose joins the kit's, never makes its own -----------
+
+def _dc(tmp_path: Path, **kw):
+    certs = tmp_path / "kit-certs"; certs.mkdir(exist_ok=True)
+    (certs / "ca-bundle.pem").write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+    return subprocess.run([BASH, "-c", _dc_script(tmp_path, certs, **kw)], capture_output=True,
+                          text=True, timeout=30, env={"PATH": "/usr/bin:/bin"}, check=False)
+
+
+@needs_bash
+def test_a_kit_app_joins_the_kits_own_network(tmp_path):
+    out = _dc(tmp_path)
+    assert out.returncode == 0, out.stderr
+    log = (tmp_path / "inspect.log").read_text(encoding="utf-8")
+    assert "network inspect" in log and "acme-main_default" in log, log
+    assert "NET=acme-main_default EXT=true" in out.stderr, out.stderr
+
+
+@needs_bash
+def test_a_missing_app_network_is_refused_by_name(tmp_path):
+    out = _dc(tmp_path, network=None)
+    assert out.returncode != 0 and "KIT_APP_NETWORK_MISSING" in out.stderr, out.stderr
+    assert "acme-main_default" in out.stderr and "start the kit first" in out.stderr
+    assert "CERTS=" not in out.stdout                      # compose never ran
+
+
+@needs_bash
+@pytest.mark.parametrize("label", ["", "<no value>", "other-app"])
+def test_an_app_network_the_kit_did_not_make_is_refused_by_name(tmp_path, label):
+    out = _dc(tmp_path, network=label)
+    assert out.returncode != 0 and "KIT_APP_NETWORK_NOT_THE_KITS" in out.stderr, out.stderr
+    assert "CERTS=" not in out.stdout
+
+
+@needs_bash
+def test_remote_platform_mode_keeps_composes_own_network(tmp_path):
+    certs = tmp_path / "no-local-kit"
+    script = 'AJNA_PLATFORM_TLS="acme"\n' + _dc_script(tmp_path, certs, platform=True, network=None)
+    out = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=30,
+                         env={"PATH": "/usr/bin:/bin"}, check=False)
+    assert out.returncode == 0, out.stderr
+    assert not (tmp_path / "inspect.log").exists()         # no kit here: no kit network check
+    assert "NET=acme-main_default EXT=false" in out.stderr, out.stderr
+
+
+def test_the_compose_names_the_apps_network_from_dev_sh():
+    compose = (ROOT / "docker-compose.local.yml").read_text(encoding="utf-8")
+    assert "name: ${AJNA_APP_NETWORK:?dev.sh sets AJNA_APP_NETWORK}" in compose
+    assert "external: ${AJNA_APP_NETWORK_EXTERNAL:?dev.sh sets AJNA_APP_NETWORK_EXTERNAL}" in compose

@@ -180,5 +180,13 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+# The app's network. On a kit it is the KIT's (its up.sh creates it, labelled
+# ajna.kit.network=<app>, with the kit's proxy on it): joined, never made here. On a remote
+# platform, the compose's own default network. dev.sh names it and says which.
+networks:
+  default:
+    name: ${AJNA_APP_NETWORK:?dev.sh sets AJNA_APP_NETWORK}
+    external: ${AJNA_APP_NETWORK_EXTERNAL:?dev.sh sets AJNA_APP_NETWORK_EXTERNAL}
+
 volumes:
   ui_node_modules:
