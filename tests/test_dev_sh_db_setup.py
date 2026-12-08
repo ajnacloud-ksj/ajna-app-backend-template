@@ -5,6 +5,12 @@ db-setup is DEPLOY-actor work (contract section 14 (a)): the SDK's provision CLI
 mounts the app's deploy kit key (the running backend has only its runtime key). The runtime actor is never used (the SDK refuses it in token-only mode), there is no
 sign-in, and setup is marked done ONLY on a reported `"status": "ok"`.
 
+On the kit path (the local data service, IBEX_MODE local or auto) dev.sh runs NO db-setup: the
+kit's runner runs db_setup after the cockpit installs the app (13f attempt 3: dev.sh's own run
+came before the install and always failed with AUTH_NOT_INSTALLED). `./dev.sh db-setup` there is
+refused by name (DB_SETUP_IS_THE_RUNNERS) in one line. Outside the kit (IBEX_MODE=remote) it is
+unchanged; the harness below runs that mode unless a test names another.
+
 The real functions are extracted from dev.sh and run in bash with a fake `dc` (the compose call)
 and a fake `kit_local`, so no container, data service or network is needed.
 """
@@ -45,6 +51,14 @@ def _function(name: str) -> str:
     return match.group(0)
 
 
+def _db_setup_runners_line() -> str:
+    """dev.sh's one line for the kit path (a constant, so start and db-setup say the same)."""
+    text = DEV_SH.read_text(encoding="utf-8")
+    match = re.search(r"^DB_SETUP_RUNNERS_LINE=.*$", text, re.M)
+    assert match, "dev.sh defines no DB_SETUP_RUNNERS_LINE"
+    return match.group(0)
+
+
 def _bin(tmp_path: Path) -> Path:
     bindir = tmp_path / "bin"
     bindir.mkdir()
@@ -55,7 +69,7 @@ def _bin(tmp_path: Path) -> Path:
 
 def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_NAME=acme-app\n",
          deploy_key: bool = True, cli_rc: int = 0, plain: bool = False,
-         healthy: bool = True):
+         healthy: bool = True, ibex_mode: str = "remote"):
     """Run cmd_db_setup. ``answer`` is the provision CLI's JSON line (a dict), or None for none."""
     env_file = tmp_path / ".env"
     env_file.write_text(env_lines, encoding="utf-8")
@@ -74,11 +88,12 @@ def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_NAME=acme
         # The fake backend health check (curl): healthy or never healthy.
         f"curl() {{ return {0 if healthy else 7}; }}",
         f'BACKEND_ENV="{env_file}"; SETUP_MARKER="{marker}"; KIT_KEYS_DIR="{local}"',
+        f"IBEX_MODE={ibex_mode}" if ibex_mode else "unset IBEX_MODE",
         # The fake compose call logs its arguments and prints the provision CLI's answer.
         f"dc() {{ printf '%s\\n' \"$*\" >> \"{calls}\"; printf '%s\\n' '{line}'; return {cli_rc}; }}",
         _function("_env_val"), _function("kit_app"), _function("kit_origin_secret"),
         _function("backend_health"), _function("wait_backend"),
-        _function("cmd_db_setup"),
+        _function("ibex_use_local"), _db_setup_runners_line(), _function("cmd_db_setup"),
         # plain: called as dev.sh calls it (a plain command, so `set -e` is live inside it; an
         # `if` would switch it off); the process exit code is then the result.
         'cmd_db_setup; echo "RC=0"' if plain else
@@ -177,3 +192,36 @@ def test_the_backend_wait_uses_the_apps_own_health_route():
     assert '"http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND/health"' in body
     assert "/v1/health" not in DEV_SH.read_text(encoding="utf-8")   # the route no app serves
 
+
+
+@pytest.mark.parametrize("ibex_mode", ["local", "auto", ""])   # "": unset, the default (auto)
+def test_on_the_kit_path_db_setup_is_refused_by_name_in_one_line(tmp_path, ibex_mode):
+    """The kit's runner owns db_setup (after the cockpit install): dev.sh runs nothing."""
+    out, marker, calls = _run(tmp_path, OK, ibex_mode=ibex_mode)
+    assert out.returncode != 0 and "RC=0" not in out.stdout, out.stdout + out.stderr
+    errors = [ln for ln in out.stderr.splitlines() if ln.startswith("ERROR")]
+    assert len(errors) == 1, out.stderr
+    assert errors[0].startswith("ERROR DB_SETUP_IS_THE_RUNNERS:"), errors
+    assert "runner" in errors[0] and "install" in errors[0]
+    assert calls == [] and not marker.exists()
+
+
+def test_outside_the_kit_db_setup_is_unchanged(tmp_path):
+    out, marker, calls = _run(tmp_path, OK, ibex_mode="remote")
+    assert "RC=0" in out.stdout and marker.exists() and len(calls) == 1, out.stdout + out.stderr
+    assert "DB_SETUP_IS_THE_RUNNERS" not in out.stderr
+
+
+def test_start_on_the_kit_path_runs_no_db_setup_and_says_so_once():
+    start = _function("cmd_start")
+    local = start[start.index("    if ibex_use_local; then"):]
+    local = local[:local.index("    else\n")]
+    assert "_FIRST_START=0" in local, "the kit path must never auto-run db-setup"
+    assert local.count("DB_SETUP_RUNNERS_LINE") == 1, "one line, from the shared constant"
+    # Outside the kit the first-start run is unchanged.
+    assert 'if [ "${_FIRST_START:-0}" = "1" ]; then' in start and "if cmd_db_setup; then" in start
+
+
+def test_the_shared_line_names_the_runner_and_the_install():
+    line = _db_setup_runners_line()
+    assert "runner" in line and "install" in line and "db_setup" in line

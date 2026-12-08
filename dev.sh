@@ -22,6 +22,10 @@ COMPOSE_FILE="$SCRIPT_DIR/docker-compose.local.yml"
 # Marker that db-setup has run. Survives 'stop' so setup runs once,
 # not on every restart. Removed by 'reset-db' to force a fresh setup.
 SETUP_MARKER="$SCRIPT_DIR/.db_setup_done"
+# On the kit path (the local data service) dev.sh runs NO db-setup: the kit's runner runs db_setup
+# after the cockpit installs the app (./dev.sh deploy). A db-setup from here came before the install
+# and always failed (13f: AUTH_NOT_INSTALLED). The one line both `start` and `db-setup` print:
+DB_SETUP_RUNNERS_LINE="DB_SETUP_IS_THE_RUNNERS: on the kit, the kit's runner runs db_setup after the cockpit installs the app (./dev.sh deploy); dev.sh runs no db-setup"
 # .env lives alongside dev.sh inside {app}-backend/
 BACKEND_ENV="$SCRIPT_DIR/.env"
 BACKEND_ENV_EXAMPLE="$SCRIPT_DIR/.env.example"
@@ -1029,7 +1033,7 @@ cmd_setup() {
   echo ""
   info "Setup complete. Next steps:"
   echo "  1. Run: ./dev.sh start"
-  echo "  2. First run only (start runs it too): ./dev.sh db-setup"
+  echo "  2. Then: ./dev.sh deploy (on the kit its runner runs db_setup; ./dev.sh db-setup only with IBEX_MODE=remote)"
   echo ""
   echo "  No IbexDB key: the SDK is token only. See docs/LOCAL_DEV_TOKENS.md."
 }
@@ -1153,6 +1157,8 @@ cmd_start() {
       ibex_start        # auto-clones + boots the stack; refuses to go on without it
       ibex_inject_env   # points IBEX_API_URL at the local stack
       kit_setup         # the app's kit keys and env (token only: no key ever goes to the app)
+      _FIRST_START=0    # the kit's runner owns db_setup (after the cockpit install)
+      info "$DB_SETUP_RUNNERS_LINE"
       kit_runtime_env   # the kit's runtime env file (the scheduler's dispatch token) is there
       kit_record_settings_check   # APP_PREFIX, AJNA_DATA_AREA from the cockpit record (runtime.env)
       local_login_env_check   # no login/user-admin brick settings in .env (the kit gives them)
@@ -1238,7 +1244,7 @@ cmd_start() {
   echo "  Tail logs:   ./dev.sh logs [backend|ui]"
   echo "  Stop all:    ./dev.sh stop"
   echo "  Rebuild:     ./dev.sh restart backend"
-  echo "  DB setup:    ./dev.sh db-setup"
+  echo "  DB setup:    ./dev.sh deploy on the kit (its runner); ./dev.sh db-setup only with IBEX_MODE=remote"
 }
 
 cmd_stop() {
@@ -1352,6 +1358,11 @@ wait_backend() {
 cmd_db_setup() {
   if [ -n "${AJNA_PLATFORM_HOST:-}" ]; then
     error "Remote platform: the platform machine's runner deploys this app (./dev.sh deploy there); no deploy key comes to this machine"
+    return 1
+  fi
+  # The kit path: the runner owns db_setup. Refused by name, one line, nothing run.
+  if ibex_use_local; then
+    error "$DB_SETUP_RUNNERS_LINE"
     return 1
   fi
   kit_names || return 1
@@ -1475,7 +1486,7 @@ cmd_reset_db() {
     return 0
   fi
   info "Rebooting local stack on a fresh DB ..."
-  cmd_start --local           # recreates the stack + empty volumes, then auto-runs db-setup
+  cmd_start --local           # recreates the stack on empty volumes (the kit's runner runs db_setup)
   info "Local IbexDB reset complete."
 }
 
@@ -1509,7 +1520,7 @@ case "$CMD" in
     echo "  logs   [svc]       Tail logs"
     echo "  status             Show running containers and URLs"
     echo "  build  [svc]       Rebuild image(s) without starting"
-    echo "  db-setup           Run database setup (idempotent — safe to re-run)"
+    echo "  db-setup           Database setup with IBEX_MODE=remote only (on the kit the runner runs it: ./dev.sh deploy)"
     echo "  deploy             Local deploy of the COMMITTED HEAD via the local runner and cockpit"
     echo "  reset-db           Wipe local IbexDB data (volumes) + rebuild fresh — local only"
     echo "  reset-db --data-only  Wipe, then start ONLY the data service (the cockpit seeds next)"
