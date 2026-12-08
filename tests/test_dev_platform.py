@@ -406,7 +406,8 @@ def test_dev_sh_sources_the_remote_mode_and_its_compose_wrapper_mounts_no_local_
     remote = dc.split('if [ "${PLATFORM_MODE:-0}" = "1" ]; then', 1)[1].split("fi\n", 1)[0]
     assert "runtime_key=/nonexistent; deploy_key=/nonexistent" in remote
     assert 'files+=(-f "$PLATFORM_OVERLAY")' in remote
-    assert 'docker compose -p "$PROJECT_NAME" "${files[@]}" "$@"' in dc
+    # The app's compose project is the kit's name.
+    assert 'docker compose -p "$KIT_APP_PROJECT" "${files[@]}" "$@"' in dc
 
 
 def test_start_loads_the_platform_before_compose_and_runs_no_local_db_setup():

@@ -40,7 +40,7 @@ services:
       # Loopback only by default: a local app is never reachable from the network the laptop is
       # on. AJNA_BIND_ADDR names another address on purpose (e.g. the Tailscale address, when the
       # platform's door on another machine is this app's upstream).
-      - "${AJNA_BIND_ADDR:-127.0.0.1}:${PORT_BACKEND:-8000}:8000"
+      - "${AJNA_BIND_ADDR:-127.0.0.1}:${KIT_APP_PORT_BACKEND:?dev.sh sets KIT_APP_PORT_BACKEND}:8000"
     env_file:
       - .env
       # The scheduler's dispatch token for the app's job receiver (POST /_ajna/scheduler/<fn>):
@@ -59,6 +59,8 @@ services:
       # the instance metadata service or a ~/.aws profile.
       AWS_EC2_METADATA_DISABLED: "true"
       AJNA_KIT_ROLE: runtime
+      # The app's data cell, from the kit's table (kit_instance.py): its one source.
+      IBEX_CELL_ID: ${KIT_APP_CELL_ID:?dev.sh sets KIT_APP_CELL_ID}
       AJNA_KIT_KEY_FILE: /ajna-kit/runtime.pem
     volumes:
       # Hot-reload: bind-mount over the Dockerfile's baked COPY so edits reflect immediately.
@@ -120,6 +122,7 @@ services:
       AJNA_BRICKS_VERSION: ${AJNA_BRICKS_VERSION:-0.0.0+local}
       AWS_EC2_METADATA_DISABLED: "true"
       AJNA_KIT_ROLE: deploy
+      IBEX_CELL_ID: ${KIT_APP_CELL_ID:?dev.sh sets KIT_APP_CELL_ID}
       AJNA_KIT_KEY_FILE: /ajna-kit/deploy.pem
     volumes:
       - ./src:/var/task/src:ro
@@ -137,7 +140,7 @@ services:
     image: node:20-alpine
     working_dir: /app
     ports:
-      - "${AJNA_BIND_ADDR:-127.0.0.1}:${PORT_UI:-5173}:5173"
+      - "${AJNA_BIND_ADDR:-127.0.0.1}:${KIT_APP_PORT_UI:?dev.sh sets KIT_APP_PORT_UI}:5173"
     environment:
       NODE_ENV: development
       # The cloud's shape: the page calls its OWN host at /api/v1 (CloudFront, and the local
@@ -149,10 +152,9 @@ services:
       # The page is served on 443 by the local stack's door (https://<org>.<app>.<zone>):
       # the HMR socket uses the page's port, not this container's.
       VITE_HMR_CLIENT_PORT: "443"
-      # The kit's ONE zone setting (ajna-cloud-bricks local/scripts/kit_zone.py): the dev server
-      # accepts the door's host names only for it (the UI's dev-server-hosts.ts). A kit on a real
-      # zone (the Mac mini: mini.samagra.cloud) exports it; unset, today's localtest.me.
-      AJNA_LOCAL_ZONE: ${AJNA_LOCAL_ZONE:-localtest.me}
+      # The kit instance's zone (kit_instance.py KIT_ZONE = <instance>.<AJNA_LOCAL_ZONE>): the dev
+      # server accepts the door's host names only for it (the UI's dev-server-hosts.ts). No default.
+      AJNA_LOCAL_ZONE: ${KIT_ZONE:?dev.sh sets KIT_ZONE}
       # The UI's package-lock.json hash (dev.sh ui_lock_hash). In the env so a changed lockfile
       # recreates this container; the command below then reinstalls (its stamp differs).
       UI_LOCK_HASH: ${UI_LOCK_HASH:?dev.sh sets UI_LOCK_HASH}

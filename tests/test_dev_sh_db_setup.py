@@ -18,6 +18,19 @@ import pytest
 
 DEV_SH = Path(__file__).resolve().parent.parent / "dev.sh"
 BASH = shutil.which("bash")
+
+#: The kit's names for a cell-1 app "acme" in instance "main", as kit_instance.py prints them
+#: (bricks #319): the one stub every dev.sh harness loads instead of the real kit_names.
+KIT_STUB = ("kit_names() { KIT_NAMES_LOADED=1; KIT_INSTANCE=main; KIT_APP=acme; KIT_ZONE=main.kit.test; "
+            "KIT_STATE_DIR=${KIT_STATE_DIR:-/nonexistent-kit-state}; KIT_APP_PROJECT=acme-main; "
+            "KIT_APP_PORT_BACKEND=8000; KIT_APP_PORT_UI=5173; PORT_BACKEND=8000; PORT_UI=5173; "
+            "KIT_APP_CELL=local-1; KIT_APP_CELL_ID=local:dev:local-1; KIT_APP_CELL_N=1; "
+            "KIT_APP_CELL_PROJECT=ibex-db-local; KIT_APP_CELL_CONTAINER_PREFIX=ibex-local-; "
+            "KIT_APP_CELL_PORT_API=9000; KIT_PORT_CELL1_S3=9005; "
+            "KIT_PORT_CELL1_CONSOLE=9006; KIT_PORT_RUNNER=8700; IBEX_LOCAL_URL=http://127.0.0.1:9000; "
+            "IBEX_CONTAINER_URL=http://host.docker.internal:9000; "
+            "KIT_APP_ADMIN_KEY_IN_KIT_LOCAL=/ajna-local/ibex_admin_key; }")
+
 TOOLS = ("grep", "head", "cut", "tr", "sed", "tail", "touch", "cat")
 
 pytestmark = [pytest.mark.no_sdk, pytest.mark.skipif(BASH is None, reason="needs bash")]
@@ -55,11 +68,11 @@ def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_NAME=acme
     script = "\n".join([
         "set -euo pipefail",
         'info() { echo "INFO $*"; }', 'warn() { echo "WARN $*"; }', 'error() { echo "ERROR $*" >&2; }',
-        "load_ports() { :; }", "PORT_BACKEND=8000; BACKEND_WAIT_S=2; sleep() { :; }",
+        KIT_STUB, "PORT_BACKEND=8000; BACKEND_WAIT_S=2; sleep() { :; }",
         "kit_deploy_env() { :; }",   # its own tests: test_dev_sh_local.py
         # The fake backend health check (curl): healthy or never healthy.
         f"curl() {{ return {0 if healthy else 7}; }}",
-        f'BACKEND_ENV="{env_file}"; SETUP_MARKER="{marker}"; AJNA_LOCAL_DIR="{local}"',
+        f'BACKEND_ENV="{env_file}"; SETUP_MARKER="{marker}"; KIT_KEYS_DIR="{local}"',
         # The fake compose call logs its arguments and prints the provision CLI's answer.
         f"dc() {{ printf '%s\\n' \"$*\" >> \"{calls}\"; printf '%s\\n' '{line}'; return {cli_rc}; }}",
         _function("_env_val"), _function("kit_app"), _function("kit_origin_secret"),

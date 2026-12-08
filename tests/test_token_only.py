@@ -56,7 +56,9 @@ def test_the_local_admin_key_never_reaches_the_app():
     """The local admin key goes to the data service's compose through the process env only:
     never into .env, never into the app's compose, never printed."""
     body = _admin_key_function()
-    assert "kit_local admin-key --print" in body and "export IBEX_ADMIN_KEY" in body
+    # The app's cell's own key file, as kit_local's container sees it (SDK #848: the flag is required).
+    assert 'kit_local admin-key --admin-key-file "$KIT_APP_ADMIN_KEY_IN_KIT_LOCAL" --print' in body
+    assert "export IBEX_ADMIN_KEY" in body
     text = (REPO_ROOT / "dev.sh").read_text(encoding="utf-8")
     assert not re.search(r"_set_env_kv\s+IBEX_ADMIN_KEY", text)
     assert not re.search(r"(echo|info|warn|error|printf)[^\n]*\$\{?IBEX_ADMIN_KEY", text)

@@ -21,6 +21,19 @@ DEV_SH = ROOT / "dev.sh"
 COMPOSE = ROOT / "docker-compose.local.yml"
 LOCAL_START = ROOT / "local_start.sh"
 BASH = shutil.which("bash") or ""
+
+#: The kit's names for a cell-1 app "acme" in instance "main", as kit_instance.py prints them
+#: (bricks #319): the one stub every dev.sh harness loads instead of the real kit_names.
+KIT_STUB = ("kit_names() { KIT_NAMES_LOADED=1; KIT_INSTANCE=main; KIT_APP=acme; KIT_ZONE=main.kit.test; "
+            "KIT_STATE_DIR=${KIT_STATE_DIR:-/nonexistent-kit-state}; KIT_APP_PROJECT=acme-main; "
+            "KIT_APP_PORT_BACKEND=8000; KIT_APP_PORT_UI=5173; PORT_BACKEND=8000; PORT_UI=5173; "
+            "KIT_APP_CELL=local-1; KIT_APP_CELL_ID=local:dev:local-1; KIT_APP_CELL_N=1; "
+            "KIT_APP_CELL_PROJECT=ibex-db-local; KIT_APP_CELL_CONTAINER_PREFIX=ibex-local-; "
+            "KIT_APP_CELL_PORT_API=9000; KIT_PORT_CELL1_S3=9005; "
+            "KIT_PORT_CELL1_CONSOLE=9006; KIT_PORT_RUNNER=8700; IBEX_LOCAL_URL=http://127.0.0.1:9000; "
+            "IBEX_CONTAINER_URL=http://host.docker.internal:9000; "
+            "KIT_APP_ADMIN_KEY_IN_KIT_LOCAL=/ajna-local/ibex_admin_key; }")
+
 GIT = shutil.which("git") or ""
 
 needs_bash_git = pytest.mark.skipif(not BASH or not GIT, reason="needs bash and git")
@@ -242,8 +255,8 @@ def test_dc_mounts_one_key_file_per_service_or_an_empty_placeholder(tmp_path, ha
     (tmp_path / ".local").mkdir()
     script = "\n".join([
         "set -euo pipefail",
-        f'SCRIPT_DIR="{tmp_path}"; AJNA_LOCAL_DIR="{local}"; PROJECT_NAME=acme; PLUGINS_DIR=/nope; COMPOSE_FILE=c.yml; UI_DIR=/nope; AJNA_SDK_PATH=/s; AJNA_BRICKS_PATH=/b',
-        "load_ports() { PORT_BACKEND=8000; PORT_UI=5173; }",
+        f'SCRIPT_DIR="{tmp_path}"; KIT_KEYS_DIR="{local}"; PROJECT_NAME=acme; PLUGINS_DIR=/nope; COMPOSE_FILE=c.yml; UI_DIR=/nope; AJNA_SDK_PATH=/s; AJNA_BRICKS_PATH=/b',
+        KIT_STUB,
         "kit_app() { echo acme; }", "local_pkg_version() { echo 0; }",
         'docker() { echo "IMG=$APP_IMAGE RT=$AJNA_KIT_RUNTIME_KEY DP=$AJNA_KIT_DEPLOY_KEY"; }',
         _function("dc"), "dc config",
@@ -253,7 +266,7 @@ def test_dc_mounts_one_key_file_per_service_or_an_empty_placeholder(tmp_path, ha
     placeholder = tmp_path / ".local" / "no-kit-key"
     rt = app_dir / "runtime.pem" if have_keys else placeholder
     dp = app_dir / "deploy.pem" if have_keys else placeholder
-    assert out.stdout.strip() == f"IMG=acme-backend RT={rt} DP={dp}"
+    assert out.stdout.strip() == f"IMG=acme-main-backend RT={rt} DP={dp}"
     if not have_keys:
         assert placeholder.is_file() and placeholder.stat().st_size == 0
 
@@ -265,8 +278,8 @@ def _deploy_script(tmp_path, checkout, curl_rc=0, http="202"):
     return calls, "\n".join([
         "set -euo pipefail",
         'info() { echo "INFO $*"; }', 'error() { echo "ERROR $*" >&2; }',
-        f'SCRIPT_DIR="{checkout}"; AJNA_LOCAL_DIR="{local}"; LOCAL_RUNNER_URL=http://127.0.0.1:8700',
-        "load_ports() { :; }", "kit_app() { echo acme; }", "wait_backend() { :; }",
+        f'SCRIPT_DIR="{checkout}"; KIT_KEYS_DIR="{local}"; LOCAL_RUNNER_URL=http://127.0.0.1:8700',
+        KIT_STUB, "kit_app() { echo acme; }", "wait_backend() { :; }",
         # The fake curl logs its ARGUMENTS (the token must not be among them) and what the
         # header file holds, then answers.
         f'curl() {{ printf "%s\\n" "$*" >> "{calls}"; for a in "$@"; do case "$a" in @*) cat "${{a#@}}" >> "{calls}.hdr";; esac; done; '
@@ -350,12 +363,14 @@ def test_an_unavailable_or_unhealthy_local_stack_stops_the_start():
 
 def test_reset_db_removes_every_volume_of_the_data_service():
     body = _function("cmd_reset_db")
-    assert 'label=com.docker.compose.project=ibex-db-local' in body
+    # Every volume of the app's CELL (its compose project, from the kit's table).
+    assert 'label=com.docker.compose.project=$KIT_APP_CELL_PROJECT' in body
 
 
 def test_preflight_leaves_the_projects_own_running_containers_alone():
     body = _function("preflight_free_ports")
-    assert '[ "$cproj" = "$PROJECT_NAME" ] && [ "$cstate" = "running" ]' in body
+    # The app's OWN compose project: the kit's name (KIT_APP_PROJECT), not the repo name.
+    assert '[ "$cproj" = "$KIT_APP_PROJECT" ] && [ "$cstate" = "running" ]' in body
     assert "continue" in body
 
 
@@ -421,8 +436,8 @@ def _kit_setup_with(tmp_path, env_output: str):
     script = "\n".join([
         "set -euo pipefail", 'info() { :; }', 'warn() { echo "WARN $*" >&2; }',
         'error() { echo "ERROR $*" >&2; }', f'BACKEND_ENV="{env_file}"',
-        'IBEX_CONTAINER_URL=http://host.docker.internal:9000', fake,
-        _function("_env_val"), _function("_set_env_kv"), _function("kit_app"),
+        KIT_STUB, "kit_names", fake,
+        _function("_env_val"), _function("_set_env_kv"), _function("_unset_env_kv"), _function("kit_app"),
         re.search(r"^KIT_ENV_NAMES=.*$", DEV_SH.read_text(encoding="utf-8"), re.M).group(0),
         _function("kit_env_lines"), _function("kit_setup"),
         'kit_setup', 'echo RC=0',
@@ -437,7 +452,8 @@ def test_kit_setup_writes_only_the_kit_settings(tmp_path):
                                          "AJNA_KIT_ROLE=runtime\\nIBEX_CELL_ID=local:dev:local-1\\n"
                                          "APP_NAME=acme\\nSOMETHING_ELSE=1\\n")
     assert "RC=0" in out.stdout, out.stdout + out.stderr
-    assert "AJNA_WORKLOAD_PROOF=kit" in env and "IBEX_CELL_ID=local:dev:local-1" in env
+    # The cell id has ONE source, the kit's table (the compose sets it): never written to .env.
+    assert "AJNA_WORKLOAD_PROOF=kit" in env and "IBEX_CELL_ID" not in env
     assert "AJNA_KIT_KEY_FILE" not in env and "AJNA_KIT_ROLE" not in env
     assert "SOMETHING_ELSE" not in env and "not a kit setting" in out.stderr
 
@@ -471,7 +487,7 @@ def test_the_scheduler_token_comes_only_from_the_kit_file_on_the_backend():
         if path.exists():
             assert TOKEN not in path.read_text(encoding="utf-8"), name
     dc = _function("dc")
-    assert 'local runtime_env="$AJNA_LOCAL_DIR/kit/$app/runtime.env"' in dc
+    assert 'local runtime_env="$KIT_KEYS_DIR/kit/$app/runtime.env"' in dc
     assert 'AJNA_KIT_RUNTIME_ENV="$runtime_env"' in dc
 
 
@@ -483,7 +499,7 @@ def _runtime_env_check(tmp_path, mode=None):
         f.write_text("X=1\n", encoding="utf-8")
         f.chmod(mode)
     script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
-                        f'AJNA_LOCAL_DIR="{local}"', "kit_app() { echo acme; }",
+                        f'KIT_KEYS_DIR="{local}"', "kit_app() { echo acme; }",
                         _function("kit_runtime_env"),
                         "kit_runtime_env", "echo RC=0"])
     return _bash(script, env={"PATH": "/usr/bin:/bin"})
@@ -532,8 +548,11 @@ def _compose_config(tmp_path, runtime_env: Path, deploy_env: Path = None):
            "AJNA_LOCAL_CERTS": str(tmp_path), "AJNA_SDK_PATH": str(tmp_path),
            "AJNA_BRICKS_PATH": str(tmp_path),
            # Required by the ui service (dev.sh ui_lock_hash sets it): set here as dev.sh would.
-           "UI_LOCK_HASH": "0" * 64}
-    return subprocess.run([DOCKER, "compose", "-p", "acme", "--profile", "deploy", "-f",
+           "UI_LOCK_HASH": "0" * 64,
+           # The kit's names, as dc() passes them (kit_instance.py, a cell-1 app in "main").
+           "KIT_APP_PORT_BACKEND": "8000", "KIT_APP_PORT_UI": "5173", "KIT_ZONE": "main.kit.test",
+           "KIT_APP_CELL_ID": "local:dev:local-1"}
+    return subprocess.run([DOCKER, "compose", "-p", "acme-main", "--profile", "deploy", "-f",
                            str(project / "docker-compose.local.yml"), "--env-file", os.devnull,
                            "config", "--format", "json"], capture_output=True, text=True,
                           env=env, timeout=60, cwd=str(project))
@@ -650,7 +669,7 @@ def _kit_deploy_env(tmp_path, runtime_env=KIT_RUNTIME_ENV):
     if runtime_env is not None:
         (local / "kit" / "acme" / "runtime.env").write_text(runtime_env, encoding="utf-8")
     script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
-                        f'AJNA_LOCAL_DIR="{local}"', f'SCRIPT_DIR="{root}"',
+                        f'KIT_KEYS_DIR="{local}"', f'SCRIPT_DIR="{root}"',
                         "kit_app() { echo acme; }", _function("kit_deploy_env"),
                         "kit_deploy_env", "echo RC=0"])
     out = _bash(script, env={"PATH": "/usr/bin:/bin"})
@@ -723,14 +742,14 @@ def test_compose_gives_the_deploy_service_the_login_settings_only(tmp_path):
 def _reset_db(tmp_path, arg="", volumes=("ibex-db-local_minio_data",), holders=None,
               list_fails=False):
     """cmd_reset_db with stubs. ``ibex_start`` READS $PORT_BACKEND under `set -u`, as the real
-    one does (its port-squat check), so a path that skips load_ports fails here as it failed in
+    one does (its port-squat check), so a path that skips kit_names fails here as it failed in
     the reset window. ``holders`` maps a volume to the container names that still hold it."""
     log = tmp_path / "calls.log"
     holders = holders or {}
     stubs = [f'{name}() {{ echo {name} >> "{log}"; }}' for name in
              ("check_docker", "ibex_stop", "check_current", "kit_admin_key", "cmd_start",
               "kit_setup")]
-    stubs.append(f'load_ports() {{ echo load_ports >> "{log}"; PORT_BACKEND=8000; PORT_UI=5173; }}')
+    stubs.append(KIT_STUB[:-1] + f'echo kit_names >> "{log}"; }}')
     stubs.append(f'ibex_start() {{ : "$PORT_BACKEND"; echo ibex_start >> "{log}"; }}')
     cases = "".join(f'      *"volume={v}"*) printf "%s\\n" {" ".join(h)} ;;\n'
                     for v, h in holders.items())
@@ -763,8 +782,8 @@ def _reset_db(tmp_path, arg="", volumes=("ibex-db-local_minio_data",), holders=N
 def test_reset_db_data_only_starts_the_data_service_and_nothing_else(tmp_path):
     out, calls, removed = _reset_db(tmp_path, "--data-only")
     assert "RC=0" in out.stdout, out.stderr
-    # load_ports FIRST: ibex_start reads PORT_BACKEND (the reset window's step 1 failed here).
-    assert calls == ["check_docker", "load_ports", "ibex_stop", "check_current", "kit_admin_key",
+    # kit_names FIRST: ibex_start reads PORT_BACKEND (the reset window's step 1 failed here).
+    assert calls == ["check_docker", "kit_names", "ibex_stop", "check_current", "kit_admin_key",
                      "ibex_start"]
     assert removed == ["ibex-db-local_minio_data"]
 
@@ -773,7 +792,7 @@ def test_reset_db_data_only_starts_the_data_service_and_nothing_else(tmp_path):
 def test_reset_db_without_a_flag_still_restarts_the_app(tmp_path):
     out, calls, _ = _reset_db(tmp_path)
     assert "RC=0" in out.stdout, out.stderr
-    assert calls == ["check_docker", "load_ports", "ibex_stop", "cmd_start"]
+    assert calls == ["check_docker", "kit_names", "ibex_stop", "cmd_start"]
 
 
 @pytest.mark.skipif(not BASH, reason="needs bash")
@@ -839,7 +858,7 @@ def _ibex_start(tmp_path, init_code=0, squatter="", no_init=0, containers=None,
         "set -euo pipefail",
         'info() { :; }', 'warn() { echo "WARN $*" >&2; }', 'error() { echo "ERROR $*" >&2; }',
         "sleep() { :; }", "ibex_clone_if_missing() { :; }", "ibex_available() { return 0; }",
-        'IBEX_LOCAL_URL="http://localhost:9000"; PORT_BACKEND=8000; PORT_UI=5173',
+        KIT_STUB, "kit_names",
         f"INIT_WAIT_S={wait_s}",
         f'curl() {{ [ -f "{up}" ]; }}',
         # docker: ps (squatter), rm, and inspect (created+id, the state per poll, the exit code)
@@ -939,7 +958,7 @@ def _fingerprint(tmp_path, data_id="cid-1", key="KEY-A", env="TOKEN=a", data_fai
         (local / "kit" / "acme" / "runtime.env").write_text(env, encoding="utf-8")
     script = "\n".join([
         "set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
-        f'AJNA_LOCAL_DIR="{local}"', "kit_app() { echo acme; }",
+        f'KIT_KEYS_DIR="{local}"', "kit_app() { echo acme; }", KIT_STUB, "kit_names",
         f'docker() {{ {"return 1" if data_fails else f"echo {data_id}"}; }}',
         _function("_sha256"), _function("backend_runtime_fingerprint"),
         "backend_runtime_fingerprint",
@@ -988,13 +1007,13 @@ def _ibex_stop(tmp_path, project_ids=(), named_ids=(), rm_fails=False):
     script = "\n".join([
         "set -euo pipefail",
         'info() { :; }', 'warn() { :; }', 'error() { echo "ERROR $*" >&2; }',
-        "ibex_available() { return 0; }",
+        "ibex_available() { return 0; }", KIT_STUB, "kit_names",
         f'dc_ibex() {{ echo "dc_ibex $*" >> "{log}"; return 1; }}',
         "docker() {",
         f'  echo "docker $*" >> "{log}"',
         '  case "$*" in',
         f'    *"label=com.docker.compose.project=ibex-db-local"*) printf "%s\\n" {" ".join(project_ids)} ;;',
-        f'    *"name=ibex-local-"*) printf "%s\\n" {" ".join(named_ids)} ;;',
+        f'    *"name=^ibex-local-"*) printf "%s\\n" {" ".join(named_ids)} ;;',
         f'    "rm -f"*) return {1 if rm_fails else 0} ;;',
         "  esac",
         "}",
@@ -1044,7 +1063,7 @@ def _record_check(tmp_path, kit_lines, env_lines):
         "IBEX_SCHEDULER_URL=https://scheduler.localtest.me\n" + (kit_lines or ""), encoding="utf-8")
     (root / ".env").write_text("APP_NAME=acme\n" + (env_lines or ""), encoding="utf-8")
     script = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
-                        f'AJNA_LOCAL_DIR="{local}"', f'BACKEND_ENV="{root}/.env"',
+                        f'KIT_KEYS_DIR="{local}"', f'BACKEND_ENV="{root}/.env"',
                         'KIT_RECORD_SETTINGS="APP_PREFIX AJNA_DATA_AREA"',
                         "kit_app() { echo acme; }", _function("_env_val"),
                         _function("kit_record_settings_check"), "kit_record_settings_check",
@@ -1100,7 +1119,7 @@ def _health_script(tmp_path: Path, runtime_env: str | None) -> str:
         '  case "$a" in @*) echo "HEADER $(cat "${a#@}")";; esac; done; }\n'
     )
     return "\n".join([
-        "set -euo pipefail", f'AJNA_LOCAL_DIR="{kit}"', "PORT_BACKEND=18000",
+        "set -euo pipefail", f'KIT_KEYS_DIR="{kit}"', "PORT_BACKEND=18000",
         "kit_app() { echo acme; }", stub, _function("_env_val"),
         _function("kit_origin_secret"), _function("backend_health"), "backend_health",
     ])
@@ -1158,9 +1177,9 @@ def test_the_local_ports_listen_on_loopback_unless_named():
 
 
 def test_the_ui_gets_the_kit_zone_for_its_allowed_hosts():
-    """A kit on a real zone (AJNA_LOCAL_ZONE) sends that host name to the dev server; the UI's
-    dev-server-hosts.ts allows it only when the container has the zone. Unset: localtest.me."""
-    assert "      AJNA_LOCAL_ZONE: ${AJNA_LOCAL_ZONE:-localtest.me}\n" in _service("ui")
+    """The kit instance's zone (KIT_ZONE = <instance>.<AJNA_LOCAL_ZONE>) is the host name the dev
+    server allows (the UI's dev-server-hosts.ts). Required: no default zone."""
+    assert "      AJNA_LOCAL_ZONE: ${KIT_ZONE:?dev.sh sets KIT_ZONE}\n" in _service("ui")
 
 
 # ── The UI reinstalls when its lockfile changes (2026-12-04) ───────────────────────────────────
@@ -1191,8 +1210,8 @@ def test_dc_passes_the_ui_lockfiles_hash(tmp_path, lockfile):
     (tmp_path / ".local").mkdir()
     script = "\n".join([
         "set -euo pipefail",
-        f'SCRIPT_DIR="{tmp_path}"; AJNA_LOCAL_DIR="{local}"; PROJECT_NAME=acme; PLUGINS_DIR=/nope; COMPOSE_FILE=c.yml; UI_DIR="{ui}"; AJNA_SDK_PATH=/s; AJNA_BRICKS_PATH=/b',
-        "load_ports() { PORT_BACKEND=8000; PORT_UI=5173; }",
+        f'SCRIPT_DIR="{tmp_path}"; KIT_KEYS_DIR="{local}"; PROJECT_NAME=acme; PLUGINS_DIR=/nope; COMPOSE_FILE=c.yml; UI_DIR="{ui}"; AJNA_SDK_PATH=/s; AJNA_BRICKS_PATH=/b',
+        KIT_STUB,
         "kit_app() { echo acme; }", "local_pkg_version() { echo 0; }",
         'docker() { echo "UI_LOCK_HASH=$UI_LOCK_HASH"; }',
         _function("_sha256"), _function("ui_lock_hash"), _function("dc"), "dc config",

@@ -19,8 +19,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 _remote_repo="$(git -C "$SCRIPT_DIR" remote get-url origin 2>/dev/null | sed -E 's#.*/##; s#\.git$##' || true)"
 PROJECT_NAME="${PROJECT_NAME:-$(basename "${_remote_repo:-$SCRIPT_DIR}" | sed 's/-backend$//')}"
 COMPOSE_FILE="$SCRIPT_DIR/docker-compose.local.yml"
-PORTS_FILE="$SCRIPT_DIR/.dev_ports"
-# Marker that db-setup has run. Survives 'stop' (unlike .dev_ports) so setup runs once,
+# Marker that db-setup has run. Survives 'stop' so setup runs once,
 # not on every restart. Removed by 'reset-db' to force a fresh setup.
 SETUP_MARKER="$SCRIPT_DIR/.db_setup_done"
 # .env lives alongside dev.sh inside {app}-backend/
@@ -38,16 +37,13 @@ PLUGINS_DIR="${PLUGINS_DIR:-$SCRIPT_DIR/../${PROJECT_NAME}-plugins}"
 UI_ENV="$UI_DIR/.env"
 UI_ENV_EXAMPLE="$UI_DIR/.env.example"
 
-# ── Sibling-repo base directory ───────────────────────────────────────────────
-# ALWAYS resolved relative to THIS backend — no dependency on a ~/ajna folder, so a new
-# developer can clone {app}-backend anywhere and it just works. Layout:
-#   <root>/ibex/                              ← SDK + IbexDB stack (auto-cloned here)
-#   <root>/<workspace>/{app}-backend  ← this repo (dev.sh runs here)
-#   <root>/india_qr_code_ibex/${PROJECT_NAME}-ui
-# SCRIPT_DIR is .../<workspace>/{app}-backend, so ../../ is <root>.
-# Override with the IBEX_BASE env var only if you keep the ibex repos elsewhere.
-_REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
-IBEX_BASE="${IBEX_BASE:-$_REPO_ROOT/ibex}"
+# ── The platform checkouts: IBEX_BASE (REQUIRED, no default) ─────────────────────
+# IBEX_BASE is the folder that holds the platform repos (ajna-cloud-sdk, ajna-cloud-bricks,
+# ibex-db-lambda, ...). It has no default: a missing one is refused by name (IBEX_BASE_MISSING)
+# by every command that needs it (require_ibex_base). The kit's naming table is found ONLY at
+# $IBEX_BASE/ajna-cloud-bricks/local/scripts/kit_instance.py.
+IBEX_BASE="${IBEX_BASE:-}"
+KIT_INSTANCE_PY="${IBEX_BASE:-}/ajna-cloud-bricks/local/scripts/kit_instance.py"
 
 # SDK path resolution (checked in order):
 #   1. AJNA_SDK_PATH env var (explicit override)
@@ -63,16 +59,9 @@ if [ -z "${AJNA_SDK_PATH:-}" ]; then
   fi
 fi
 
-# ajna-cloud-bricks: REQUIRED and mounted for hot reload like the SDK (AJNA_BRICKS_PATH, else
-# $IBEX_BASE/ajna-cloud-bricks). The local adapters live there (secrets.env, the oidc login).
-AJNA_BRICKS_PATH="${AJNA_BRICKS_PATH:-$IBEX_BASE/ajna-cloud-bricks}"
-
-# Read the FastAPI host port directly from ibex-db-lambda's compose file (e.g. "9000:8000" → 9000)
-# Falls back to 9000 if the compose file is absent or the pattern isn't found.
-_ibex_port() {
-  grep -A5 'container_name: ibex-local-fastapi' "$IBEX_COMPOSE_FILE" 2>/dev/null \
-    | grep -o '"[0-9]*:8000"' | head -1 | tr -d '"' | cut -d: -f1
-}
+# ajna-cloud-bricks: REQUIRED and mounted for hot reload like the SDK, ONLY at
+# $IBEX_BASE/ajna-cloud-bricks (no other path). The local adapters and the kit live there.
+AJNA_BRICKS_PATH="$IBEX_BASE/ajna-cloud-bricks"
 
 # IbexDB local stack path resolution:  env var override → derived path → empty.
 # Defined as a function so it can be re-run after an auto-clone makes the repo appear.
@@ -86,12 +75,8 @@ resolve_ibex_paths() {
     IBEX_LAMBDA_PATH=""
   fi
   IBEX_COMPOSE_FILE="${IBEX_LAMBDA_PATH}/docker-compose.local.yml"
-  local p
-  p=$( [ -f "$IBEX_COMPOSE_FILE" ] && _ibex_port || true )
-  # IBEX_LOCAL_URL: used by dev.sh itself (health checks from the host)
-  IBEX_LOCAL_URL="http://localhost:${p:-9000}"
-  # IBEX_CONTAINER_URL: used inside the backend container to reach the ibex stack on the host
-  IBEX_CONTAINER_URL="http://host.docker.internal:${p:-9000}"
+  # The data service's URLs (IBEX_LOCAL_URL from the host, IBEX_CONTAINER_URL from a container)
+  # are the app's CELL's, from the kit's table (kit_names): never a fixed port.
 }
 resolve_ibex_paths
 
@@ -147,8 +132,6 @@ PULL_REPOS=(
 )
 
 # Default preferred ports (will find next free one if taken)
-DEFAULT_BACKEND=8000
-DEFAULT_UI=5173
 
 # ── Colours ──────────────────────────────────────────────────────────────────
 GREEN='\033[0;32m'; YELLOW='\033[1;33m'; RED='\033[0;31m'; CYAN='\033[0;36m'; NC='\033[0m'
@@ -157,56 +140,10 @@ warn()    { echo -e "${YELLOW}[dev]${NC} $*"; }
 error()   { echo -e "${RED}[dev]${NC} $*" >&2; }
 section() { echo -e "\n${CYAN}── $* ──${NC}"; }
 
-# ── Port detection ────────────────────────────────────────────────────────────
-find_free_port() {
-  local port=$1
-  while lsof -iTCP:"$port" -sTCP:LISTEN -t &>/dev/null 2>&1; do
-    port=$((port + 1))
-  done
-  echo "$port"
-}
-
-# Deterministic per-app port offset (0-99) derived from the app name. Two different apps get
-# different offsets, so they run SIDE BY SIDE without colliding; the SAME app always gets the same
-# ports, so each app's URLs stay consistent across runs. (cksum is POSIX — same on macOS + Linux.)
-_app_port_offset() {
-  local h; h=$(printf '%s' "$PROJECT_NAME" | cksum | cut -d' ' -f1)
-  echo $(( h % 100 ))
-}
-
-resolve_ports() {
-  # Fixed, predictable ports — no auto-shifting. The team wants consistent URLs
-  # (backend :8000, UI :5173) every run. dev.sh recreates its OWN containers on these
-  # ports without conflict (same compose project). If a FOREIGN process holds one, warn
-  # clearly rather than silently shifting (which previously persisted into .dev_ports).
-  # Override with PORT_BACKEND_OVERRIDE / PORT_UI_OVERRIDE if you truly need to.
-  local off; off=$(_app_port_offset)
-  PORT_BACKEND=${PORT_BACKEND_OVERRIDE:-$(( DEFAULT_BACKEND + off ))}
-  PORT_UI=${PORT_UI_OVERRIDE:-$(( DEFAULT_UI + off ))}
-
-  for pair in "backend:$PORT_BACKEND" "UI:$PORT_UI"; do
-    local nm=${pair%%:*} pt=${pair##*:}
-    if lsof -iTCP:"$pt" -sTCP:LISTEN -t &>/dev/null 2>&1 \
-       && ! docker ps --format '{{.Ports}}' 2>/dev/null | grep -q ":$pt->"; then
-      warn "Port $pt ($nm) is held by a non-dev.sh process — free it (or set PORT_BACKEND_OVERRIDE / PORT_UI_OVERRIDE)."
-    fi
-  done
-
-  cat > "$PORTS_FILE" <<EOF
-PORT_BACKEND=$PORT_BACKEND
-PORT_UI=$PORT_UI
-EOF
-}
-
-load_ports() {
-  if [ -f "$PORTS_FILE" ]; then
-    # shellcheck source=/dev/null
-    source "$PORTS_FILE"
-  else
-    PORT_BACKEND=$DEFAULT_BACKEND
-    PORT_UI=$DEFAULT_UI
-  fi
-}
+# ── Ports ─────────────────────────────────────────────────────────────────────
+# The app's host ports are the kit's (kit_names: KIT_APP_PORT_BACKEND / KIT_APP_PORT_UI, one pair
+# per app and kit instance). Nothing is probed or remembered: two apps, and two
+# kit instances, never collide because the one table gives each its own.
 
 # Free dev.sh's published ports from leftover/stale containers before bringing
 # services up. After a crashed run or a wedged OrbStack/Docker daemon, an old
@@ -220,26 +157,24 @@ load_ports() {
 # backend used to remove the running UI).
 preflight_free_ports() {
   command -v docker &>/dev/null || return 0
-  local only="${1:-}" pair nm pt cid cname cstate cproj nm_uc
+  local only="${1:-}" pair nm pt cid cname cstate cproj
   for pair in "backend:$PORT_BACKEND" "UI:$PORT_UI"; do
     nm=${pair%%:*}; pt=${pair##*:}
     if [ -n "$only" ] && [ "$(printf '%s' "$nm" | tr '[:upper:]' '[:lower:]')" != "$only" ]; then
       continue
     fi
-    # Uppercase via tr (NOT ${nm^^}) — macOS ships bash 3.2 where ^^ is a "bad substitution".
-    nm_uc=$(printf '%s' "$nm" | tr '[:lower:]' '[:upper:]')
     for cid in $(docker ps -aq --filter "publish=${pt}" 2>/dev/null); do
       cname=$(docker inspect -f '{{.Name}}' "$cid" 2>/dev/null | sed 's#^/##')
       cstate=$(docker inspect -f '{{.State.Status}}' "$cid" 2>/dev/null)
       cproj=$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$cid" 2>/dev/null)
-      if [ "$cproj" = "$PROJECT_NAME" ] && [ "$cstate" = "running" ]; then
+      if [ "$cproj" = "$KIT_APP_PROJECT" ] && [ "$cstate" = "running" ]; then
         continue
       elif [ "$cstate" != "running" ]; then
         warn "Freeing port ${pt} (${nm}): removing ${cstate:-stale} container '${cname:-$cid}'"
         docker rm -f "$cid" &>/dev/null || true
       else
         warn "Port ${pt} (${nm}) is held by RUNNING container '${cname}' (compose project '${cproj:-none}')."
-        warn "  → stop it:  docker stop ${cname}    — or set PORT_${nm_uc}_OVERRIDE to use a different port."
+        warn "  → stop it:  docker stop ${cname}"
       fi
     done
   done
@@ -339,9 +274,10 @@ ibex_available() {
   [ -n "$IBEX_LAMBDA_PATH" ] && [ -f "$IBEX_COMPOSE_FILE" ]
 }
 
-# Run docker compose against the ibex-db-lambda stack
+# Run docker compose against the app's data CELL, as the kit before #309 starts it (ibex-db-lambda
+# #591): its project and compose files come from the one table, kit_cell_pre309.
 dc_ibex() {
-  docker compose -p ibex-db-local -f "$IBEX_COMPOSE_FILE" "$@"
+  docker compose -p "$KIT_APP_CELL_PROJECT" "${KIT_APP_CELL_COMPOSE_FILES[@]}" "$@"
 }
 
 # Decide whether to use the local IbexDB stack. Honors IBEX_MODE (auto|local|remote):
@@ -447,17 +383,15 @@ ibex_start() {
     error "  on purpose, run with IBEX_MODE=remote."
     exit 1
   fi
-  # Self-heal (general, not service-specific): the shared IbexDB stack must NEVER
-  # publish a host port that an app needs (PORT_BACKEND/PORT_UI) — its services
-  # live on 9000/9005/9006/8181/8100. If ANY ibex-local-* container is squatting
-  # on one of our app ports (e.g. an older DynamoDB still on :8000 before it moved
-  # to :8100), evict it and let `up` recreate it on its own compose port. Runs
-  # BEFORE the "reuse if healthy" shortcut, which would otherwise pin the stale
-  # mapping forever. Keyed off the app's ports, so it covers any such collision.
+  # Self-heal (general, not service-specific): the cell must NEVER publish a host port that the
+  # app needs (PORT_BACKEND/PORT_UI). If any of the cell's containers (its kit prefix) squats on
+  # one, evict it and let `up` recreate it on its own port. Runs BEFORE the "reuse if healthy"
+  # shortcut, which would otherwise pin the stale mapping forever.
   local _p _squat=""
   for _p in "$PORT_BACKEND" "$PORT_UI"; do
     _squat="$_squat $(docker ps --format '{{.Names}} {{.Ports}}' 2>/dev/null \
-      | awk -v pat=":${_p}->" '$0 ~ pat && $1 ~ /^ibex-local-/ {print $1}')"
+      | awk -v pat=":${_p}->" -v pre="$KIT_APP_CELL_CONTAINER_PREFIX" \
+          '$0 ~ pat && index($1, pre) == 1 {print $1}')"
   done
   _squat=$(echo $_squat | xargs 2>/dev/null)
   if [ -n "$_squat" ]; then
@@ -470,10 +404,10 @@ ibex_start() {
     info "IbexDB local stack already running at $IBEX_LOCAL_URL (reusing)"
     return
   fi
-  # Clear any stale ibex-local-* containers (left by an interrupted run, or started
-  # outside this compose project) so 'up' creates cleanly without a name conflict.
+  # Clear any stale container of the cell (left by an interrupted run, or started outside its
+  # compose project) so 'up' creates cleanly without a name conflict.
   local stale
-  stale=$(docker ps -aq --filter "name=ibex-local-" 2>/dev/null || true)
+  stale=$(docker ps -aq --filter "name=^${KIT_APP_CELL_CONTAINER_PREFIX}" 2>/dev/null || true)
   [ -n "$stale" ] && docker rm -f $stale >/dev/null 2>&1 || true
   info "Starting IbexDB local stack (MinIO + Iceberg + FastAPI) ..."
   dc_ibex up -d --build fastapi minio minio-init iceberg-rest
@@ -507,7 +441,7 @@ ibex_start() {
   init_code="$(docker inspect -f '{{.State.ExitCode}}' "$init_cid")" \
     || { error "IbexDB local stack: could not read the bucket step's (minio-init) exit code"; exit 1; }
   if [ "$init_code" != "0" ]; then
-    error "IbexDB local stack: the bucket step (minio-init) exited $init_code — see: docker compose -p ibex-db-local logs minio-init"
+    error "IbexDB local stack: the bucket step (minio-init) exited $init_code — see: docker compose -p $KIT_APP_CELL_PROJECT logs minio-init"
     exit 1
   fi
   # Wait for FastAPI to be healthy
@@ -518,21 +452,21 @@ ibex_start() {
   if curl -sf "$IBEX_LOCAL_URL/health" &>/dev/null; then
     info "IbexDB local stack ready at $IBEX_LOCAL_URL"
   else
-    error "IbexDB local stack did not become healthy — see: docker logs ibex-local-fastapi"
+    error "IbexDB local stack did not become healthy — see: docker logs ${KIT_APP_CELL_CONTAINER_PREFIX}fastapi"
     exit 1
   fi
 }
 
 ibex_stop() {
   info "Stopping IbexDB local stack ..."
-  # Every container of the data service's compose project, by its label (the one-shots
-  # kek-init and minio-init included), and any ibex-local-* container started outside it.
+  # Every container of the cell's compose project, by its label (the one-shots kek-init and
+  # minio-init included), and any container with the cell's kit prefix started outside it.
   # Not `compose down`: it must interpolate the stack's settings (its admin key), which a
   # reset loads only after this stop, and its failure was hidden (2>/dev/null || true), so the
   # one-shots kept holding the KEK volume. A failed listing or removal is an error.
   local ids
-  ids="$( { docker ps -aq --filter "label=com.docker.compose.project=ibex-db-local" \
-            && docker ps -aq --filter "name=ibex-local-"; } | sort -u )" \
+  ids="$( { docker ps -aq --filter "label=com.docker.compose.project=$KIT_APP_CELL_PROJECT" \
+            && docker ps -aq --filter "name=^${KIT_APP_CELL_CONTAINER_PREFIX}"; } | sort -u )" \
     || { error "Could not list the local IbexDB containers (is Docker up?)"; return 1; }
   [ -n "$ids" ] || return 0
   # shellcheck disable=SC2086  # one id per word
@@ -540,36 +474,111 @@ ibex_stop() {
     || { error "Could not remove the local IbexDB containers: $(echo $ids)"; return 1; }
 }
 
-# Point the backend at the local ibex stack by overriding IBEX_API_URL in .env.
-# The backend runs inside Docker, so it must use host.docker.internal to reach
-# the ibex stack on the host — not localhost (which is the container itself).
+# Point the backend at the app's cell by overriding IBEX_API_URL in .env. The backend runs inside
+# Docker, so it reaches the cell through the host on the cell's API port (the kit before #309).
 # Set a single .env key to a value, creating the line if absent. Marks IBEX_ENV_CHANGED=1
 # only when the value actually changed — so callers can force a backend recreate (Docker
 # Compose does NOT recreate a running container when env_file *contents* change, so a stale
 # container would otherwise keep the old value until a manual stop/start).
+# ── The kit's names: ONE table (ajna-cloud-bricks local/scripts/kit_instance.py) ──────────────
+# Every kit name comes from `kit_instance.py --shell --app <app>`: the app's compose project, its
+# ports, its data CELL (the kit's runner record "data_region": Taksha's is local-2) and that cell's
+# URLs, the key folder and the cell's admin-key file. Nothing has a default. KIT_INSTANCE names the
+# kit instance (main, kit2) and is REQUIRED (KIT_INSTANCE_MISSING); IBEX_BASE is required, and
+# the table is read only from $IBEX_BASE/ajna-cloud-bricks. A missing name is refused by name.
+
+# IBEX_BASE, required (no default; a refusal by name).
+require_ibex_base() {
+  [ -n "${IBEX_BASE:-}" ] || { error "IBEX_BASE_MISSING: set IBEX_BASE to the folder of the platform checkouts (ajna-cloud-sdk, ajna-cloud-bricks, ibex-db-lambda, ...): it has no default"; return 1; }
+}
+
+# THE KIT BEFORE #309 (13e's kit; ibex-db-lambda #591): its two data cells still run under fixed
+# names, not the instance's KIT_CELLn_* ones. This table is the ONE place they are named, keyed by
+# the app's cell from the kit's table (KIT_APP_CELL), and the #309 cut-over PR replaces it with
+# `kit_instance.py --shell --cell <n>` (ibex-db-lambda #598). An unknown cell is refused by name.
+kit_cell_pre309() {
+  case "$KIT_APP_CELL" in
+    local-1) KIT_APP_CELL_PROJECT=ibex-db-local; KIT_APP_CELL_CONTAINER_PREFIX=ibex-local-
+             KIT_APP_CELL_COMPOSE_FILES=(-f "$IBEX_COMPOSE_FILE") ;;
+    local-2) KIT_APP_CELL_PROJECT=ibex-db-local-2; KIT_APP_CELL_CONTAINER_PREFIX=ibex-local-2-
+             KIT_APP_CELL_COMPOSE_FILES=(-f "$IBEX_COMPOSE_FILE" -f "${IBEX_LAMBDA_PATH}/docker-compose.cell-local-2.yml") ;;
+    *) error "KIT_APP_CELL=$KIT_APP_CELL: the kit before #309 has the cells local-1 and local-2 only: refused"; return 1 ;;
+  esac
+}
+
+# The names every kit flow needs, from the kit's table: all of them, or a refusal by name.
+KIT_NAMES_NEEDED="KIT_APP KIT_ZONE KIT_STATE_DIR KIT_KEYS_DIR KIT_APP_PROJECT KIT_APP_PORT_BACKEND KIT_APP_PORT_UI KIT_APP_CELL KIT_APP_CELL_ID KIT_APP_CELL_PORT_API KIT_APP_DATA_URL_HOST KIT_APP_ADMIN_KEY_FILE"
+kit_names() {
+  require_ibex_base || return 1
+  [ -n "${KIT_INSTANCE:-}" ] || { error "KIT_INSTANCE_MISSING: set KIT_INSTANCE to the kit instance (main, kit2): every kit name comes from it, and it has no default"; return 1; }
+  [ -f "$KIT_INSTANCE_PY" ] || { error "KIT_INSTANCE_SCRIPT_MISSING: $KIT_INSTANCE_PY is missing (the kit's naming table lives only in \$IBEX_BASE/ajna-cloud-bricks)"; return 1; }
+  local app names name n cell
+  app="$(kit_app)" || return 1
+  names="$(python3 "$KIT_INSTANCE_PY" --shell --app "$app")" \
+    || { error "kit_instance.py refused $app in $KIT_INSTANCE (see above)"; return 1; }
+  eval "$names"
+  for name in $KIT_NAMES_NEEDED; do
+    [ -n "${!name:-}" ] || { error "$name is not set by kit_instance.py --shell --app $app: refused (no default)"; return 1; }
+  done
+  # The app's cell in the instance's table: its number (KIT_CELLn_* = its ports). Read from the
+  # table, never parsed from a name.
+  KIT_APP_CELL_N=""; n=1
+  while cell="KIT_CELL${n}_ID"; [ -n "${!cell:-}" ]; do
+    if [ "${!cell}" = "$KIT_APP_CELL_ID" ]; then KIT_APP_CELL_N=$n; break; fi
+    n=$((n + 1))
+  done
+  [ -n "$KIT_APP_CELL_N" ] || { error "KIT_APP_CELL_ID=$KIT_APP_CELL_ID is not a cell of the kit instance $KIT_INSTANCE: refused"; return 1; }
+  kit_cell_pre309 || return 1
+  # The cell's admin-key file lies directly in the ONE folder kit_local mounts (KIT_KEYS_DIR, at
+  # /ajna-local): kit_local sees it as /ajna-local/<file>. Any other place is refused by name.
+  [ "$(dirname "$KIT_APP_ADMIN_KEY_FILE")" = "$KIT_KEYS_DIR" ] \
+    || { error "KIT_APP_ADMIN_KEY_FILE=$KIT_APP_ADMIN_KEY_FILE is not directly in KIT_KEYS_DIR=$KIT_KEYS_DIR (the folder kit_local mounts): refused"; return 1; }
+  KIT_APP_ADMIN_KEY_IN_KIT_LOCAL="/ajna-local/$(basename "$KIT_APP_ADMIN_KEY_FILE")"
+  IBEX_LOCAL_URL="$KIT_APP_DATA_URL_HOST"
+  # The kit before #309 (13e's): an app container reaches its cell through the host, on the cell's
+  # API port. KIT_APP_DATA_URL_CONTAINER (the #309 cell network) is NOT used yet: the #309
+  # cut-over PR switches to it, with the cell start below.
+  IBEX_CONTAINER_URL="http://host.docker.internal:$KIT_APP_CELL_PORT_API"
+  PORT_BACKEND="$KIT_APP_PORT_BACKEND"
+  PORT_UI="$KIT_APP_PORT_UI"
+  KIT_NAMES_LOADED=1
+}
+
+# The app's OWN old stack (the names before KIT_INSTANCE), refused by the kit's module: exit 3
+# prints the module's lines (what it found and the one delete command) and stops the start; 0
+# continues. App-only: it never names the kit's or the cells' resources (the kit-level check runs
+# at the kit's cut-over). dev.sh never deletes anything itself.
+kit_refuse_legacy() {
+  local rc=0
+  python3 "$KIT_INSTANCE_PY" --refuse-legacy --app-only --old-project "$PROJECT_NAME" || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) error "$PROJECT_NAME has an old stack under the names before KIT_INSTANCE (above): delete it with the command shown, then start again"; return 1 ;;
+    *) error "kit_instance.py --refuse-legacy failed (exit $rc)"; return 1 ;;
+  esac
+}
+
 # ── Local tokens: the kit workload proof (SDK ajna_cloud.kit_local, docs/LOCAL_DEV_TOKENS.md) ──
 # The SDK is token only, and a laptop has no AWS: the app proves itself to the local data
-# service with its own P-256 kit key. ajna_cloud.kit_local makes the per-developer admin key and
-# the app's two keys (runtime, deploy) in ONE owner-only folder outside every repo
-# (AJNA_LOCAL_DIR, default ~/.ajna/local), registers the public keys with the local data service,
-# and prints the app's env lines. It runs in the base image (it has the crypto library) from the
-# mounted SDK, so the host needs nothing but Docker.
-AJNA_LOCAL_DIR="${AJNA_LOCAL_DIR:-$HOME/.ajna/local}"
-
+# service with its own P-256 kit key. ajna_cloud.kit_local makes the cell's admin-key file and
+# the app's two keys (runtime, deploy) in ONE owner-only folder outside every repo (KIT_KEYS_DIR,
+# from the kit's table), registers the public keys with the app's cell, and prints the app's env
+# lines. It runs in the base image (it has the crypto library) from the mounted SDK, so the host
+# needs nothing but Docker.
 kit_local() {
   local img
   img="$(awk '/BASE_IMAGE:[[:space:]]*ghcr\.io/{print $2; exit}' "$COMPOSE_FILE" 2>/dev/null)"
   [ -n "$img" ] || { error "No BASE_IMAGE in $COMPOSE_FILE"; return 1; }
-  mkdir -p "$AJNA_LOCAL_DIR" && chmod 700 "$AJNA_LOCAL_DIR"
+  mkdir -p "$KIT_KEYS_DIR" && chmod 700 "$KIT_KEYS_DIR"
   docker run --rm --entrypoint python \
     -e PYTHONPATH=/ajna-cloud-sdk -e PYTHONDONTWRITEBYTECODE=1 \
-    -v "$AJNA_SDK_PATH":/ajna-cloud-sdk:ro -v "$AJNA_LOCAL_DIR":/ajna-local \
+    -v "$AJNA_SDK_PATH":/ajna-cloud-sdk:ro -v "$KIT_KEYS_DIR":/ajna-local \
     "$img" -m ajna_cloud.kit_local --dir /ajna-local "$@"
 }
 
 # The app's REGISTRY id: APP_NAME, required (the SDK reads only APP_NAME; never APP_PREFIX). The
-# kit identity, the install and the data area all use it, as the cockpit does in the cloud.
-# APP_PREFIX names only the app's secrets prefix.
+# kit identity, the install, the data area and the kit's table (kit_names) all use it, as the
+# cockpit does in the cloud. APP_PREFIX names only the app's secrets prefix.
 kit_app() {
   local app
   app=$(_env_val APP_NAME "$BACKEND_ENV" | tr -d ' ')
@@ -577,41 +586,47 @@ kit_app() {
   printf '%s\n' "$app"
 }
 
-# Export the local data service's admin key into THIS process only (the compose needs it; it is
-# never written into a repo or a log).
+# Export the app's cell's admin key into THIS process only (the compose needs it; it is never
+# written into a repo or a log). The cell's own file, from the kit's table (kit_names first).
 kit_admin_key() {
-  IBEX_ADMIN_KEY="$(kit_local admin-key --print)" || { error "kit_local admin-key failed"; return 1; }
+  IBEX_ADMIN_KEY="$(kit_local admin-key --admin-key-file "$KIT_APP_ADMIN_KEY_IN_KIT_LOCAL" --print)" \
+    || { error "kit_local admin-key failed"; return 1; }
   export IBEX_ADMIN_KEY
 }
 
 # Make and register the app's kit keys (its runtime and deploy identities; the cockpit installs
-# the app), then write the app's kit settings into .env. Only an ALLOW-LIST of names is written:
-# the key file and the role are set per service by the compose (the backend has only the runtime
-# key, the one-shot deploy service only the deploy key), and no data-service key ever reaches .env,
+# the app) in the app's CELL, then write the app's kit settings into .env. Only an ALLOW-LIST of
+# names is written: the key file and the role are set per service by the compose (the backend has
+# only the runtime key, the one-shot deploy service only the deploy key), the cell id comes from
+# the kit's table (the compose sets IBEX_CELL_ID), and no data-service key ever reaches .env,
 # whatever kit_local prints.
-KIT_ENV_NAMES="AJNA_WORKLOAD_PROOF IBEX_CELL_ID APP_NAME"
+KIT_ENV_NAMES="AJNA_WORKLOAD_PROOF APP_NAME"
 kit_setup() {
   local app line
   app="$(kit_app)"
   [ -n "$app" ] || { error "APP_NAME (the app's registry id) must be set in .env"; return 1; }
   # ONLY the kit identities. Installing the app into a tenant is the COCKPIT's tenant provision
   # (app_install), as in the cloud: dev.sh never installs, so the cockpit stays the one installer.
-  info "Kit tokens: registering $app's runtime and deploy identities (the cockpit installs the app) ..."
-  kit_local identities --app "$app" --api-url "$IBEX_CONTAINER_URL" \
-    || { error "kit_local identities failed (is the local data service running with this machine's admin key?)"; return 1; }
+  info "Kit tokens: registering $app's runtime and deploy identities in $KIT_APP_CELL_ID (the cockpit installs the app) ..."
+  kit_local identities --app "$app" --cell "$KIT_APP_CELL_ID" \
+      --admin-key-file "$KIT_APP_ADMIN_KEY_IN_KIT_LOCAL" --api-url "$IBEX_CONTAINER_URL" \
+    || { error "kit_local identities failed (is the app's cell $KIT_APP_CELL_ID running with its admin key?)"; return 1; }
   # Write only when every line passed (kit_env_lines), so a refused run leaves .env as it was.
   local lines
   lines="$(kit_env_lines "$app")" || return 1
   while IFS= read -r line; do
     [ -n "$line" ] && _set_env_kv "${line%%=*}" "${line#*=}"
   done <<< "$lines"
+  # The cell id has ONE source, the kit's table (the compose sets it): no second copy in .env.
+  _unset_env_kv IBEX_CELL_ID
 }
 
 # The app's kit settings from kit_local (KIT_ENV_NAMES only), printed as NAME=value lines. ALL of
-# kit_local's output is read and checked first: a key name anywhere refuses the whole run.
+# kit_local's output is read and checked first: a key name anywhere refuses the whole run, and so
+# does a cell id that is not the app's cell in the kit's table.
 kit_env_lines() {
   local app="$1" out line name
-  out="$(kit_local env --app "$app")" || { error "kit_local env failed"; return 1; }
+  out="$(kit_local env --app "$app" --cell "$KIT_APP_CELL_ID")" || { error "kit_local env failed"; return 1; }
   while IFS= read -r line; do
     name="${line%%=*}"
     case "$name" in
@@ -620,8 +635,15 @@ kit_env_lines() {
     esac
   done <<< "$out"
   while IFS= read -r line; do
+    case "${line%%=*}" in
+      IBEX_CELL_ID)
+        [ "${line#*=}" = "$KIT_APP_CELL_ID" ] \
+          || { error "kit_local printed IBEX_CELL_ID=${line#*=}, but the kit's table names $KIT_APP_CELL_ID: refused (.env unchanged)"; return 1; } ;;
+    esac
+  done <<< "$out"
+  while IFS= read -r line; do
     name="${line%%=*}"
-    case "$name" in ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE) continue ;; esac   # per service (compose)
+    case "$name" in ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE|IBEX_CELL_ID) continue ;; esac   # per service (compose)
     case " $KIT_ENV_NAMES " in
       *" $name "*) printf '%s\n' "$line" ;;
       *) warn "kit_local printed $name, which is not a kit setting: not used" ;;
@@ -646,10 +668,10 @@ _sha256() {
 backend_runtime_fingerprint() {
   local app data_id key env_file
   app="$(kit_app)"
-  data_id="$(docker inspect -f '{{.Id}}' ibex-local-fastapi)" \
-    || { error "Could not read the local data service's container id (ibex-local-fastapi)"; return 1; }
-  [ -n "$data_id" ] || { error "The local data service (ibex-local-fastapi) has no container id"; return 1; }
-  key="$AJNA_LOCAL_DIR/kit/$app/runtime.pem"; env_file="$AJNA_LOCAL_DIR/kit/$app/runtime.env"
+  data_id="$(docker inspect -f '{{.Id}}' "${KIT_APP_CELL_CONTAINER_PREFIX}fastapi")" \
+    || { error "Could not read the app's cell's data service container id (${KIT_APP_CELL_CONTAINER_PREFIX}fastapi)"; return 1; }
+  [ -n "$data_id" ] || { error "The app's cell's data service (${KIT_APP_CELL_CONTAINER_PREFIX}fastapi) has no container id"; return 1; }
+  key="$KIT_KEYS_DIR/kit/$app/runtime.pem"; env_file="$KIT_KEYS_DIR/kit/$app/runtime.env"
   [ -r "$key" ] && [ -r "$env_file" ] \
     || { error "Could not read the kit's runtime key or runtime env for $app"; return 1; }
   { printf '%s\n' "$data_id"; _sha256 < "$key"; _sha256 < "$env_file"; } | _sha256
@@ -657,7 +679,7 @@ backend_runtime_fingerprint() {
 
 kit_runtime_env() {
   local file
-  file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  file="$KIT_KEYS_DIR/kit/$(kit_app)/runtime.env"
   [ -f "$file" ] || { error "No $file: run the local stack's gen_local (ajna-cloud-bricks local/), which writes the app's scheduler token"; return 1; }
   # The mode bits, portably: GNU stat first (-c %a; BSD stat has no -c and fails), then BSD
   # (-f %Lp). Not the other order: GNU `stat -f` succeeds and prints file-SYSTEM data.
@@ -679,7 +701,7 @@ kit_runtime_env() {
 KIT_RECORD_SETTINGS="APP_PREFIX AJNA_DATA_AREA"
 kit_record_settings_check() {
   local file key kit_value env_value
-  file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  file="$KIT_KEYS_DIR/kit/$(kit_app)/runtime.env"
   for key in $KIT_RECORD_SETTINGS; do
     kit_value="$(_env_val "$key" "$file" | tr -d ' ')"
     [ -n "$kit_value" ] || { error "$file has no $key: the local kit writes the cockpit record's value there (ajna-cloud-bricks local/ gen_local)"; return 1; }
@@ -699,7 +721,7 @@ kit_record_settings_check() {
 # The KEY filter also drops a *KEYCLOAK* name: none is a login setting the SDK needs to build.
 kit_deploy_env() {
   local src out
-  src="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  src="$KIT_KEYS_DIR/kit/$(kit_app)/runtime.env"
   out="$SCRIPT_DIR/.local/kit-deploy.env"
   mkdir -p "$SCRIPT_DIR/.local"
   rm -f "$out"   # a fresh 0600 file every time, never an old one with other mode bits
@@ -851,13 +873,13 @@ _unset_env_kv() {
 ibex_inject_env() {
   if ! ibex_available; then return; fi
   _set_env_kv IBEX_API_URL "$IBEX_CONTAINER_URL"
-  info "IBEX_API_URL → $IBEX_CONTAINER_URL (local stack via host.docker.internal)"
+  info "IBEX_API_URL → $IBEX_CONTAINER_URL (the app's cell $KIT_APP_CELL_ID, through the host)"
   # No key: the SDK is token only (docs/LOCAL_DEV_TOKENS.md). Drop one an older dev.sh wrote.
   _unset_env_kv IBEX_API_KEY
 }
 
 # Restore the remote IBEX_API_URL from .env.example so stopping the local stack
-# (or switching to --remote) doesn't leave .env pointing at host.docker.internal.
+# (or switching to --remote) doesn't leave .env pointing at the local cell.
 # Safe to call unconditionally: only rewrites when .env holds the container URL.
 ibex_restore_env() {
   local remote_url
@@ -873,10 +895,10 @@ ibex_restore_env() {
 # host label (resolveTenant), so plain localhost:PORT won't resolve a tenant — devs must
 # open {tenant}.{app}.localhost. *.localhost resolves to 127.0.0.1 automatically.
 ui_local_url() {
-  local tenant app
+  local tenant
   tenant=$(_env_val TENANT_ID "$BACKEND_ENV" | tr -d ' ')
-  app=$(printf '%s' "$PROJECT_NAME" | tr -d '-')   # hyphen-free app label
-  echo "http://${tenant:-default}.${app}.localhost:${PORT_UI}"
+  # The app's door in the kit instance's zone (the shared TLS front): <org>.<app>.<KIT_ZONE>.
+  echo "https://${tenant:-default}.${KIT_APP}.${KIT_ZONE}"
 }
 
 # Run docker compose with dynamic port + SDK env vars
@@ -899,22 +921,22 @@ ui_lock_hash() {
 }
 
 dc() {
-  load_ports
+  [ "${KIT_NAMES_LOADED:-0}" = "1" ] || kit_names || return 1
   # Bind-mount the per-app plugins repo as /app/local-plugins (normalized to an absolute path);
   # fall back to the in-repo ./local-plugins if the plugins repo isn't cloned.
   local lp="$PLUGINS_DIR"
   [ -d "$lp" ] && lp="$(cd "$lp" && pwd)" || lp="./local-plugins"
   mkdir -p "$SCRIPT_DIR/.local/no-certs"
-  # The local stack's public CA bundle (ajna-cloud-bricks local/), or an empty folder.
-  local certs="${AJNA_LOCAL_CERTS:-$AJNA_LOCAL_DIR/certs}"
+  # The kit's public CA bundle (the kit writes it into its state folder), or an empty folder.
+  local certs="$KIT_STATE_DIR/certs"
   [ -s "$certs/ca-bundle.pem" ] || certs="$SCRIPT_DIR/.local/no-certs"
   # One key FILE per service. A key that is not there yet mounts an empty placeholder (the SDK
   # then stops with a clear error): a bind mount of a missing path would make Docker create a
   # root-owned directory there, which breaks kit_local.
   local app runtime_key deploy_key
   app="$(kit_app)"
-  runtime_key="$AJNA_LOCAL_DIR/kit/$app/runtime.pem"; deploy_key="$AJNA_LOCAL_DIR/kit/$app/deploy.pem"
-  local runtime_env="$AJNA_LOCAL_DIR/kit/$app/runtime.env" files=(-f "$COMPOSE_FILE")
+  runtime_key="$KIT_KEYS_DIR/kit/$app/runtime.pem"; deploy_key="$KIT_KEYS_DIR/kit/$app/deploy.pem"
+  local runtime_env="$KIT_KEYS_DIR/kit/$app/runtime.env" files=(-f "$COMPOSE_FILE")
   if [ "${PLATFORM_MODE:-0}" = "1" ]; then
     # Remote platform: no local kit file at all (the values are in dev.sh's memory).
     runtime_key=/nonexistent; deploy_key=/nonexistent
@@ -927,7 +949,7 @@ dc() {
     [ -n "$app" ] && [ -f "$runtime_key" ] || runtime_key="$SCRIPT_DIR/.local/no-kit-key"
     [ -n "$app" ] && [ -f "$deploy_key" ] || deploy_key="$SCRIPT_DIR/.local/no-kit-key"
   fi
-  APP_IMAGE="$PROJECT_NAME-backend" \
+  APP_IMAGE="$KIT_APP_PROJECT-backend" \
   AJNA_KIT_RUNTIME_ENV="$runtime_env" \
   AJNA_KIT_DEPLOY_ENV="$SCRIPT_DIR/.local/kit-deploy.env" \
   AJNA_KIT_RUNTIME_KEY="$runtime_key" \
@@ -940,9 +962,11 @@ dc() {
   LOCAL_PLUGINS_DIR="$lp" \
   UI_DIR="$UI_DIR" \
   UI_LOCK_HASH="$(ui_lock_hash)" \
-  PORT_BACKEND=$PORT_BACKEND \
-  PORT_UI=$PORT_UI \
-    docker compose -p "$PROJECT_NAME" "${files[@]}" "$@"
+  KIT_APP_PORT_BACKEND="$KIT_APP_PORT_BACKEND" \
+  KIT_APP_PORT_UI="$KIT_APP_PORT_UI" \
+  KIT_APP_CELL_ID="$KIT_APP_CELL_ID" \
+  KIT_ZONE="$KIT_ZONE" \
+    docker compose -p "$KIT_APP_PROJECT" "${files[@]}" "$@"
 }
 
 # ── Commands ──────────────────────────────────────────────────────────────────
@@ -1071,6 +1095,7 @@ cmd_start() {
     esac
   done
   check_docker
+  require_ibex_base || exit 1
   ensure_ghcr_login   # auth to ghcr.io so the private base image is pullable for the build
   # Auto-clone the SDK + UI if missing (the IbexDB stack is cloned by ibex_start),
   # so 'start' works even without a prior 'setup'. Run before check_env/check_sdk
@@ -1080,11 +1105,12 @@ cmd_start() {
   check_env
   check_sdk
   # Auto-run db setup only when it has NOT been done yet — tracked by a dedicated marker
-  # that 'stop' never deletes (the old check used .dev_ports, which stop removes, so it
-  # re-ran setup on every restart).
+  # that 'stop' never deletes.
   [ ! -f "$SETUP_MARKER" ] && _FIRST_START=1 || _FIRST_START=0
-  resolve_ports
-  load_ports
+  # Every kit name (ports, the cell and its URLs, the keys) from the kit's table; then the app's
+  # own old stack (the names before KIT_INSTANCE) stops the start, never deleted here.
+  kit_names || exit 1
+  kit_refuse_legacy || exit 1
 
   # Choose IbexDB backend: local stack (default/auto) or remote dev cluster.
   # IBEX_ENV_CHANGED is set by the inject/restore helpers when .env actually changes,
@@ -1161,7 +1187,8 @@ cmd_start() {
     echo "    backend $AJNA_BIND_ADDR:$PORT_BACKEND   ui $AJNA_BIND_ADDR:$PORT_UI"
   elif ibex_available; then
     echo "  IbexDB   →  $IBEX_LOCAL_URL  (local — zero latency)"
-    echo "  MinIO    →  http://localhost:9005  (console: http://localhost:9006)"
+    local s3="KIT_PORT_CELL${KIT_APP_CELL_N}_S3" console="KIT_PORT_CELL${KIT_APP_CELL_N}_CONSOLE"
+    echo "  MinIO    →  http://localhost:${!s3:?kit_instance.py sets $s3}  (console: http://localhost:${!console:?kit_instance.py sets $console})"
   fi
   echo ""
 
@@ -1201,7 +1228,6 @@ cmd_stop() {
   else
     info "Stopping all services ..."
     dc down
-    rm -f "$PORTS_FILE"
     ibex_stop
     ibex_restore_env
   fi
@@ -1230,21 +1256,20 @@ cmd_logs() {
 
 cmd_status() {
   check_docker
-  load_ports
+  kit_names || return 1
   dc ps
-  if [ -f "$PORTS_FILE" ]; then
-    echo ""
-    info "Ports:"
-    echo "  Backend  →  http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND"
-    echo "  UI       →  $(ui_local_url)"
-  fi
+  echo ""
+  info "Ports (the kit's, $KIT_INSTANCE):"
+  echo "  Backend  →  http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND"
+  echo "  UI       →  $(ui_local_url)"
   if ibex_available; then
+    local s3="KIT_PORT_CELL${KIT_APP_CELL_N}_S3" console="KIT_PORT_CELL${KIT_APP_CELL_N}_CONSOLE"
     echo ""
-    info "IbexDB local stack:"
+    info "The app's data cell ($KIT_APP_CELL_ID):"
     dc_ibex ps
     echo "  IbexDB FastAPI  →  $IBEX_LOCAL_URL"
-    echo "  MinIO API       →  http://localhost:9005"
-    echo "  MinIO Console   →  http://localhost:9006"
+    echo "  MinIO API       →  http://localhost:${!s3:?kit_instance.py sets $s3}"
+    echo "  MinIO Console   →  http://localhost:${!console:?kit_instance.py sets $console}"
   fi
 }
 
@@ -1252,7 +1277,7 @@ cmd_build() {
   local svc="${1:-}"
   check_docker
   ensure_ghcr_login   # auth to ghcr.io so the private base image is pullable for the build
-  load_ports
+  kit_names || return 1
   if [ -n "$svc" ]; then
     info "Building $svc ..."
     dc build "$svc"
@@ -1274,7 +1299,7 @@ kit_origin_secret() {
     printf '%s\n' "$PLATFORM_RUNTIME_ENV" | sed -n 's/^AJNA_ORIGIN_VERIFY_SECRET=//p' | head -1 | tr -d ' '
     return 0
   fi
-  file="$AJNA_LOCAL_DIR/kit/$(kit_app)/runtime.env"
+  file="$KIT_KEYS_DIR/kit/$(kit_app)/runtime.env"
   [ -r "$file" ] || return 0
   _env_val AJNA_ORIGIN_VERIFY_SECRET "$file" | tr -d ' '
 }
@@ -1307,7 +1332,7 @@ cmd_db_setup() {
     error "Remote platform: the platform machine's runner deploys this app (./dev.sh deploy there); no deploy key comes to this machine"
     return 1
   fi
-  load_ports
+  kit_names || return 1
   wait_backend || return 1
   local tenant
   tenant=$(_env_val TENANT_ID "$BACKEND_ENV" | tr -d ' ')
@@ -1322,7 +1347,7 @@ cmd_db_setup() {
   # It runs in the one-shot `deploy` service, which alone has the deploy key: the running
   # backend has only its runtime key.
   local provision_out
-  [ -f "$AJNA_LOCAL_DIR/kit/$(kit_app)/deploy.pem" ] || { error "No deploy kit key: run ./dev.sh start first"; return 1; }
+  [ -f "$KIT_KEYS_DIR/kit/$(kit_app)/deploy.pem" ] || { error "No deploy kit key: run ./dev.sh start first"; return 1; }
   kit_deploy_env   # the login brick's settings for the deploy step (never the dispatch token)
   provision_out=$(dc run --rm --no-deps -T deploy \
     python -m ajna_cloud.provision_cli --handler src.app:lambda_handler \
@@ -1345,9 +1370,10 @@ cmd_db_setup() {
 # then runs its own deploy path (db_setup, service users, register_jobs) through the runner.
 # COMMITTED code only, as in the cloud: a dirty tree is refused (a local commit is enough, no
 # push). The runner's deploy token stays in its file; it is never echoed or logged.
-LOCAL_RUNNER_URL="${LOCAL_RUNNER_URL:-http://127.0.0.1:8700}"
 cmd_deploy() {
-  load_ports
+  kit_names || return 1
+  # The kit instance's runner (its port from the kit's table).
+  local LOCAL_RUNNER_URL="http://127.0.0.1:${KIT_PORT_RUNNER:?kit_instance.py sets KIT_PORT_RUNNER}"
   local app dirty token_file answer code
   app="$(kit_app)"
   [[ "$app" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { error "APP_NAME must be the app's registry id (got '$app')"; return 1; }
@@ -1357,7 +1383,7 @@ cmd_deploy() {
     printf '%s\n' "$dirty" | head -10 >&2
     return 1
   fi
-  token_file="$AJNA_LOCAL_DIR/runner_deploy_token"
+  token_file="$KIT_KEYS_DIR/runner_deploy_token"
   [ -s "$token_file" ] || { error "No local runner token at $token_file (the local stack's gen_local.py makes it)"; return 1; }
   wait_backend || return 1
   info "Deploying $app at $(git -C "$SCRIPT_DIR" rev-parse --short HEAD) through the local runner ..."
@@ -1374,7 +1400,8 @@ cmd_deploy() {
 }
 
 # Wipe local IbexDB data (MinIO warehouse + Iceberg catalog) and rebuild a fresh DB.
-# Local-only — does NOT touch the remote dev cluster. Volumes are named ibex-db-local_*.
+# Local-only — does NOT touch the remote dev cluster. The volumes are the app's cell's
+# (its compose project, from the kit's table).
 # `reset-db --data-only`: wipe, then start the data service ONLY. A fresh local stack starts in
 # this order: the data service, the cockpit's seed (PLATFORM_BOOTSTRAP), then the apps
 # (./dev.sh start --local). So no kit identities, no app container and no db-setup run here.
@@ -1386,7 +1413,7 @@ cmd_reset_db() {
     *) error "reset-db: unknown option '$1' (only --data-only)"; return 1 ;;
   esac
   check_docker
-  load_ports   # the data service's start reads the app's ports (its port-squat check)
+  kit_names || return 1   # the cell's names, and the app's ports (the cell's port-squat check)
   warn "RESET: deleting ALL local IbexDB data: the MinIO warehouse, the Iceberg catalog, and the"
   warn "       data service's side-state (identities, keys, namespace owners in DynamoDB Local)."
   warn "       A partial reset would leave side-state that names tables that no longer exist."
@@ -1396,7 +1423,7 @@ cmd_reset_db() {
   # Every volume of the data service's compose project (minio, catalog, DynamoDB, the KEK; the
   # KEK is made again by kek-init at start), by label, so a new volume is never missed.
   # A failed listing is an error, never "already clean".
-  vols="$(docker volume ls -q --filter "label=com.docker.compose.project=ibex-db-local")" \
+  vols="$(docker volume ls -q --filter "label=com.docker.compose.project=$KIT_APP_CELL_PROJECT")" \
     || { error "reset-db: could not list the local IbexDB volumes (is Docker up?); nothing was removed"; return 1; }
   # A container of ANOTHER project can mount one of these volumes (the local kit's scheduler
   # mounts ibex_kek): Docker then refuses the removal. Name every holder BEFORE anything is
