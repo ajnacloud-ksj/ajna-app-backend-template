@@ -134,7 +134,8 @@ def test_kit_mode_without_a_ui_example_still_goes_on(tmp_path):
     ("IBEX_API_URL={{ibex-api-url}}", "IBEX_API_URL"),
     ("GOOGLE_API_KEY=<YOUR_GOOGLE_API_KEY>", "GOOGLE_API_KEY"),
     ("AWS_REGION= {{aws-region}} ", "AWS_REGION"),
-    ('TENANT_ID="{{app-name}}"', "TENANT_ID"),
+    # Never a seed token (app-name ...): the seed renders it into the app's real name.
+    ('TENANT_ID="{{tenant-name}}"', "TENANT_ID"),
 ])
 def test_a_placeholder_in_the_example_is_refused_by_name(tmp_path, line, key):
     app = _machine(tmp_path, example=EXAMPLE + line + "\n")
@@ -226,3 +227,11 @@ def test_only_reset_db_removes_the_cells_containers():
     callers = [m.group(1) for m in re.finditer(r"^([a-z_]+)\(\) \{\n(?:(?!^\}).*\n)*?.*\bibex_stop\b",
                                                _text(), re.MULTILINE)]
     assert callers == ["cmd_reset_db"], callers
+
+
+def test_this_file_holds_no_seed_token():
+    """The seed (ajna-app-infra github_seed.py) renders its tokens in every app's copy of this file,
+    so a test case built on one turns into a real value there and fails in every app (TA, 2026-12-09)."""
+    seed = ("{{" + "app-name}}", "{{" + "APP_NAME}}", "{{" + "tenant-id}}")
+    text = Path(__file__).read_text(encoding="utf-8")
+    assert not [s for s in seed if s in text]
