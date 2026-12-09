@@ -96,7 +96,7 @@ def _values(tmp_path: Path, **change) -> dict:
 
 
 FUNCS = ("require_ibex_base", "kit_cell_pre309", "kit_platform_url_check", "ui_local_url", "dc_ibex", "_env_val", "_set_env_kv", "_unset_env_kv", "kit_app", "kit_names", "kit_local",
-         "kit_admin_key", "kit_env_lines", "kit_door_up", "kit_running", "kit_setup", "kit_refuse_legacy")
+         "kit_admin_key", "kit_env_lines", "kit_door_up", "kit_running", "kit_start_env_check", "kit_setup", "kit_refuse_legacy")
 
 
 def _run(tmp_path: Path, body: str, values: dict | None = None, *, rc: int = 0, err: str = "",
@@ -748,3 +748,61 @@ def test_the_compose_names_the_apps_network_from_dev_sh():
     compose = (ROOT / "docker-compose.local.yml").read_text(encoding="utf-8")
     assert "name: ${AJNA_APP_NETWORK:?dev.sh sets AJNA_APP_NETWORK}" in compose
     assert "external: ${AJNA_APP_NETWORK_EXTERNAL:?dev.sh sets AJNA_APP_NETWORK_EXTERNAL}" in compose
+
+
+# --- the kit's own required settings are checked BEFORE anything starts ---------------------
+
+def _start_env(extra: dict) -> subprocess.CompletedProcess:
+    text = _text()
+    body = "\n".join(["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }',
+                      _function("kit_start_env_check"), "kit_start_env_check", "echo CHECKED"])
+    env = {"PATH": "/usr/bin:/bin", **extra}
+    return subprocess.run([BASH, "-c", body], capture_output=True, text=True, env=env, check=False)
+
+
+@needs_bash
+def test_the_overlay_needs_its_ui_build_only_when_on():
+    ok = _start_env({"KIT_INSTANCE": "main", "AJNA_KIT_UI_MODE": "bundle",
+                     "AJNA_KIT_UI_OVERLAY": "on", "AJNA_UI_BUILD": "/x/ui"})
+    assert ok.returncode == 0, ok.stderr
+    off = _start_env({"KIT_INSTANCE": "main", "AJNA_KIT_UI_MODE": "bundle"})
+    assert off.returncode == 0, off.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("mode", ["bundle", "dev"])
+def test_the_kit_settings_pass_when_set(mode):
+    out = _start_env({"KIT_INSTANCE": "main", "AJNA_KIT_UI_MODE": mode})
+    assert out.returncode == 0 and "CHECKED" in out.stdout, out.stderr
+
+
+@needs_bash
+@pytest.mark.parametrize("extra,code", [
+    ({"AJNA_KIT_UI_MODE": "bundle"}, "KIT_INSTANCE_MISSING"),
+    ({"KIT_INSTANCE": "main"}, "KIT_UI_MODE_UNSET"),
+    ({"KIT_INSTANCE": "main", "AJNA_KIT_UI_MODE": "prod"}, "KIT_UI_MODE_INVALID"),
+    ({"KIT_INSTANCE": "main", "AJNA_KIT_UI_MODE": "bundle", "AJNA_KIT_UI_OVERLAY": "on"},
+     "KIT_UI_BUILD_MISSING"),
+])
+def test_a_missing_or_wrong_kit_setting_is_refused_by_name(extra, code):
+    out = _start_env(extra)
+    assert out.returncode != 0 and code in out.stderr and "CHECKED" not in out.stdout, out.stderr
+
+
+def test_cmd_start_checks_the_kit_settings_before_the_cell_starts():
+    text = _text()
+    start = text[text.index("cmd_start() {"):]
+    start = start[:start.index("\n}\n")]
+    check = re.search(r"^\s*kit_start_env_check(\s+#.*)?$", start, re.MULTILINE)
+    assert check, "kit_start_env_check must be a bare call in cmd_start"
+    assert check.start() < re.search(r"^\s*ibex_start(\s+#.*)?$", start, re.MULTILINE).start()
+
+
+def test_the_start_help_lists_the_kits_required_exports():
+    text = _text()
+    usage = text[text.index('echo "Usage: $0'):]
+    usage = usage[:usage.index("\n}\n")] if "\n}\n" in usage else usage
+    for name in ("KIT_INSTANCE", "AJNA_KIT_UI_MODE", "IBEX_BASE", "AJNA_UI_BUILD",
+                 "ajna-cockpit-backend", "ibex-scheduler", "ajna-app-infra", "portal-backend",
+                 "portal-ui"):
+        assert name in usage, name

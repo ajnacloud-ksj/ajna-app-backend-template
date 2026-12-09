@@ -662,6 +662,22 @@ KIT_ENV_NAMES="AJNA_WORKLOAD_PROOF APP_NAME"
 # The kit's TLS door answers (its proxy is up), or the kit is started with its OWN entry, up.sh,
 # once, and the door must answer then. One ./dev.sh on a fresh machine: dev.sh boots the cell,
 # the kit makes its networks, certificates and proxy (dev.sh creates nothing the kit owns).
+# The kit's own required settings, checked BEFORE anything starts (dev.sh passes them to the
+# kit's up.sh, which refuses them by the same names): a developer learns it at once, not after
+# the cell has booted.
+kit_start_env_check() {
+  [ -n "${KIT_INSTANCE:-}" ] || { error "KIT_INSTANCE_MISSING: export KIT_INSTANCE (main, kit2): the kit instance has no default; refused"; return 1; }
+  case "${AJNA_KIT_UI_MODE:-}" in
+    bundle|dev) ;;
+    "") error "KIT_UI_MODE_UNSET: export AJNA_KIT_UI_MODE=bundle (the shipped UI bundles) or dev (hot reload); no default; refused"; return 1 ;;
+    *) error "KIT_UI_MODE_INVALID: AJNA_KIT_UI_MODE='$AJNA_KIT_UI_MODE' (bundle or dev); refused"; return 1 ;;
+  esac
+  # The local @ajnacloud/ui overlay (off by default) needs the built ui checkout.
+  if [ "${AJNA_KIT_UI_OVERLAY:-}" = "on" ] && [ -z "${AJNA_UI_BUILD:-}" ]; then
+    error "KIT_UI_BUILD_MISSING: AJNA_KIT_UI_OVERLAY=on needs AJNA_UI_BUILD (a built @ajnacloud/ui checkout); refused"; return 1
+  fi
+}
+
 kit_door_up() {
   curl -sf --max-time 5 --cacert "$KIT_CERTS_DIR/ca-bundle.pem" "$IBEX_DATA_URL/health" &>/dev/null
 }
@@ -1246,6 +1262,7 @@ cmd_start() {
     _FIRST_START=0   # the platform's runner deploys the app (db-setup refuses here)
   elif [ -z "$svc" ] || [ "$svc" = "backend" ]; then
     if ibex_use_local; then
+      kit_start_env_check   # KIT_INSTANCE + AJNA_KIT_UI_MODE first (named refusals)
       check_current     # stale library or service checkouts stop the start
       kit_admin_key     # the local data service's admin key (this machine's one key)
       ibex_start        # auto-clones + boots the stack; refuses to go on without it
@@ -1611,6 +1628,15 @@ case "$CMD" in
     echo "  pull               Pull latest code in all repos onto their configured branches"
     echo "  update [svc]       Pull all repos + rebuild & restart services"
     echo "  start  [svc]       Build and start (all, or: backend | ui)"
+    echo "                     On the kit (local mode) export first: KIT_INSTANCE (main|kit2),"
+    echo "                     AJNA_KIT_UI_MODE (bundle|dev), IBEX_BASE (the platform checkouts);"
+    echo "                     AJNA_LOCAL_ZONE if the kit is not on localtest.me. dev.sh starts"
+    echo "                     the kit (its up.sh) when its door does not answer."
+    echo "                     With AJNA_KIT_UI_OVERLAY=on also AJNA_UI_BUILD (a built ui checkout)."
+    echo "                     The kit needs these checkouts: under IBEX_BASE ajna-cockpit/"
+    echo "                     ajna-cockpit-backend and ajna-cockpit-ui, ibex-scheduler,"
+    echo "                     ajna-app-infra, ajna-cloud-bricks; and ~/ajna/apps/portal/"
+    echo "                     portal-backend and portal-ui (or PORTAL_BACKEND_PATH/PORTAL_UI_PATH)."
     echo "  stop   [svc]       Stop (all or one service)"
     echo "  restart [svc]      Stop + start"
     echo "  logs   [svc]       Tail logs"
