@@ -281,13 +281,29 @@ def _kit_certs(tmp_path):
     return certs
 
 
-def _deploy_script(tmp_path, checkout, curl_rc=0, http="202"):
+def _deploy_script(tmp_path, checkout, curl_rc=0, http="202", provision_rc=0, platform=False,
+                   provision=True):
     local = tmp_path / "local"; local.mkdir(exist_ok=True)
     (local / "runner_deploy_token").write_text("TOKEN-SHOULD-NOT-SHOW", encoding="utf-8")
     calls = tmp_path / "curl.log"
+    # The kit's own provision step: a fake that logs its call (args + the two settings).
+    base = tmp_path / "ibex"
+    script_dir = base / "ajna-cloud-bricks" / "local"
+    script_dir.mkdir(parents=True, exist_ok=True)
+    if provision:
+        prov = script_dir / "provision.sh"
+        prov.write_text("#!/bin/bash\n"
+                        f'echo "provision.sh $* KIT_INSTANCE=$KIT_INSTANCE AJNA_LOCAL_ZONE=$AJNA_LOCAL_ZONE" >> "{tmp_path}/provision.log"\n'
+                        + ('echo "KIT_PROVISION_FAILED: acme/dev step provision: APP_NOT_DEPLOYED" >&2\n'
+                           if provision_rc else 'echo "PROVISION OK $2"\n')
+                        + f"exit {provision_rc}\n")
+        prov.chmod(0o755)
     return calls, "\n".join([
         "set -euo pipefail",
         'info() { echo "INFO $*"; }', 'error() { echo "ERROR $*" >&2; }',
+        f'IBEX_BASE="{base}"; KIT_INSTANCE=main; AJNA_LOCAL_ZONE=kit.test; '
+        f'PLATFORM_MODE={1 if platform else 0}',
+        _function("kit_provision"),
         f'SCRIPT_DIR="{checkout}"; KIT_KEYS_DIR="{local}"; LOCAL_RUNNER_URL=http://127.0.0.1:8700',
         KIT_STUB, "kit_app() { echo acme; }", "wait_backend() { :; }",
         # The fake curl logs its ARGUMENTS (the token must not be among them) and what the
@@ -1354,3 +1370,145 @@ def test_kit_app_is_app_name_and_refuses_without_it(tmp_path, env_text, want_app
     else:
         assert out.returncode == 1 and out.stdout == ""
         assert "APP_NAME (the app's registry id) must be set" in out.stderr
+
+
+# --- the app's kit provision runs at the end of its deploy (the kit seed's per-app part) ------
+
+def _committed(tmp_path):
+    checkout = tmp_path / "co"; checkout.mkdir()
+    _git("init", "-q", cwd=checkout)
+    (checkout / "a.txt").write_text("x", encoding="utf-8")
+    _git("add", "a.txt", cwd=checkout); _git("commit", "-qm", "c", cwd=checkout)
+    return checkout
+
+
+def _env(tmp_path):
+    return {"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": str(tmp_path)}
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+def test_an_accepted_deploy_provisions_the_app_with_the_kits_own_step(tmp_path):
+    _, script = _deploy_script(tmp_path, _committed(tmp_path))
+    out = _bash(script, env=_env(tmp_path))
+    assert out.returncode == 0 and "RC=0" in out.stdout, out.stdout + out.stderr
+    assert (tmp_path / "provision.log").read_text(encoding="utf-8").strip() == \
+        "provision.sh --app acme KIT_INSTANCE=main AJNA_LOCAL_ZONE=kit.test"
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+def test_a_refused_deploy_provisions_nothing(tmp_path):
+    _, script = _deploy_script(tmp_path, _committed(tmp_path), http="409")
+    out = _bash(script, env=_env(tmp_path))
+    assert out.returncode != 0
+    assert not (tmp_path / "provision.log").exists()
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+def test_a_failed_provision_stops_the_deploy_by_name(tmp_path):
+    _, script = _deploy_script(tmp_path, _committed(tmp_path), provision_rc=1)
+    out = _bash(script, env=_env(tmp_path))
+    assert out.returncode != 0 and "RC=0" not in out.stdout, out.stdout
+    assert "KIT_PROVISION_FAILED" in out.stderr and "exited 1" in out.stderr, out.stderr
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+def test_platform_mode_does_not_provision(tmp_path):
+    _, script = _deploy_script(tmp_path, _committed(tmp_path), platform=True)
+    out = _bash(script, env=_env(tmp_path))
+    assert out.returncode == 0, out.stderr
+    assert not (tmp_path / "provision.log").exists()
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+def test_a_kit_checkout_without_provision_sh_is_refused_by_name(tmp_path):
+    _, script = _deploy_script(tmp_path, _committed(tmp_path), provision=False)
+    out = _bash(script, env=_env(tmp_path))
+    assert out.returncode != 0 and "KIT_CHECKOUT_MISSING" in out.stderr, out.stderr
+
+
+# --- one ./dev.sh start leaves the app usable: a first start deploys and provisions it --------
+
+def _first_deploy_script(tmp_path, checkout, status_rc, deploy_rc=0):
+    base = tmp_path / "ibex"
+    d = base / "ajna-cloud-bricks" / "local"
+    d.mkdir(parents=True, exist_ok=True)
+    log = tmp_path / "steps.log"
+    prov = d / "provision.sh"
+    prov.write_text("#!/bin/bash\n"
+                    f'echo "provision.sh $*" >> "{log}"\n'
+                    f'[ "$3" = "--status" ] && exit {status_rc}\nexit 0\n')
+    prov.chmod(0o755)
+    return log, "\n".join([
+        "set -euo pipefail",
+        'info() { echo "INFO $*"; }', 'error() { echo "ERROR $*" >&2; }',
+        f'IBEX_BASE="{base}"; KIT_INSTANCE=main; AJNA_LOCAL_ZONE=kit.test; SCRIPT_DIR="{checkout}"',
+        "kit_app() { echo acme; }",
+        # cmd_deploy is faked: it logs, and answers like the real one (4 = its provision failed).
+        f'cmd_deploy() {{ echo "cmd_deploy" >> "{log}"; return {deploy_rc}; }}',
+        _function("kit_first_deploy"),
+        "kit_first_deploy", 'echo "RC=0"',
+    ])
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+def test_a_first_start_deploys_then_the_deploy_provisions(tmp_path):
+    log, script = _first_deploy_script(tmp_path, _committed(tmp_path), status_rc=3)
+    out = _bash(script, env=_env(tmp_path))
+    assert out.returncode == 0 and "RC=0" in out.stdout, out.stderr
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "provision.sh --app acme --status", "cmd_deploy"]
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+def test_an_already_provisioned_app_is_neither_deployed_nor_provisioned_again(tmp_path):
+    log, script = _first_deploy_script(tmp_path, _committed(tmp_path), status_rc=0)
+    out = _bash(script, env=_env(tmp_path))
+    assert out.returncode == 0, out.stderr
+    assert log.read_text(encoding="utf-8").splitlines() == ["provision.sh --app acme --status"]
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+def test_a_first_start_with_a_dirty_tree_is_refused_before_the_runner(tmp_path):
+    checkout = _committed(tmp_path)
+    (checkout / "a.txt").write_text("changed", encoding="utf-8")
+    log, script = _first_deploy_script(tmp_path, checkout, status_rc=3)
+    out = _bash(script, env=_env(tmp_path))
+    assert out.returncode != 0 and "KIT_FIRST_DEPLOY_DIRTY" in out.stderr, out.stderr
+    assert "cmd_deploy" not in log.read_text(encoding="utf-8")
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+def test_a_refused_first_deploy_stops_the_start_by_name(tmp_path):
+    log, script = _first_deploy_script(tmp_path, _committed(tmp_path), status_rc=3, deploy_rc=1)
+    out = _bash(script, env=_env(tmp_path))
+    assert out.returncode != 0 and "KIT_FIRST_DEPLOY_FAILED" in out.stderr, out.stderr
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+def test_a_failed_first_provision_is_named_once_not_as_a_failed_deploy(tmp_path):
+    _, script = _first_deploy_script(tmp_path, _committed(tmp_path), status_rc=3, deploy_rc=4)
+    out = _bash(script, env=_env(tmp_path))
+    assert out.returncode != 0 and "KIT_FIRST_DEPLOY_FAILED" not in out.stderr, out.stderr
+
+
+@pytest.mark.skipif(not (BASH and GIT), reason="needs bash and git")
+@pytest.mark.parametrize("status_rc", [1, 2])
+def test_a_status_refusal_stops_the_start(tmp_path, status_rc):
+    log, script = _first_deploy_script(tmp_path, _committed(tmp_path), status_rc=status_rc)
+    out = _bash(script, env=_env(tmp_path))
+    assert out.returncode != 0 and f"exited {status_rc}" in out.stderr, out.stderr
+    assert "cmd_deploy" not in log.read_text(encoding="utf-8")
+
+
+def test_cmd_start_runs_the_first_deploy_only_on_the_local_kit_after_the_compose():
+    text = DEV_SH.read_text(encoding="utf-8")
+    start = text[text.index("cmd_start() {"):]
+    start = start[:start.index("\n}\n")]
+    assert re.search(r"^\s*KIT_LOCAL_START=1\b", start, re.MULTILINE)
+    call = start.index("kit_first_deploy")
+    assert start.index("dc up -d --build $recreate") < call
+    line = start[start.rfind("\n", 0, call):start.index("\n", call)]
+    assert "KIT_LOCAL_START" in line, line
+    # Only the local kit branch sets it (never --platform, never IBEX_MODE=remote).
+    kit = start[start.index("if ibex_use_local; then"):start.index('info "IBEX_MODE=remote')]
+    assert "KIT_LOCAL_START=1" in kit

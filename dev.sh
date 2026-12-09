@@ -1263,6 +1263,7 @@ cmd_start() {
   elif [ -z "$svc" ] || [ "$svc" = "backend" ]; then
     if ibex_use_local; then
       kit_start_env_check   # KIT_INSTANCE + AJNA_KIT_UI_MODE first (named refusals)
+      KIT_LOCAL_START=1     # after the compose: a first start deploys + provisions the app
       check_current     # stale library or service checkouts stop the start
       kit_admin_key     # the local data service's admin key (this machine's one key)
       ibex_start        # auto-clones + boots the stack; refuses to go on without it
@@ -1316,6 +1317,8 @@ cmd_start() {
     mkdir -p "$SCRIPT_DIR/.local"
     ( umask 077; printf '%s\n' "$BACKEND_FP" > "$BACKEND_FP_FILE" )
   fi
+  # The local kit: an app not yet provisioned is deployed and provisioned now (one ./dev.sh).
+  if [ "${KIT_LOCAL_START:-0}" = "1" ] && { [ -z "$svc" ] || [ "$svc" = "backend" ]; }; then kit_first_deploy || exit 1; fi
 
   echo ""
   info "Services running:"
@@ -1516,6 +1519,24 @@ cmd_db_setup() {
 # then runs its own deploy path (db_setup, service users, register_jobs) through the runner.
 # COMMITTED code only, as in the cloud: a dirty tree is refused (a local commit is enough, no
 # push). The runner's deploy token stays in its file; it is never echoed or logged.
+# The app's part of the kit seed, after its deploy (the platform part is up.sh's): the kit's
+# OWN step provisions THIS app (record + dev door, provision, data area, its tenant in the org,
+# its grants), idempotent, ending "PROVISION OK <app>". A remote platform's kit owns
+# provisioning there, so --platform mode never calls it.
+kit_provision() {
+  local app="$1" prov="$IBEX_BASE/ajna-cloud-bricks/local/provision.sh" rc=0
+  if [ "${PLATFORM_MODE:-0}" = "1" ]; then
+    info "The platform's kit provisions $app (--platform mode): no local provision"
+    return 0
+  fi
+  [ -x "$prov" ] || { error "KIT_CHECKOUT_MISSING: $prov is not there (the kit checkout under IBEX_BASE); refused"; return 1; }
+  info "Provisioning $app on the kit ($prov) ..."
+  KIT_INSTANCE="$KIT_INSTANCE" AJNA_LOCAL_ZONE="${AJNA_LOCAL_ZONE:-}" "$prov" --app "$app" || rc=$?
+  if [ "$rc" != "0" ]; then
+    error "KIT_PROVISION_FAILED: the kit's provision.sh exited $rc (its refusal is above); refused"; return 1
+  fi
+}
+
 cmd_deploy() {
   kit_names || return 1
   # The kit instance's runner (its port from the kit's table).
@@ -1542,6 +1563,35 @@ cmd_deploy() {
   case "$code" in
     2??) info "Deploy accepted (HTTP $code)." ;;
     *) error "The local runner refused or failed the deploy (HTTP ${code:-none})."; return 1 ;;
+  esac
+  # The runner records the deploy BEFORE it answers, so the kit's provision finds it.
+  kit_provision "$app" || return 4   # 4: the provision failed (named above), not the deploy
+}
+
+# One ./dev.sh start leaves the app usable: on the local kit, a first start (the kit's
+# provision.sh --status answers 3: not yet provisioned) deploys the app, and the deploy
+# provisions it. Already provisioned (0): nothing. Any other answer is the kit's named refusal.
+kit_first_deploy() {
+  local app prov="$IBEX_BASE/ajna-cloud-bricks/local/provision.sh" st=0 rc=0 dirty
+  app="$(kit_app)"
+  [ -x "$prov" ] || { error "KIT_CHECKOUT_MISSING: $prov is not there (the kit checkout under IBEX_BASE); refused"; return 1; }
+  KIT_INSTANCE="$KIT_INSTANCE" AJNA_LOCAL_ZONE="${AJNA_LOCAL_ZONE:-}" "$prov" --app "$app" --status || st=$?
+  case "$st" in
+    0) info "$app is provisioned on this kit"; return 0 ;;
+    3) ;;
+    *) error "the kit's provision.sh --status exited $st (its refusal is above); refused"; return 1 ;;
+  esac
+  dirty="$(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)" || { error "$SCRIPT_DIR is not a git checkout"; return 1; }
+  if [ -n "$dirty" ]; then
+    error "KIT_FIRST_DEPLOY_DIRTY: the app is not yet deployed on this kit and the deploy runs committed code: commit first (a local commit is enough), then ./dev.sh start"
+    return 1
+  fi
+  info "$app is not yet deployed on this kit: deploying it (then the kit provisions it) ..."
+  cmd_deploy || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    4) return 1 ;;   # KIT_PROVISION_FAILED, named by kit_provision
+    *) error "KIT_FIRST_DEPLOY_FAILED: the first deploy of $app on this kit failed (above); refused"; return 1 ;;
   esac
 }
 
