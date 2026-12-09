@@ -12,12 +12,24 @@ set -eu
 
 reload_dirs="--reload-dir /var/task/src"
 
-# The local CA (the stack's TLS proxy: https://cockpit.localtest.me and the doors). Set only when
-# the bundle is there and not empty: a set-but-missing CA path makes every TLS client fail
-# (botocore included), so an app without the local stack keeps the system roots.
-if [ -s /certs/ca-bundle.pem ]; then
-  export REQUESTS_CA_BUNDLE=/certs/ca-bundle.pem SSL_CERT_FILE=/certs/ca-bundle.pem
-fi
+# >>> kit CA >>>
+# The CA the app trusts for the platform's TLS doors (cockpit, keycloak, the data cell's
+# ibexapi[-<region>].<zone>), declared by dev.sh as AJNA_KIT_CA, never guessed from a file:
+#   kit           the local kit's own CA (/certs, KIT_CERTS_DIR): required; missing = refused;
+#   public-roots  a remote platform with a publicly trusted certificate (AJNA_PLATFORM_TLS=acme):
+#                 the image's public roots.
+case "${AJNA_KIT_CA:-}" in
+  kit)
+    if [ ! -s /certs/ca-bundle.pem ]; then
+      echo "KIT_CA_BUNDLE_MISSING: /certs/ca-bundle.pem is missing or empty (the kit's CA, KIT_CERTS_DIR): refused" >&2
+      exit 1
+    fi
+    export REQUESTS_CA_BUNDLE=/certs/ca-bundle.pem SSL_CERT_FILE=/certs/ca-bundle.pem ;;
+  public-roots) ;;
+  *) echo "AJNA_KIT_CA='${AJNA_KIT_CA:-}': must be kit or public-roots (dev.sh sets it): refused" >&2
+     exit 1 ;;
+esac
+# <<< kit CA <<<
 
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AJNA_CLOUD="${AJNA_SDK_VERSION:-0.0.0+local}" \
   pip install --quiet --no-deps --no-build-isolation -e /ajna-cloud-sdk

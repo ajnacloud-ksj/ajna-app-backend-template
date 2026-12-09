@@ -206,6 +206,36 @@ README one level up for the full add-an-entity cycle.
 
 ---
 
+## Template parity: one way to start every app
+
+Every app starts locally the same way. These files are the template's, unchanged:
+`dev.sh`, `dev_platform.sh`, `local_start.sh`, `local_kit_key.sh`, `local_dev.py` and
+`docker-compose.local.yml`. The compose's `BASE_IMAGE` line is the one exception: it is the
+app's SDK pin. `ci/template_parity.py` checks it, and it fails naming the app and the file.
+
+- **Your own local settings** go in `local_dev_hooks.py`: `DISPLAY_NAME` (the dev server's title)
+  and `extend(app)` (app-only local routes, for example a static mount). `local_dev.py` imports
+  it; do not edit `local_dev.py`.
+- **`.gitignore`** must contain every line of the template's required block
+  (`# >>> ajna required (template parity) >>>`). Add your own lines anywhere else.
+- **The pin.** `.ajna/template-ref` is one line: the full template commit the app was born from
+  or last moved to. The seed writes it when it creates an app. The check fetches that commit (this
+  repo is public: no credentials).
+- **The latest release.** A release is a `vX.Y.Z` tag that `.github/workflows/release-tag.yml`
+  makes when a promotion merges to `main`. `--latest fail` refuses a pin that is not the latest
+  release's commit: run it on the app's promotion PR into `main`, so no app releases on an old
+  template. `--latest warn` prints the same finding as a named WARNING line and keeps the exit
+  code: run it on develop, so a new template release never breaks every app's daily CI at once.
+- **Moving from release N to N+1** is one PR in the app: copy N+1's files and write N+1's commit
+  into `.ajna/template-ref`.
+- **Report mode** (`--template <path|commit>`) compares with a given template and reads no pin.
+
+```bash
+python3 ci/template_parity.py --latest warn               # develop: parity + a lag warning
+python3 ci/template_parity.py --latest fail               # promotion: parity + the latest pin
+python3 ci/template_parity.py --template <path|commit>    # report against a given template
+```
+
 ## Environment variables
 
 | Variable | Purpose |

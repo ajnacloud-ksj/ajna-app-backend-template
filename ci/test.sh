@@ -92,6 +92,16 @@ REPORT="$WORK/pytest-report.xml"
 status=0
 python -m pytest tests -q --no-cov -p no:cacheprovider --junitxml="$REPORT" || status=$?
 
+# The TEMPLATE only (its manifest still holds the seed's app-name token): run the suite again on
+# a copy rendered as an app (ci/render_sample.py, the seed's rules), because a test that uses a
+# seed token can pass here and fail in every app after the seed (2026-12-09). An app skips this.
+# (The token is split so that the seed, which renders this file too, leaves the test alone.)
+if grep -qF '"app": "{{app'"-name}}\"" ajna.manifest.json; then
+  RENDERED="$WORK/rendered-app"
+  python ci/render_sample.py "$RENDERED"
+  ( cd "$RENDERED" && python -m pytest tests -q --no-cov -p no:cacheprovider ) || status=1
+fi
+
 # Guard against a silent collection problem: fail if no test ran. Some tests skip on purpose
 # (no frontend checkout, no local IbexDB stack), so skips alone do not fail the job.
 python - "$REPORT" <<'PY'
