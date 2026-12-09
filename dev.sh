@@ -233,8 +233,33 @@ ensure_ghcr_login() {
   warn "  gh auth token | docker login ghcr.io -u <your-github-username> --password-stdin"
 }
 
+# The keys of an env file whose value is still a placeholder: the whole value is {{...}} or <...>
+# (quotes and spaces around it allowed). An empty value is not a placeholder; a comment is not a line.
+env_placeholders() {
+  sed -n -E "s/^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=[[:space:]]*[\"']?[[:space:]]*(\{\{[^}]*\}\}|<[^>]*>)[[:space:]]*[\"']?[[:space:]]*\$/\1/p" "$1"
+}
+
+# A missing .env (backend and ../<app>-ui) is made from its .env.example.
+# - The local kit (no --platform, not IBEX_MODE=remote): the kit gives the app's settings (runtime.env,
+#   the ports, the keys), so a new machine's start goes on with the examples. An example value that is
+#   still a placeholder would reach the app as if it were real: it is refused by name, BEFORE the copy
+#   (so the next start checks it again). An existing .env is never replaced.
+# - Remote (IBEX_MODE=remote or --platform): a person must give real values, so the start stops.
 check_env() {
-  local missing=0
+  local missing=0 kit=0 example key bad=0
+  [ -z "${AJNA_PLATFORM_HOST:-}" ] && ibex_use_local && kit=1
+
+  if [ "$kit" -eq 1 ]; then
+    for example in "$BACKEND_ENV_EXAMPLE" "$UI_ENV_EXAMPLE"; do
+      [ "$example" = "$BACKEND_ENV_EXAMPLE" ] && [ -f "$BACKEND_ENV" ] && continue
+      [ "$example" = "$UI_ENV_EXAMPLE" ] && { [ -f "$UI_ENV" ] || [ ! -f "$UI_ENV_EXAMPLE" ]; } && continue
+      for key in $(env_placeholders "$example"); do
+        error "KIT_ENV_EXAMPLE_PLACEHOLDER: $key in $example (would become ${example%.example}): give it a value or leave it empty"
+        bad=1
+      done
+    done
+    [ "$bad" -eq 0 ] || exit 1
+  fi
 
   if [ ! -f "$BACKEND_ENV" ]; then
     warn ".env not found — creating from .env.example ..."
@@ -252,7 +277,7 @@ check_env() {
     fi
   fi
 
-  if [ "$missing" -eq 1 ]; then
+  if [ "$missing" -eq 1 ] && [ "$kit" -eq 0 ]; then
     error "Fix the above before starting. Run './dev.sh setup' for guided setup."
     exit 1
   fi
@@ -591,6 +616,17 @@ kit_names() {
   # The cell's own local port: ONLY for ibex_start's health wait (the cell runs before the kit's
   # proxy may exist, so its health must not depend on the door). Never in the app's env.
   IBEX_CELL_LOCAL_URL="$KIT_APP_DATA_URL_HOST"
+  # The cell's admin key never leaves this machine (ajna-cloud-sdk #578 refuses any non-local
+  # --api-url): kit_local, a one-shot container, reaches the cell's OWN port published on the host,
+  # never the door. Only kit_local uses it; the app's runtime keeps the door above.
+  local cell_port="${KIT_APP_DATA_URL_HOST##*:}"; cell_port="${cell_port%%/*}"
+  case "$KIT_APP_DATA_URL_HOST" in
+    http://127.0.0.1:*|http://localhost:*) ;;
+    *) cell_port="" ;;
+  esac
+  [[ "$cell_port" =~ ^[0-9]+$ ]] \
+    || { error "KIT_APP_DATA_URL_HOST=$KIT_APP_DATA_URL_HOST is not the cell's local http://127.0.0.1:<port>: refused"; return 1; }
+  IBEX_ADMIN_API_URL="http://host.docker.internal:$cell_port"
   IBEX_DATA_HOST="${IBEX_DATA_URL#https://}"; IBEX_DATA_HOST="${IBEX_DATA_HOST%%/*}"; IBEX_DATA_HOST="${IBEX_DATA_HOST%%:*}"
   PORT_BACKEND="$KIT_APP_PORT_BACKEND"
   PORT_UI="$KIT_APP_PORT_UI"
@@ -623,13 +659,12 @@ kit_local() {
   img="$(awk '/BASE_IMAGE:[[:space:]]*ghcr\.io/{print $2; exit}' "$COMPOSE_FILE" 2>/dev/null)"
   [ -n "$img" ] || { error "No BASE_IMAGE in $COMPOSE_FILE"; return 1; }
   mkdir -p "$KIT_KEYS_DIR" && chmod 700 "$KIT_KEYS_DIR"
-  # The data cell's TLS door (kit_names): this one-shot runs before the app's network exists, so
-  # it reaches the door on the kit's TLS front published on the host's 443 (bricks compose: the
-  # proxy's ports 443:443), by the door's own name (SNI = the kit certificate), trusting the kit CA.
+  # It carries the cell's admin key, so it reaches only the cell's local port on the host
+  # (IBEX_ADMIN_API_URL, kit_names), as host.docker.internal: never the door (ajna-cloud-sdk #578).
   docker run --rm --entrypoint python \
     -e PYTHONPATH=/ajna-cloud-sdk -e PYTHONDONTWRITEBYTECODE=1 \
     -e REQUESTS_CA_BUNDLE=/certs/ca-bundle.pem -e SSL_CERT_FILE=/certs/ca-bundle.pem \
-    --add-host "$IBEX_DATA_HOST:host-gateway" \
+    --add-host "host.docker.internal:host-gateway" \
     -v "$AJNA_SDK_PATH":/ajna-cloud-sdk:ro -v "$KIT_KEYS_DIR":/ajna-local -v "$KIT_CERTS_DIR":/certs:ro \
     "$img" -m ajna_cloud.kit_local --dir /ajna-local "$@"
 }
@@ -702,7 +737,7 @@ kit_setup() {
   # (app_install), as in the cloud: dev.sh never installs, so the cockpit stays the one installer.
   info "Kit tokens: registering $app's runtime and deploy identities in $KIT_APP_CELL_ID (the cockpit installs the app) ..."
   kit_local identities --app "$app" --cell "$KIT_APP_CELL_ID" \
-      --admin-key-file "$KIT_APP_ADMIN_KEY_IN_KIT_LOCAL" --api-url "$IBEX_DATA_URL" \
+      --admin-key-file "$KIT_APP_ADMIN_KEY_IN_KIT_LOCAL" --api-url "$IBEX_ADMIN_API_URL" \
     || { error "kit_local identities failed (is the app's cell $KIT_APP_CELL_ID running with its admin key?)"; return 1; }
   # Write only when every line passed (kit_env_lines), so a refused run leaves .env as it was.
   local lines
@@ -1372,8 +1407,9 @@ cmd_stop() {
   else
     info "Stopping all services ..."
     dc down
-    ibex_stop
     ibex_restore_env
+    # The kit's data cells are shared by every app and the kit (#111): an app never stops them.
+    info "The kit's data cells keep running; stop them with ${IBEX_BASE:-\$IBEX_BASE}/ajna-cloud-bricks/local/down.sh"
   fi
 }
 

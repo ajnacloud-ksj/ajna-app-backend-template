@@ -280,7 +280,7 @@ def test_identities_and_env_name_the_apps_cell(tmp_path):
     out, log, _, env = _run(tmp_path, "kit_names; kit_setup")
     assert out.returncode == 0, out.stderr
     assert ("identities --app takshaai --cell local:dev:local-2 --admin-key-file "
-            "/ajna-local/ibex_admin_key.local-2 --api-url https://ibexapi-local-2.kit.test") in log, log
+            "/ajna-local/ibex_admin_key.local-2 --api-url http://host.docker.internal:9100") in log, log
     assert "env --app takshaai --cell local:dev:local-2" in log, log
     # The cell id comes from the kit's table (compose sets it); .env holds no second copy.
     assert "IBEX_CELL_ID" not in env, env
@@ -288,18 +288,37 @@ def test_identities_and_env_name_the_apps_cell(tmp_path):
 
 
 @needs_bash
-def test_kit_local_reaches_the_door_on_the_hosts_tls_front_and_trusts_the_kit_ca(tmp_path):
-    """The one-shot kit_local runs before the app's network exists, so it reaches the door through
-    the kit's TLS front published on the host (bricks compose: proxy ports 443:443), by its own
-    name (SNI matches the kit certificate), trusting the kit CA. No http, no host port."""
-    out, log, _, _ = _run(tmp_path, "kit_names; kit_setup")
+@pytest.mark.parametrize("cell,port", [("1", "9000"), ("2", "9100")])
+def test_the_admin_key_goes_only_to_the_cells_local_port_never_the_door(tmp_path, cell, port):
+    """kit_local carries the cell's admin key, which never leaves this machine (ajna-cloud-sdk #578:
+    a non-local --api-url is refused). So it reaches the cell's OWN port published on the host
+    (KIT_APP_CELL_PORT_API) as host.docker.internal from its one-shot container, never the TLS door
+    (R1, 2026-12-09: the door URL stopped every kit start). The app's runtime keeps the door."""
+    values = _values(tmp_path, KIT_APP_CELL=f"local-{cell}", KIT_APP_CELL_ID=f"local:dev:local-{cell}",
+                     KIT_APP_ADMIN_KEY_FILE=str(tmp_path / "keys" / ("ibex_admin_key" + ("" if cell == "1" else ".local-2"))),
+                     KIT_APP_DATA_URL_HOST=f"http://127.0.0.1:{port}",
+                     KIT_APP_DATA_URL="https://ibexapi.kit.test" if cell == "1" else "https://ibexapi-local-2.kit.test")
+    # (the fake kit_local's env answer names cell 2, so cell 1's kit_setup stops after identities)
+    out, log, _, _ = _run(tmp_path, "kit_names; kit_admin_key; kit_setup || true; echo DATA=$IBEX_DATA_URL", values)
     assert out.returncode == 0, out.stderr
     run = next(line for line in log.splitlines() if " identities " in line)
-    certs = tmp_path / "kit-certs"
-    assert "--add-host ibexapi-local-2.kit.test:host-gateway" in run, run
-    assert f"-v {certs}:/certs:ro" in run, run
-    assert "-e REQUESTS_CA_BUNDLE=/certs/ca-bundle.pem" in run and "-e SSL_CERT_FILE=/certs/ca-bundle.pem" in run, run
-    assert "http://" not in run and "host.docker.internal" not in run, run
+    assert f"--api-url http://host.docker.internal:{port}" in run, run
+    assert "--add-host host.docker.internal:host-gateway" in run, run
+    for line in (x for x in log.splitlines() if "ajna_cloud.kit_local" in x):
+        assert "https://" not in line, line
+        for url in re.findall(r"--api-url (\S+)", line):
+            assert url.startswith("http://host.docker.internal:"), line
+    # The app's own runtime still reaches its cell through the door.
+    assert "DATA=https://ibexapi" in out.stdout, out.stdout
+
+
+def test_every_api_url_in_dev_sh_is_the_cells_local_url():
+    """No kit_local call may get the door or any other URL: one name, set from the kit's table."""
+    text = _text()
+    urls = re.findall(r"--api-url\s+(\S+)", text)
+    assert urls, "dev.sh passes no --api-url"
+    assert set(urls) == {'"$IBEX_ADMIN_API_URL"'}, urls
+    assert re.search(r'^\s*IBEX_ADMIN_API_URL="http://host\.docker\.internal:\$cell_port"$', text, re.MULTILINE)
 
 
 @needs_bash
@@ -444,8 +463,11 @@ def test_no_fixed_kit_name_is_left_in_dev_sh():
     rest = text.replace(_function("kit_cell_pre309"), "")
     for name in ("ibex-local-", "ibex-db-local"):
         assert name not in rest, name
-    # host.docker.internal is named ONLY by the guard that refuses it.
-    rest = text.replace(_function("kit_platform_url_check"), "")
+    # host.docker.internal is named ONLY by the guard that refuses it in the app's env, and by the
+    # admin-key path (kit_names builds the cell's local URL; kit_local maps the name): ajna-cloud-sdk #578.
+    rest = text
+    for f in ("kit_platform_url_check", "kit_names", "kit_local"):
+        rest = rest.replace(_function(f), "")
     assert "host.docker.internal" not in rest
     for gone in ("KIT_APP_CELL_PORT_API", "IBEX_LOCAL_URL", "IBEX_CONTAINER_URL"):
         assert gone not in text, gone
@@ -806,3 +828,12 @@ def test_the_start_help_lists_the_kits_required_exports():
                  "ajna-cockpit-backend", "ibex-scheduler", "ajna-app-infra", "portal-backend",
                  "portal-ui"):
         assert name in usage, name
+
+
+@needs_bash
+@pytest.mark.parametrize("host", ["https://ibexapi.kit.test", "http://ibexapi.kit.test:9100",
+                                  "http://127.0.0.1", "http://127.0.0.1:x"])
+def test_a_cell_local_url_that_is_not_local_is_refused_by_name(tmp_path, host):
+    out, _, _, _ = _run(tmp_path, "kit_names", _values(tmp_path, KIT_APP_DATA_URL_HOST=host))
+    assert out.returncode != 0
+    assert "KIT_APP_DATA_URL_HOST" in out.stderr and "refused" in out.stderr, out.stderr
