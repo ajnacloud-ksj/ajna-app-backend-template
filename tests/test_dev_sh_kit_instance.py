@@ -96,16 +96,26 @@ def _values(tmp_path: Path, **change) -> dict:
 
 
 FUNCS = ("require_ibex_base", "kit_cell_pre309", "kit_platform_url_check", "ui_local_url", "dc_ibex", "_env_val", "_set_env_kv", "_unset_env_kv", "kit_app", "kit_names", "kit_local",
-         "kit_admin_key", "kit_env_lines", "kit_setup", "kit_refuse_legacy")
+         "kit_admin_key", "kit_env_lines", "kit_door_up", "kit_running", "kit_setup", "kit_refuse_legacy")
 
 
 def _run(tmp_path: Path, body: str, values: dict | None = None, *, rc: int = 0, err: str = "",
          legacy_rc: int = 0, legacy_err: str = "", kit_instance: str | None = "main",
-         ibex_base: bool = True, script: bool = True):
+         ibex_base: bool = True, script: bool = True, door_up: bool = True,
+         up_rc: int | None = 0, up_opens_door: bool = True):
     values = _values(tmp_path) if values is None else values
     base = _bricks(tmp_path, values, rc, err, legacy_rc, legacy_err)
     if not script:
         (base / "ajna-cloud-bricks" / "local" / "scripts" / "kit_instance.py").unlink()
+    if door_up:
+        (tmp_path / "door.up").write_text("")
+    if up_rc is not None:   # the kit's own entry (None: the kit checkout has no up.sh)
+        up = base / "ajna-cloud-bricks" / "local" / "up.sh"
+        up.write_text("#!/bin/bash\n"
+                      f'echo "up.sh KIT_INSTANCE=$KIT_INSTANCE IBEX_DB_LAMBDA_PATH=$IBEX_DB_LAMBDA_PATH" >> "{tmp_path}/docker.calls"\n'
+                      + (f'touch "{tmp_path}/door.up"\n' if up_opens_door and up_rc == 0 else "")
+                      + f"exit {up_rc}\n")
+        up.chmod(0o755)
     env_file = tmp_path / ".env"
     env_file.write_text("APP_NAME=takshaai\nIBEX_CELL_ID=local:dev:local-1\n", encoding="utf-8")
     compose = tmp_path / "docker-compose.local.yml"
@@ -123,6 +133,8 @@ def _run(tmp_path: Path, body: str, values: dict | None = None, *, rc: int = 0, 
          '*" env "*) printf "AJNA_WORKLOAD_PROOF=kit\\nIBEX_CELL_ID=local:dev:local-2\\nAPP_NAME=takshaai\\n";; '
          "esac; }"),
         re.search(r"^KIT_ENV_NAMES=.*$", text, re.MULTILINE).group(0),
+        # curl is faked: the door answers while the marker exists (the kit is running).
+        f'curl() {{ echo "curl $*" >> "{calls}"; [ -f "{tmp_path}/door.up" ]; }}',
     ]
     if ibex_base:
         lines.append(f'IBEX_BASE="{base}"')
@@ -201,11 +213,17 @@ def test_a_data_url_that_is_not_the_tls_door_is_refused(tmp_path, url):
 
 
 @needs_bash
-def test_the_old_host_names_are_not_needed(tmp_path):
-    """bricks still prints KIT_APP_DATA_URL_HOST / KIT_APP_CELL_PORT_API; dev.sh needs neither."""
-    out, _, _, _ = _run(tmp_path, 'kit_names; echo "DATA=$IBEX_DATA_URL"', values=_values(
-        tmp_path, KIT_APP_DATA_URL_HOST=None, KIT_APP_CELL_PORT_API=None))
-    assert out.returncode == 0 and "DATA=https://ibexapi-local-2.kit.test" in out.stdout, out.stderr
+def test_the_cells_local_url_is_needed_only_for_its_health_wait(tmp_path):
+    """KIT_APP_DATA_URL_HOST is the cell's local port (its health before the kit's proxy may
+    exist); KIT_APP_CELL_PORT_API is not needed. The app's data URL stays the door."""
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir(); b.mkdir()
+    out, _, _, _ = _run(a, 'kit_names; echo "DATA=$IBEX_DATA_URL LOCAL=$IBEX_CELL_LOCAL_URL"',
+                        values=_values(a, KIT_APP_CELL_PORT_API=None))
+    assert out.returncode == 0, out.stderr
+    assert "DATA=https://ibexapi-local-2.kit.test LOCAL=http://127.0.0.1:9100" in out.stdout
+    out, _, _, _ = _run(b, "kit_names", values=_values(b, KIT_APP_DATA_URL_HOST=None))
+    assert out.returncode != 0 and "KIT_APP_DATA_URL_HOST" in out.stderr, out.stderr
 
 
 @needs_bash
@@ -282,6 +300,63 @@ def test_kit_local_reaches_the_door_on_the_hosts_tls_front_and_trusts_the_kit_ca
     assert f"-v {certs}:/certs:ro" in run, run
     assert "-e REQUESTS_CA_BUNDLE=/certs/ca-bundle.pem" in run and "-e SSL_CERT_FILE=/certs/ca-bundle.pem" in run, run
     assert "http://" not in run and "host.docker.internal" not in run, run
+
+
+@needs_bash
+def test_a_running_kit_is_not_started_again(tmp_path):
+    out, log, _, _ = _run(tmp_path, "kit_names; kit_running; kit_setup")
+    assert out.returncode == 0, out.stderr
+    assert "up.sh" not in log, log
+
+
+@needs_bash
+def test_a_down_kit_is_started_once_by_its_own_up_sh_before_kit_setup(tmp_path):
+    out, log, _, _ = _run(tmp_path, "kit_names; kit_running; kit_setup", door_up=False)
+    assert out.returncode == 0, out.stderr
+    assert log.count("up.sh ") == 1, log
+    assert "up.sh KIT_INSTANCE=main" in log, log
+    assert log.index("up.sh ") < log.index(" identities "), log   # before kit_local
+    probes = [line for line in log.splitlines() if line.startswith("curl ")]
+    assert len(probes) == 2 and all("--cacert" in p and "/health" in p for p in probes), probes
+
+
+@needs_bash
+@pytest.mark.parametrize("up_rc", [1, 3])
+def test_a_failed_up_sh_is_refused_with_its_code_and_nothing_runs_after(tmp_path, up_rc):
+    out, log, _, env = _run(tmp_path, "kit_names; kit_running; kit_setup", door_up=False, up_rc=up_rc)
+    assert out.returncode != 0 and "KIT_START_FAILED" in out.stderr, out.stderr
+    assert f"exited {up_rc}" in out.stderr, out.stderr
+    assert " identities " not in log and "docker " not in log, log     # no kit_local, no compose
+    assert "AJNA_WORKLOAD_PROOF" not in env
+
+
+@needs_bash
+def test_up_sh_that_leaves_the_door_down_is_refused(tmp_path):
+    out, log, _, _ = _run(tmp_path, "kit_names; kit_running; kit_setup", door_up=False,
+                          up_opens_door=False)
+    assert out.returncode != 0 and "KIT_START_FAILED" in out.stderr and "does not answer" in out.stderr
+    assert " identities " not in log, log
+
+
+@needs_bash
+def test_a_kit_checkout_without_up_sh_is_refused_by_name(tmp_path):
+    out, log, _, _ = _run(tmp_path, "kit_names; kit_running; kit_setup", door_up=False, up_rc=None)
+    assert out.returncode != 0 and "KIT_CHECKOUT_MISSING" in out.stderr, out.stderr
+    assert " identities " not in log, log
+
+
+def test_cmd_start_starts_the_kit_after_the_cell_and_before_kit_setup_and_compose():
+    """Bare calls under `set -euo pipefail`: ibex_start → kit_running → kit_setup → dc up."""
+    text = _text()
+    assert re.search(r"^set -euo pipefail$", text, re.MULTILINE)
+    start = text[text.index("cmd_start() {"):]
+    start = start[:start.index("\n}\n")]
+    pos = {}
+    for name in ("ibex_start", "kit_running", "kit_setup"):
+        m = re.search(rf"^\s*{name}(\s+#.*)?$", start, re.MULTILINE)
+        assert m, f"{name} must be a bare call in cmd_start"
+        pos[name] = m.start()
+    assert pos["ibex_start"] < pos["kit_running"] < pos["kit_setup"] < start.index("dc up")
 
 
 @needs_bash
@@ -372,16 +447,21 @@ def test_no_fixed_kit_name_is_left_in_dev_sh():
     # host.docker.internal is named ONLY by the guard that refuses it.
     rest = text.replace(_function("kit_platform_url_check"), "")
     assert "host.docker.internal" not in rest
-    for gone in ("KIT_APP_DATA_URL_HOST", "KIT_APP_CELL_PORT_API", "IBEX_LOCAL_URL", "IBEX_CONTAINER_URL"):
+    for gone in ("KIT_APP_CELL_PORT_API", "IBEX_LOCAL_URL", "IBEX_CONTAINER_URL"):
         assert gone not in text, gone
+    # The cell's local URL: read in kit_names, used only by ibex_start's health wait.
+    users = [f for f in ("ibex_start", "kit_names", "kit_setup", "dc", "kit_running")
+             if "IBEX_CELL_LOCAL_URL" in _function(f)]
+    assert users == ["ibex_start", "kit_names"], users
 
 
-def test_the_cells_health_is_checked_through_the_door_with_the_kit_ca():
+def test_the_cells_health_wait_uses_its_local_port_never_the_door():
+    """The cell starts before the kit's proxy may exist: its health never touches the door."""
     fn = _function("ibex_start")
     checks = re.findall(r"curl [^\n]*/health", fn)
-    assert checks, fn
+    assert len(checks) == 3, fn
     for c in checks:
-        assert '--cacert "$KIT_CERTS_DIR/ca-bundle.pem"' in c and '"$IBEX_DATA_URL/health' in c, c
+        assert '"$IBEX_CELL_LOCAL_URL/health' in c and "IBEX_DATA_URL" not in c, c
 
 
 # --- the guard: no kit app env holds an http:// platform URL --------------------------------

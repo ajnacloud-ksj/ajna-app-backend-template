@@ -404,8 +404,8 @@ ibex_start() {
   fi
   # Idempotent: if the stack is already healthy, reuse it as-is. Recreating the
   # fixed-name containers (container_name in the compose) would otherwise conflict.
-  if curl -sf --cacert "$KIT_CERTS_DIR/ca-bundle.pem" "$IBEX_DATA_URL/health" &>/dev/null; then
-    info "IbexDB local stack already running at $IBEX_DATA_URL (reusing)"
+  if curl -sf "$IBEX_CELL_LOCAL_URL/health" &>/dev/null; then
+    info "IbexDB local stack already running at $IBEX_CELL_LOCAL_URL (reusing)"
     return
   fi
   # Clear any stale container of the cell (left by an interrupted run, or started outside its
@@ -450,11 +450,11 @@ ibex_start() {
   fi
   # Wait for FastAPI to be healthy
   local retries=0
-  until curl -sf --cacert "$KIT_CERTS_DIR/ca-bundle.pem" "$IBEX_DATA_URL/health" &>/dev/null || [ $retries -ge 30 ]; do
+  until curl -sf "$IBEX_CELL_LOCAL_URL/health" &>/dev/null || [ $retries -ge 30 ]; do
     sleep 2; retries=$((retries+1))
   done
-  if curl -sf --cacert "$KIT_CERTS_DIR/ca-bundle.pem" "$IBEX_DATA_URL/health" &>/dev/null; then
-    info "IbexDB local stack ready at $IBEX_DATA_URL"
+  if curl -sf "$IBEX_CELL_LOCAL_URL/health" &>/dev/null; then
+    info "IbexDB local stack ready at $IBEX_CELL_LOCAL_URL"
   else
     error "IbexDB local stack did not become healthy — see: docker logs ${KIT_APP_CELL_CONTAINER_PREFIX}fastapi"
     exit 1
@@ -555,7 +555,7 @@ kit_platform_url_check() {
 # folder of its public CA (ca-bundle.pem). Before #309 they are the kit's base zone and its
 # ~/.ajna/local/certs, not KIT_ZONE / KIT_STATE_DIR (13f: the UI refused its door and every
 # sign-in failed TLS to cockpit.<zone>).
-KIT_NAMES_NEEDED="KIT_APP KIT_ZONE KIT_DOOR_ZONE KIT_CERTS_DIR KIT_STATE_DIR KIT_KEYS_DIR KIT_APP_PROJECT KIT_APP_NETWORK KIT_APP_PORT_BACKEND KIT_APP_PORT_UI KIT_APP_CELL KIT_APP_CELL_ID KIT_APP_DATA_URL KIT_APP_ADMIN_KEY_FILE"
+KIT_NAMES_NEEDED="KIT_APP KIT_ZONE KIT_DOOR_ZONE KIT_CERTS_DIR KIT_STATE_DIR KIT_KEYS_DIR KIT_APP_PROJECT KIT_APP_NETWORK KIT_APP_PORT_BACKEND KIT_APP_PORT_UI KIT_APP_CELL KIT_APP_CELL_ID KIT_APP_DATA_URL KIT_APP_DATA_URL_HOST KIT_APP_ADMIN_KEY_FILE"
 kit_names() {
   require_ibex_base || return 1
   [ -n "${KIT_INSTANCE:-}" ] || { error "KIT_INSTANCE_MISSING: set KIT_INSTANCE to the kit instance (main, kit2): every kit name comes from it, and it has no default"; return 1; }
@@ -588,6 +588,9 @@ kit_names() {
   # TLS front on the host's 443). Only https: anything else is refused by name.
   kit_platform_url_check KIT_APP_DATA_URL "$KIT_APP_DATA_URL" || return 1
   IBEX_DATA_URL="$KIT_APP_DATA_URL"
+  # The cell's own local port: ONLY for ibex_start's health wait (the cell runs before the kit's
+  # proxy may exist, so its health must not depend on the door). Never in the app's env.
+  IBEX_CELL_LOCAL_URL="$KIT_APP_DATA_URL_HOST"
   IBEX_DATA_HOST="${IBEX_DATA_URL#https://}"; IBEX_DATA_HOST="${IBEX_DATA_HOST%%/*}"; IBEX_DATA_HOST="${IBEX_DATA_HOST%%:*}"
   PORT_BACKEND="$KIT_APP_PORT_BACKEND"
   PORT_UI="$KIT_APP_PORT_UI"
@@ -656,6 +659,25 @@ kit_admin_key() {
 # the kit's table (the compose sets IBEX_CELL_ID), and no data-service key ever reaches .env,
 # whatever kit_local prints.
 KIT_ENV_NAMES="AJNA_WORKLOAD_PROOF APP_NAME"
+# The kit's TLS door answers (its proxy is up), or the kit is started with its OWN entry, up.sh,
+# once, and the door must answer then. One ./dev.sh on a fresh machine: dev.sh boots the cell,
+# the kit makes its networks, certificates and proxy (dev.sh creates nothing the kit owns).
+kit_door_up() {
+  curl -sf --max-time 5 --cacert "$KIT_CERTS_DIR/ca-bundle.pem" "$IBEX_DATA_URL/health" &>/dev/null
+}
+kit_running() {
+  kit_door_up && return 0
+  local up="$IBEX_BASE/ajna-cloud-bricks/local/up.sh" rc=0
+  [ -x "$up" ] || { error "KIT_CHECKOUT_MISSING: $up is not there (the kit checkout under IBEX_BASE); refused"; return 1; }
+  info "The kit is not running: starting it ($up) ..."
+  KIT_INSTANCE="$KIT_INSTANCE" AJNA_LOCAL_ZONE="${AJNA_LOCAL_ZONE:-}" IBEX_DB_LAMBDA_PATH="$IBEX_LAMBDA_PATH" \
+    "$up" || rc=$?
+  if [ "$rc" != "0" ]; then
+    error "KIT_START_FAILED: the kit's up.sh exited $rc (its own refusal is above); refused"; return 1
+  fi
+  kit_door_up || { error "KIT_START_FAILED: up.sh finished but the door $IBEX_DATA_URL does not answer; refused"; return 1; }
+}
+
 kit_setup() {
   local app line
   app="$(kit_app)"
@@ -1228,6 +1250,7 @@ cmd_start() {
       kit_admin_key     # the local data service's admin key (this machine's one key)
       ibex_start        # auto-clones + boots the stack; refuses to go on without it
       ibex_inject_env   # points IBEX_API_URL at the local stack
+      kit_running       # the kit's door answers, or the kit's up.sh starts it (named refusals)
       kit_setup         # the app's kit keys and env (token only: no key ever goes to the app)
       _FIRST_START=0    # the kit's runner owns db_setup (after the cockpit install)
       info "$DB_SETUP_RUNNERS_LINE"
