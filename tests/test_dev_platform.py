@@ -30,6 +30,28 @@ BASH = shutil.which("bash") or ""
 SH = shutil.which("sh") or ""
 
 needs_bash = pytest.mark.skipif(not BASH, reason="needs bash")
+
+#: An image reference: lowercase registry/path:tag, optionally pinned by digest. No spaces, no
+#: shell characters: the value goes into a Dockerfile and a compose file.
+_IMAGE_REF = re.compile(r"[a-z0-9][a-z0-9._/-]*(?::[A-Za-z0-9._-]+)?(?:@sha256:[0-9a-f]{64})?")
+
+
+def live_test_image(var: str, default: str, environ=os.environ) -> str:
+    """The image a live Docker test runs: `var` when set, else today's Docker Hub name.
+
+    CI sets both variables in test.yml to public.ecr.aws's copy of the Docker official images (the
+    same digests, without Docker Hub's anonymous pull limit; ajna-app-infra#2077). A developer's
+    machine sets neither and keeps today's names. Set but empty or malformed stops the run."""
+    if var not in environ:
+        return default
+    value = environ[var]
+    if not _IMAGE_REF.fullmatch(value):
+        raise ValueError(f"{var} must be an image reference (registry/path:tag), got {value!r}")
+    return value
+
+
+PYTHON_IMAGE = live_test_image("AJNA_TEST_PYTHON_IMAGE", "python:3.12-alpine")
+ALPINE_IMAGE = live_test_image("AJNA_TEST_ALPINE_IMAGE", "alpine:3.20")
 ZONE = "mini.example.test"
 TAILNET = "100.103.20.76"
 
@@ -79,7 +101,7 @@ def _harness(tmp_path: Path, *, env_text: str, pem: str, resolve: str = TAILNET,
         f' cat "{tmp_path}/remote-kit/${{p#*kit/}}"; }}',
         f'. "{PLATFORM_SH}"',
         f"_resolve_addrs() {{ printf '%s\\n' '{resolve}'; }}",   # after the source: replaces the real one
-        f'PLATFORM_KIT_DIR=".ajna/local/kit"',
+        'PLATFORM_KIT_DIR=".ajna/local/kit"',
         body,
     ])
     return subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60,
@@ -268,7 +290,7 @@ def test_live_docker_inspect_holds_neither_the_key_nor_the_token(tmp_path):
     token, pem = secrets.token_hex(16), _fake_pem()
     name = f"ajna-kit-drop-test-{secrets.token_hex(4)}"
     subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "--tmpfs", "/run/ajna-kit:mode=0700",
-                    "-e", "AJNA_KIT_DROP=/run/ajna-kit", "alpine:3.20", "sleep", "120"],
+                    "-e", "AJNA_KIT_DROP=/run/ajna-kit", ALPINE_IMAGE, "sleep", "120"],
                    check=True, capture_output=True)
     try:
         out = _harness(tmp_path, env_text=_runtime_env(token), pem=pem, body="\n".join([
@@ -340,8 +362,8 @@ def test_the_origin_secret_gets_its_own_0400_file_for_the_healthcheck(tmp_path):
 
 def _healthcheck_code(path: Path, port: int) -> str:
     """The compose healthcheck's Python, aimed at a test file and port."""
-    line = next(l for l in (ROOT / "docker-compose.local.yml").read_text().splitlines()
-                if "urllib.request.urlopen" in l and "X-Ajna-Origin-Verify" in l)
+    line = next(c for c in (ROOT / "docker-compose.local.yml").read_text().splitlines()
+                if "urllib.request.urlopen" in c and "X-Ajna-Origin-Verify" in c)
     code = line.strip()[3:-1]                                  # - "<code>"
     return code.replace("/run/ajna-kit/origin-verify", str(path)).replace("localhost:8000", f"127.0.0.1:{port}")
 
@@ -478,11 +500,11 @@ def test_live_compose_the_backend_and_ui_start_with_the_hand_over(tmp_path):
     compose = tmp_path / "c.yml"
     compose.write_text(
         "services:\n"
-        "  backend:\n    image: alpine:3.20\n    tmpfs: ['/run/ajna-kit:mode=0700']\n"
+        f"  backend:\n    image: {ALPINE_IMAGE}\n    tmpfs: ['/run/ajna-kit:mode=0700']\n"
         "    command: ['sh', '-c', 'until [ -f /run/ajna-kit/ready ]; do sleep 1; done; "
         "touch /tmp/healthy; sleep 300']\n"
         "    healthcheck: {test: ['CMD', 'test', '-f', '/tmp/healthy'], interval: 1s, retries: 60}\n"
-        "  ui:\n    image: alpine:3.20\n    command: ['sleep', '300']\n"
+        f"  ui:\n    image: {ALPINE_IMAGE}\n    command: ['sleep', '300']\n"
         "    depends_on: {backend: {condition: service_healthy}}\n")
     try:
         out = _harness(tmp_path, env_text=_runtime_env("t"), pem=_fake_pem(), body="\n".join([
@@ -546,7 +568,7 @@ def test_the_health_compose_mounts_nothing_from_the_host():
     text = _health_compose("ajna-kit-health-img:abc123", "'probe'")
     assert "volumes" not in text
     assert "image: ajna-kit-health-img:abc123\n" in text
-    assert "python:3.12-alpine" not in text
+    assert PYTHON_IMAGE not in text
 
 
 @needs_bash
@@ -563,9 +585,9 @@ def test_live_compose_the_healthcheck_passes_through_the_real_loader_with_the_he
     shutil.copyfile(KIT_KEY_SH, context / "k.sh")
     (context / "server.py").write_text(_HEADER_SERVER.replace('want = sys.argv[2]',
                                                               'want = os.environ["AJNA_ORIGIN_VERIFY_SECRET"]'))
-    (context / "Dockerfile").write_text("FROM python:3.12-alpine\nCOPY k.sh server.py /\n")
-    health = next(l for l in (ROOT / "docker-compose.local.yml").read_text().splitlines()
-                  if "urllib.request.urlopen" in l and "X-Ajna-Origin-Verify" in l).strip()[2:]
+    (context / "Dockerfile").write_text(f"FROM {PYTHON_IMAGE}\nCOPY k.sh server.py /\n")
+    health = next(c for c in (ROOT / "docker-compose.local.yml").read_text().splitlines()
+                  if "urllib.request.urlopen" in c and "X-Ajna-Origin-Verify" in c).strip()[2:]
     compose = tmp_path / "c.yml"
     compose.write_text(_health_compose(image, health))
     token, origin = secrets.token_hex(16), secrets.token_hex(16)
@@ -592,6 +614,148 @@ def test_live_compose_the_healthcheck_passes_through_the_real_loader_with_the_he
         subprocess.run(["docker", "rmi", "-f", image], capture_output=True, check=False)
 
 
+WORKFLOW = ROOT / ".github" / "workflows" / "test.yml"
+ECR_PUBLIC_LIBRARY = "public.ecr.aws/docker/library/"
+
+
+@pytest.mark.parametrize("var,default", [("AJNA_TEST_PYTHON_IMAGE", "python:3.12-alpine"),
+                                         ("AJNA_TEST_ALPINE_IMAGE", "alpine:3.20")])
+def test_a_live_test_image_keeps_todays_name_when_its_variable_is_unset(var, default):
+    """A developer's machine sets neither variable: the live tests run today's images."""
+    assert live_test_image(var, default, environ={}) == default
+
+
+def test_a_live_test_image_comes_from_its_variable_when_set():
+    image = f"{ECR_PUBLIC_LIBRARY}python:3.12-alpine"
+    assert live_test_image("AJNA_TEST_PYTHON_IMAGE", "python:3.12-alpine",
+                           environ={"AJNA_TEST_PYTHON_IMAGE": image}) == image
+
+
+@pytest.mark.parametrize("value", ["", " ", "python:3.12-alpine; rm -rf /", "Python:3.12"])
+def test_a_live_test_image_variable_that_is_not_an_image_reference_stops_the_run(value):
+    """Set but empty or malformed is a mistake, never a silent return to the default."""
+    with pytest.raises(ValueError, match="AJNA_TEST_PYTHON_IMAGE"):
+        live_test_image("AJNA_TEST_PYTHON_IMAGE", "python:3.12-alpine",
+                        environ={"AJNA_TEST_PYTHON_IMAGE": value})
+
+
+def test_the_module_images_are_the_resolved_variables():
+    assert PYTHON_IMAGE == live_test_image("AJNA_TEST_PYTHON_IMAGE", "python:3.12-alpine")
+    assert ALPINE_IMAGE == live_test_image("AJNA_TEST_ALPINE_IMAGE", "alpine:3.20")
+
+
+LIVE_IMAGES = {"AJNA_TEST_PYTHON_IMAGE": "python:3.12-alpine", "AJNA_TEST_ALPINE_IMAGE": "alpine:3.20"}
+
+
+#: A step that runs the suite: pytest itself, or ci/test.sh (which runs pytest; pinned below).
+_RUNS_THE_SUITE = re.compile(r"\bpytest\b|\bci/test\.sh\b")
+
+
+def _workflow_jobs(text: str) -> dict:
+    """{job name: its lines}, read by indentation: a job is a 2-space key under `jobs:`. No YAML
+    library: the template-self job installs pytest only."""
+    lines = text.splitlines()
+    if "jobs:" not in lines:
+        return {}
+    jobs, name = {}, None
+    for line in lines[lines.index("jobs:") + 1:]:
+        if line and not line.startswith(" "):
+            break  # the next top-level key ends `jobs:`
+        key = re.fullmatch(r"  ([A-Za-z0-9_-]+):\s*", line)
+        if key:
+            name = key.group(1)
+            jobs[name] = []
+        elif name:
+            jobs[name].append(line)
+    return jobs
+
+
+def _job_env(job: list) -> dict:
+    """The job-level `env:` block (4-space `env:`, 6-space entries); comments and blank lines in it
+    are skipped. A step's own env does not count: it reaches only that step."""
+    env, inside = {}, False
+    for line in job:
+        if re.fullmatch(r"    env:\s*", line):
+            inside = True
+        elif inside and (not line.strip() or line.strip().startswith("#")):
+            continue
+        elif inside and (entry := re.fullmatch(r"      ([A-Za-z_][A-Za-z0-9_]*): *(.*?)\s*", line)):
+            env[entry.group(1)] = entry.group(2).strip("\"'")
+        else:
+            inside = False
+    return env
+
+
+def _live_image_problems(text: str) -> list:
+    """Every job whose steps run the suite sets both variables, in its job env, to the ECR Public
+    copy at the default's tag; at least one such job exists. The jobs come from the workflow itself,
+    so the same rule holds in the template (2 suite jobs) and in an app (1)."""
+    suite = {name: job for name, job in _workflow_jobs(text).items()
+             if any(_RUNS_THE_SUITE.search(line) for line in job if not line.strip().startswith("#"))}
+    if not suite:
+        return ["no job in the workflow runs the suite (pytest or ci/test.sh)"]
+    problems = []
+    for name, job in suite.items():
+        env = _job_env(job)
+        for var, default in LIVE_IMAGES.items():
+            want = f"{ECR_PUBLIC_LIBRARY}{default}"
+            if env.get(var) != want:
+                problems.append(f"job {name}: {var} is {env.get(var)!r}, must be {want!r}")
+    return problems
+
+
+def test_ci_test_sh_runs_pytest():
+    """A job that runs ci/test.sh runs the suite: _RUNS_THE_SUITE relies on it."""
+    text = (ROOT / "ci" / "test.sh").read_text(encoding="utf-8")
+    assert re.search(r"^[^#\n]*python -m pytest\b", text, re.M)
+
+
+_FIXTURE_ENV = "".join(f"      {v}: {ECR_PUBLIC_LIBRARY}{d}\n" for v, d in LIVE_IMAGES.items())
+
+
+def _fixture_job(name: str, run: str, env: str = _FIXTURE_ENV) -> str:
+    return (f"  {name}:\n    runs-on: ubuntu-latest\n" + (f"    env:\n{env}" if env else "")
+            + f"    steps:\n      - name: {name} step\n        run: |\n          {run}\n")
+
+
+def test_live_image_check_passes_a_one_job_workflow():
+    """An app's test.yml has ONE suite job (backend-tests): the same check must hold there."""
+    assert _live_image_problems("jobs:\n" + _fixture_job("backend-tests", "ci/test.sh")) == []
+
+
+def test_live_image_check_passes_two_suite_jobs_and_ignores_a_job_without_pytest():
+    text = "jobs:\n" + _fixture_job("tests", "ci/test.sh") + _fixture_job(
+        "self", "python -m pytest -m no_sdk tests") + _fixture_job("lint", "ruff check .", env="")
+    assert _live_image_problems(text) == []
+
+
+def test_live_image_check_names_a_suite_job_without_the_variables():
+    text = "jobs:\n" + _fixture_job("tests", "ci/test.sh") + _fixture_job(
+        "self", "python -m pytest tests", env="")
+    problems = _live_image_problems(text)
+    assert problems and all("self" in p for p in problems), problems
+
+
+def test_live_image_check_refuses_another_tag_or_registry():
+    wrong = _FIXTURE_ENV.replace("alpine:3.20", "alpine:3.21").replace(
+        f"{ECR_PUBLIC_LIBRARY}python", "python")
+    problems = _live_image_problems("jobs:\n" + _fixture_job("backend-tests", "ci/test.sh", env=wrong))
+    assert len(problems) == 2 and all("backend-tests" in p for p in problems), problems
+
+
+def test_live_image_check_needs_a_suite_job():
+    problems = _live_image_problems("jobs:\n" + _fixture_job("lint", "ruff check .", env=""))
+    assert problems and "no job" in problems[0], problems
+
+
+def test_ci_pulls_the_live_test_images_from_ecr_public_not_docker_hub():
+    """Every job of test.yml that runs the suite sets each variable to public.ecr.aws's copy of the
+    Docker official image (the same digests, without Docker Hub's anonymous pull limit;
+    ajna-app-infra#2077), at the same tag as the default, so CI and a developer's machine run the
+    same image. The rule holds unchanged in the template (2 jobs) and in an app (1 job)."""
+    assert _live_image_problems(WORKFLOW.read_text(encoding="utf-8")) == []
+
+
 def _health_compose(image: str, health: str) -> str:
     """The live test's compose: a backend that loads the hand-over with the real loader, then serves
     /health with the template's own healthcheck; a UI that waits for it. No host bind mount."""
@@ -602,5 +766,5 @@ def _health_compose(image: str, health: str) -> str:
         "    command: ['sh', '-c', '. /k.sh && kit_load_drop && exec python /server.py 8000']\n"
         "    healthcheck:\n      test: [CMD, python, -c, " + health + "]\n"
         "      interval: 1s\n      retries: 60\n"
-        "  ui:\n    image: alpine:3.20\n    command: ['sleep', '300']\n"
+        f"  ui:\n    image: {ALPINE_IMAGE}\n    command: ['sleep', '300']\n"
         "    depends_on: {backend: {condition: service_healthy}}\n")
