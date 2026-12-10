@@ -644,15 +644,116 @@ def test_the_module_images_are_the_resolved_variables():
     assert ALPINE_IMAGE == live_test_image("AJNA_TEST_ALPINE_IMAGE", "alpine:3.20")
 
 
-@pytest.mark.parametrize("var,default", [("AJNA_TEST_PYTHON_IMAGE", "python:3.12-alpine"),
-                                         ("AJNA_TEST_ALPINE_IMAGE", "alpine:3.20")])
-def test_ci_pulls_the_live_test_images_from_ecr_public_not_docker_hub(var, default):
-    """Both jobs of test.yml set each variable to public.ecr.aws's copy of the Docker official
-    image (the same digests, without Docker Hub's anonymous pull limit; ajna-app-infra#2077), at
-    the same tag as the default, so CI and a developer's machine run the same image."""
-    text = WORKFLOW.read_text(encoding="utf-8")
-    values = re.findall(rf"^ +{var}: *(\S+) *$", text, re.M)
-    assert values == [f"{ECR_PUBLIC_LIBRARY}{default}"] * 2, values
+LIVE_IMAGES = {"AJNA_TEST_PYTHON_IMAGE": "python:3.12-alpine", "AJNA_TEST_ALPINE_IMAGE": "alpine:3.20"}
+
+
+#: A step that runs the suite: pytest itself, or ci/test.sh (which runs pytest; pinned below).
+_RUNS_THE_SUITE = re.compile(r"\bpytest\b|\bci/test\.sh\b")
+
+
+def _workflow_jobs(text: str) -> dict:
+    """{job name: its lines}, read by indentation: a job is a 2-space key under `jobs:`. No YAML
+    library: the template-self job installs pytest only."""
+    lines = text.splitlines()
+    if "jobs:" not in lines:
+        return {}
+    jobs, name = {}, None
+    for line in lines[lines.index("jobs:") + 1:]:
+        if line and not line.startswith(" "):
+            break  # the next top-level key ends `jobs:`
+        key = re.fullmatch(r"  ([A-Za-z0-9_-]+):\s*", line)
+        if key:
+            name = key.group(1)
+            jobs[name] = []
+        elif name:
+            jobs[name].append(line)
+    return jobs
+
+
+def _job_env(job: list) -> dict:
+    """The job-level `env:` block (4-space `env:`, 6-space entries); comments and blank lines in it
+    are skipped. A step's own env does not count: it reaches only that step."""
+    env, inside = {}, False
+    for line in job:
+        if re.fullmatch(r"    env:\s*", line):
+            inside = True
+        elif inside and (not line.strip() or line.strip().startswith("#")):
+            continue
+        elif inside and (entry := re.fullmatch(r"      ([A-Za-z_][A-Za-z0-9_]*): *(.*?)\s*", line)):
+            env[entry.group(1)] = entry.group(2).strip("\"'")
+        else:
+            inside = False
+    return env
+
+
+def _live_image_problems(text: str) -> list:
+    """Every job whose steps run the suite sets both variables, in its job env, to the ECR Public
+    copy at the default's tag; at least one such job exists. The jobs come from the workflow itself,
+    so the same rule holds in the template (2 suite jobs) and in an app (1)."""
+    suite = {name: job for name, job in _workflow_jobs(text).items()
+             if any(_RUNS_THE_SUITE.search(line) for line in job if not line.strip().startswith("#"))}
+    if not suite:
+        return ["no job in the workflow runs the suite (pytest or ci/test.sh)"]
+    problems = []
+    for name, job in suite.items():
+        env = _job_env(job)
+        for var, default in LIVE_IMAGES.items():
+            want = f"{ECR_PUBLIC_LIBRARY}{default}"
+            if env.get(var) != want:
+                problems.append(f"job {name}: {var} is {env.get(var)!r}, must be {want!r}")
+    return problems
+
+
+def test_ci_test_sh_runs_pytest():
+    """A job that runs ci/test.sh runs the suite: _RUNS_THE_SUITE relies on it."""
+    text = (ROOT / "ci" / "test.sh").read_text(encoding="utf-8")
+    assert re.search(r"^[^#\n]*python -m pytest\b", text, re.M)
+
+
+_FIXTURE_ENV = "".join(f"      {v}: {ECR_PUBLIC_LIBRARY}{d}\n" for v, d in LIVE_IMAGES.items())
+
+
+def _fixture_job(name: str, run: str, env: str = _FIXTURE_ENV) -> str:
+    return (f"  {name}:\n    runs-on: ubuntu-latest\n" + (f"    env:\n{env}" if env else "")
+            + f"    steps:\n      - name: {name} step\n        run: |\n          {run}\n")
+
+
+def test_live_image_check_passes_a_one_job_workflow():
+    """An app's test.yml has ONE suite job (backend-tests): the same check must hold there."""
+    assert _live_image_problems("jobs:\n" + _fixture_job("backend-tests", "ci/test.sh")) == []
+
+
+def test_live_image_check_passes_two_suite_jobs_and_ignores_a_job_without_pytest():
+    text = "jobs:\n" + _fixture_job("tests", "ci/test.sh") + _fixture_job(
+        "self", "python -m pytest -m no_sdk tests") + _fixture_job("lint", "ruff check .", env="")
+    assert _live_image_problems(text) == []
+
+
+def test_live_image_check_names_a_suite_job_without_the_variables():
+    text = "jobs:\n" + _fixture_job("tests", "ci/test.sh") + _fixture_job(
+        "self", "python -m pytest tests", env="")
+    problems = _live_image_problems(text)
+    assert problems and all("self" in p for p in problems), problems
+
+
+def test_live_image_check_refuses_another_tag_or_registry():
+    wrong = _FIXTURE_ENV.replace("alpine:3.20", "alpine:3.21").replace(
+        f"{ECR_PUBLIC_LIBRARY}python", "python")
+    problems = _live_image_problems("jobs:\n" + _fixture_job("backend-tests", "ci/test.sh", env=wrong))
+    assert len(problems) == 2 and all("backend-tests" in p for p in problems), problems
+
+
+def test_live_image_check_needs_a_suite_job():
+    problems = _live_image_problems("jobs:\n" + _fixture_job("lint", "ruff check .", env=""))
+    assert problems and "no job" in problems[0], problems
+
+
+def test_ci_pulls_the_live_test_images_from_ecr_public_not_docker_hub():
+    """Every job of test.yml that runs the suite sets each variable to public.ecr.aws's copy of the
+    Docker official image (the same digests, without Docker Hub's anonymous pull limit;
+    ajna-app-infra#2077), at the same tag as the default, so CI and a developer's machine run the
+    same image. The rule holds unchanged in the template (2 jobs) and in an app (1 job)."""
+    assert _live_image_problems(WORKFLOW.read_text(encoding="utf-8")) == []
 
 
 def _health_compose(image: str, health: str) -> str:
