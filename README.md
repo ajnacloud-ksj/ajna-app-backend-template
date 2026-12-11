@@ -206,10 +206,36 @@ README one level up for the full add-an-entity cycle.
 
 ---
 
+## Developer mode: the app here, the platform in cloud dev
+
+```bash
+./dev.sh start --developer=https://<devorg>.<app host>
+```
+
+This mode starts only the backend and the UI of this app. The cockpit, the sign-in and the data
+service stay in cloud dev. You need Docker and a browser. You need no AWS access, no kit and no
+platform checkout. `dev_session.sh` has the details.
+
+- **First start on a machine.** `dev.sh` makes a key for this machine
+  (`~/.config/ajna/dev-session/machine.pem`, owner-only). It shows a match number and opens the
+  sign-in page. Confirm on the page only if it shows the same number. A cockpit operator approves
+  a new machine one time.
+- **Each start.** `dev.sh` gets a data session token and gives it to the backend container. A
+  background loop gets a new token every 4 minutes. The private key and the sealed session stay
+  on this machine, outside every container.
+- **Stop.** `./dev.sh stop` stops the containers and ends the session of this machine.
+- **Limits.** The mode publishes on `127.0.0.1` only. It does not go with `--platform` or
+  `--local`. Database setup, scheduled jobs and webhooks are not available: test them on the
+  deployed dev app. A second checkout of the same app needs its own ports
+  (`AJNA_DEV_PORT_BACKEND`, `AJNA_DEV_PORT_UI`).
+
+---
+
 ## Template parity: one way to start every app
 
 Every app starts locally the same way. These files are the template's, unchanged:
-`dev.sh`, `dev_platform.sh`, `local_start.sh`, `local_kit_key.sh`, `local_dev.py` and
+`dev.sh`, `dev_platform.sh`, `dev_session.sh`, `local_start.sh`, `local_kit_key.sh`,
+`local_dev_session.sh`, `local_dev.py` and
 `docker-compose.local.yml`. The compose's `BASE_IMAGE` line is the one exception: it is the
 app's SDK pin. `ci/template_parity.py` checks it, and it fails naming the app and the file.
 
