@@ -1769,7 +1769,7 @@ case "$CMD" in
     echo "                     No kit, no AWS access. Each start shows a match number and opens the"
     echo "                     sign-in page: type the number there. Your sign-in adds this machine."
     echo "                     Not with --platform or --local. Loopback only. Ports: 8000 and 5173,"
-    echo "                     or the next free ones (AJNA_DEV_PORT_BACKEND, AJNA_DEV_PORT_UI).
+    echo "                     or the next free ones (AJNA_DEV_PORT_BACKEND, AJNA_DEV_PORT_UI)."
     echo ""
     echo "Per-repo branches for pull/update (override via env var):"
     echo "  ajna-cloud-sdk → \$SDK_BRANCH (main)         ibex-db-lambda → \$IBEX_DB_BRANCH (develop)"
