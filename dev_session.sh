@@ -231,8 +231,8 @@ dev_session_ports() {
   if [ -f "$DEV_SESSION_PORTS_FILE" ]; then read -r chosen_backend chosen_ui < "$DEV_SESSION_PORTS_FILE" || true; fi
   PORT_BACKEND="${AJNA_DEV_PORT_BACKEND:-${chosen_backend:-$DEV_SESSION_DEFAULT_PORT_BACKEND}}"
   PORT_UI="${AJNA_DEV_PORT_UI:-${chosen_ui:-$DEV_SESSION_DEFAULT_PORT_UI}}"
-  if ! [[ "$PORT_BACKEND" =~ ^[0-9]{2,5}$ ]] || ! [[ "$PORT_UI" =~ ^[0-9]{2,5}$ ]] || [ "$PORT_BACKEND" = "$PORT_UI" ]; then
-    error "DEV_PORT_REFUSED: AJNA_DEV_PORT_BACKEND and AJNA_DEV_PORT_UI must be two different port numbers"
+  if ! [[ "$PORT_BACKEND" =~ ^[1-9][0-9]{1,4}$ ]] || ! [[ "$PORT_UI" =~ ^[1-9][0-9]{1,4}$ ]] || [ "$PORT_BACKEND" = "$PORT_UI" ]; then
+    error "DEV_PORT_REFUSED: AJNA_DEV_PORT_BACKEND and AJNA_DEV_PORT_UI must be two different port numbers (no leading zero)"
     return 1
   fi
 }

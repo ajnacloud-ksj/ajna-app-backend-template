@@ -1243,3 +1243,38 @@ def test_auth_mode_is_a_refused_env_name(tmp_path):
     (tmp_path / "repo" / ".env").write_text("APP_NAME=acme\nAUTH_MODE=cognito\n")
     out = harness(tmp_path, "dev_session_env_check && echo OK")
     assert "OK" not in out.stdout and "DEV_ENV_HAS_APP_IDENTITY" in out.stderr and "AUTH_MODE" in out.stderr
+
+
+_ORIGIN_HOST = r"[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?"     # the SDK guard's rule for a host
+
+
+def test_the_allowed_origin_is_one_exact_lower_case_origin_with_its_port(tmp_path, relay):
+    """The SDK guard compares the Origin header to AJNA_DEV_ALLOWED_ORIGINS as a whole string:
+    ONE origin, scheme + host + explicit port, lower case, no trailing slash; and it is the
+    origin of the entry link of THIS start."""
+    r = relay({f"{RELAY}/token": [[200, _answer(_blob())]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'", "dev_session_token",
+                                       "_dev_local_new", "dev_session_write_overlay",
+                                       'echo "HOST=$(_dev_local_host) PORT=$PORT_UI"']))
+    assert out.returncode == 0, out.stderr
+    text = (tmp_path / "repo" / ".local" / "dev-session.compose.yml").read_text()
+    (value,) = re.findall(r'AJNA_DEV_ALLOWED_ORIGINS: "([^"]*)"', text)
+    found = re.fullmatch(rf"http://({_ORIGIN_HOST}):([1-9][0-9]{{1,4}})", value)
+    assert found and "," not in value and value == value.lower() and not value.endswith("/"), value
+    assert f"HOST={found.group(1)} PORT={found.group(3)}" in out.stdout
+
+
+@pytest.mark.parametrize("port", ["05173", "0080"])
+def test_a_port_with_a_leading_zero_is_refused(tmp_path, port):
+    """A browser writes the port of an origin without leading zeros: such a setting could never
+    equal the Origin header."""
+    out = harness(tmp_path, "\n".join([f'dev_session_door "{DOOR}"', "docker() { :; }", "_dev_port_busy() { return 1; }",
+                                       "_dev_pick_ports && echo OK"]),
+                  env={"AJNA_DEV_PORT_BACKEND": "8010", "AJNA_DEV_PORT_UI": port})
+    assert "OK" not in out.stdout and "DEV_PORT_REFUSED" in out.stderr
+
+
+@pytest.mark.parametrize("name", ["Acme", "my_app", "acme.x"])
+def test_an_app_name_that_cannot_be_a_host_label_is_refused(tmp_path, name):
+    out = harness(tmp_path, "kit_app() { echo " + name + '; }; dev_session_door "https://devs.' + name.lower() + '.example.test" && echo OK')
+    assert "OK" not in out.stdout
