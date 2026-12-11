@@ -32,6 +32,9 @@ BACKEND_ENV_EXAMPLE="$SCRIPT_DIR/.env.example"
 # The remote-platform mode (AJNA_PLATFORM_HOST): its own file, see there.
 # shellcheck source=dev_platform.sh
 . "$SCRIPT_DIR/dev_platform.sh"
+# The developer mode (./dev.sh start --developer=<door>): its own file, see there.
+# shellcheck source=dev_session.sh
+. "$SCRIPT_DIR/dev_session.sh"
 # UI repo is expected as a sibling directory
 # Override UI_DIR to use another checkout (for example a worktree of the UI repo).
 UI_DIR="${UI_DIR:-$SCRIPT_DIR/../${PROJECT_NAME}-ui}"
@@ -1065,6 +1068,8 @@ kit_app_network_check() {
 }
 
 dc() {
+  # Developer mode (dev_session.sh): its own compose wrapper, with no kit name and no kit file.
+  if dev_session_active; then dev_session_dc "$@"; return; fi
   [ "${KIT_NAMES_LOADED:-0}" = "1" ] || kit_names || return 1
   # Bind-mount the per-app plugins repo as /app/local-plugins (normalized to an absolute path);
   # fall back to the in-repo ./local-plugins if the plugins repo isn't cloned.
@@ -1256,15 +1261,32 @@ cmd_update() {
 
 cmd_start() {
   # Parse args: an optional service name plus optional --local / --remote DB flag.
-  local svc="" arg
+  local svc="" arg developer="" developer_flag=0 not_with=""
   for arg in "$@"; do
     case "$arg" in
-      --local)  IBEX_MODE=local ;;
+      --local)  IBEX_MODE=local; not_with="--local" ;;
       --remote) IBEX_MODE=remote ;;
-      --platform=*) AJNA_PLATFORM_HOST="${arg#--platform=}" ;;
+      --platform=*) AJNA_PLATFORM_HOST="${arg#--platform=}"; not_with="--platform" ;;
+      --developer=*) developer="${arg#--developer=}"; developer_flag=1 ;;
       *)        svc="$arg" ;;
     esac
   done
+  # Developer mode (dev_session.sh): this app's backend and ui only, against cloud dev through the
+  # deployed dev app's relay. No kit, no data service, no deploy: so never with --platform (or
+  # AJNA_PLATFORM_HOST) or --local, and before every kit step below.
+  if [ "$developer_flag" = "1" ]; then
+    [ -z "${AJNA_PLATFORM_HOST:-}" ] || not_with="--platform (AJNA_PLATFORM_HOST)"
+    if [ -n "$not_with" ]; then
+      error "DEV_MODE_EXCLUSIVE: --developer does not go with $not_with: the developer mode runs no kit and no local data service; refused, nothing started"
+      return 1
+    fi
+    dev_session_start "$developer" "$svc"
+    return
+  fi
+  if dev_session_active; then
+    error "DEV_SESSION_ACTIVE: this checkout runs in the developer mode: ./dev.sh stop first, or start again with --developer=<door>"
+    return 1
+  fi
   check_docker
   require_ibex_base || exit 1
   ensure_ghcr_login   # auth to ghcr.io so the private base image is pullable for the build
@@ -1401,6 +1423,7 @@ cmd_start() {
 cmd_stop() {
   local svc="${1:-}"
   check_docker
+  if dev_session_active; then dev_session_stop "$svc"; return; fi
   if [ -n "$svc" ]; then
     info "Stopping $svc ..."
     dc stop "$svc"
@@ -1418,7 +1441,7 @@ cmd_restart() {
   # so --local / --remote are honored.
   local svc="" arg
   for arg in "$@"; do
-    case "$arg" in --local|--remote|--platform=*) ;; *) svc="$arg" ;; esac
+    case "$arg" in --local|--remote|--platform=*|--developer=*) ;; *) svc="$arg" ;; esac
   done
   cmd_stop "$svc" || true
   cmd_start "$@"
@@ -1436,6 +1459,7 @@ cmd_logs() {
 
 cmd_status() {
   check_docker
+  if dev_session_active; then dev_session_status; return; fi
   kit_names || return 1
   dc ps
   echo ""
@@ -1737,6 +1761,13 @@ case "$CMD" in
     echo "  --local            Force the local IbexDB stack (auto-clones it if missing)"
     echo "  --remote           Force the remote dev cluster (IBEX_API_URL from .env)"
     echo "  (default 'auto')   Use the local stack when present/cloneable, else remote"
+    echo ""
+    echo "Developer mode (start/restart): this app's backend and ui only, against cloud dev:"
+    echo "  --developer=https://<devorg>.<app host>"
+    echo "                     No kit, no AWS access. The first start makes this machine's key, shows"
+    echo "                     a match number and opens the sign-in page; an operator approves a new"
+    echo "                     machine one time. Not with --platform or --local. Loopback only."
+    echo "                     Ports: AJNA_DEV_PORT_BACKEND (8000), AJNA_DEV_PORT_UI (5173)."
     echo ""
     echo "Per-repo branches for pull/update (override via env var):"
     echo "  ajna-cloud-sdk → \$SDK_BRANCH (main)         ibex-db-lambda → \$IBEX_DB_BRANCH (develop)"
