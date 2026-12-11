@@ -8,14 +8,20 @@
 """
 import ast
 import json
+from types import SimpleNamespace
 from pathlib import Path
 
 import pytest
 from ajna_cloud import capability_gen
+from ajna_cloud import cockpit_credential
+from ajna_cloud.cookie_session import ID_KEY
+from ajna_cloud.data_area import app_namespace
+from ajna_cloud.handlers import scope_relay as relay_module
+from ajna_cloud.handlers.scope_relay import THIS_APP, make_scope_relay_routes
 
 from src.app import router
 from src.capabilities import registry
-from tests.conftest import ITEM_PAYLOAD, ROLES, FakeIbexDB, ctx, event
+from tests.conftest import ITEM_PAYLOAD, ROLES, TEMPLATE_TEST_APP, FakeIbexDB, ctx, event
 
 REPO = Path(__file__).resolve().parent.parent
 SRC = REPO / "src"
@@ -139,14 +145,25 @@ class _WriteSpy(FakeIbexDB):
         return object.__getattribute__(self, name)
 
 
+#: The SDK's app-mode scope relay (ajna-cloud 7.1.0, #877): the members and roles routes of this
+#: app's own scope, mounted by create_lambda_app. The COCKPIT decides who may call them (this app
+#: holds no member or role records), so the viewer check for them is the relay's: refused closed
+#: with no cockpit, and the cockpit's refusal passed on unchanged.
+RELAY = frozenset(make_scope_relay_routes(THIS_APP))
+
+
 def _write_routes():
-    """Every gated route that changes or exports data (not public, not a read, not the person's
-    own /v1/auth or /v1/me)."""
+    """Every gated route of THIS app that changes or exports data (not public, not a read, not
+    the person's own /v1/auth or /v1/me, not the SDK's relay)."""
     return sorted(
         (method, path) for method, path in router.route_table
         if method != "GET" and not router.is_public(method, path)
         and not path.startswith(("/v1/auth/", "/v1/me"))
-        and (method, path) not in READ_POSTS | GONE)
+        and (method, path) not in READ_POSTS | GONE | RELAY)
+
+
+def _relay_writes():
+    return sorted((m, p) for m, p in router.route_table if m != "GET" and (m, p) in RELAY)
 
 
 def test_the_test_env_names_the_app_as_a_deployed_app_does():
@@ -171,6 +188,64 @@ def test_a_viewer_cannot_write(route):
     resp = _route(method, path, "viewer", body={"x": 1}, db=db)
     assert resp["statusCode"] == 403, (route, resp)
     assert db.writes == []
+
+
+def test_the_relay_scan_is_not_vacuous():
+    # create_lambda_app mounts the relay (7.1.0); if a release stops mounting it, say so.
+    assert ("PUT", "/v1/scopes/{scope}/members/{sub}/role") in _relay_writes()
+    assert not set(_write_routes()) & RELAY
+
+
+_SCOPE = f"app:acme:{app_namespace(TEMPLATE_TEST_APP)}"   # the scope id names the namespace
+
+
+def _relay_route(method, path, db):
+    params = {"scope": _SCOPE, "sub": "sub-1", "name": "viewer", "invite_id": "i-1"}
+    ev = event(method=method, body={"x": 1}, path_params=params, query_params={"env": "dev"})
+    ev.update({"resource": path, "path": path})
+    ev[ID_KEY] = "id-tok"
+    return router.route(ev, ctx(db, "viewer"))
+
+
+@pytest.mark.parametrize("route", _relay_writes(), ids=" ".join)
+def test_a_viewer_write_on_a_relay_route_is_refused_closed_without_a_cockpit(route, monkeypatch):
+    monkeypatch.delenv("COCKPIT_API_URL", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    db = _WriteSpy()
+    resp = _relay_route(*route, db)
+    assert resp["statusCode"] == 503, (route, resp)
+    assert json.loads(resp["body"])["code"] == "scope_relay_unavailable"
+    assert db.writes == []
+
+
+class _Cockpit:
+    """The cockpit, answering a refusal (what it says to a viewer, or with members_hosting off)."""
+
+    def __init__(self, code):
+        self.code, self.calls = code, []
+
+    def request(self, method, url, **kw):
+        self.calls.append((method, url))
+        return SimpleNamespace(status_code=403, content=json.dumps(
+            {"code": self.code, "error": "Refused."}).encode(),
+            headers={"Content-Type": "application/json"})
+
+
+@pytest.mark.parametrize("code", ["relay_not_enabled", "forbidden"])
+@pytest.mark.parametrize("route", _relay_writes(), ids=" ".join)
+def test_a_cockpit_refusal_on_a_relay_route_is_passed_on_unchanged(route, code, monkeypatch):
+    cockpit = _Cockpit(code)
+    monkeypatch.setenv("COCKPIT_API_URL", "https://cockpit.example.test")
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    monkeypatch.setenv("APP_NAME", TEMPLATE_TEST_APP)
+    monkeypatch.setenv("AJNA_WORKLOAD_PROOF", "aws_sts")
+    monkeypatch.setattr(relay_module, "_http", lambda: cockpit)
+    monkeypatch.setattr(cockpit_credential, "fresh_workload_identity_token", lambda: "proof")
+    db = _WriteSpy()
+    resp = _relay_route(*route, db)
+    assert resp["statusCode"] == 403, (route, resp)
+    assert json.loads(resp["body"])["code"] == code
+    assert len(cockpit.calls) == 1 and db.writes == []
 
 
 @pytest.mark.parametrize("method,path,params", [
