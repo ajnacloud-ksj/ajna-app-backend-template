@@ -1291,3 +1291,11 @@ def test_the_retired_waiting_state_is_nowhere_and_is_not_a_known_state(tmp_path,
     out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }",
                                        "dev_session_pair"]))
     assert out.returncode != 0 and "DEV_ANSWER_MALFORMED" in out.stdout + out.stderr
+
+
+@pytest.mark.parametrize("name", ["dev.sh", "dev_session.sh", "dev_session_lib.sh"])
+def test_every_shell_file_of_the_start_parses(name):
+    """A file that does not parse fails EVERY command of dev.sh, not one branch of it (2026-12-11:
+    one missing quote in the help text, and no test ran dev.sh itself)."""
+    got = subprocess.run([BASH, "-n", str(ROOT / name)], capture_output=True, text=True, check=False)
+    assert got.returncode == 0, got.stderr[:300]
