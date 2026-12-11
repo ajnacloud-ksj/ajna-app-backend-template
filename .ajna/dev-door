@@ -1,0 +1,3 @@
+# The developer door of this app: https://<developer organisation>.<app>.<zone>, on one line.
+# ./dev.sh start --developer uses it. Until the app sets it, the word below is refused by name.
+not-set

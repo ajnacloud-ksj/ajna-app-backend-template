@@ -31,6 +31,10 @@ case "${AJNA_KIT_CA:-}" in
 esac
 # <<< kit CA <<<
 
+# Developer mode (dev.sh dev_session.sh): the developer has no platform checkout, so nothing is
+# mounted at /ajna-cloud-sdk and /ajna-cloud-bricks. The app runs the libraries of its image, and
+# only src reloads. Every other mode installs the mounted checkouts, as below.
+if [ "${AJNA_DEVELOPER_MODE:-}" != "on" ]; then
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AJNA_CLOUD="${AJNA_SDK_VERSION:-0.0.0+local}" \
   pip install --quiet --no-deps --no-build-isolation -e /ajna-cloud-sdk
 # Watch the SDK and EVERY brick package it carries itself (bricks/<name>/ajna_brick_*:
@@ -65,6 +69,14 @@ for module, mount in ((ajna_cloud, "/ajna-cloud-sdk/"),
     if not where.startswith(mount):
         sys.exit(f"{module.__name__} is not the mounted checkout: {where}")
 PY
+fi
+
+# Developer mode: wait for the first session file that dev.sh streams into the tmpfs on docker
+# exec stdin, BEFORE the app or any command starts.
+if [ "${AJNA_DEVELOPER_MODE:-}" = "on" ]; then
+  . /var/task/local_dev_session.sh
+  dev_session_wait || exit 1
+fi
 
 # Remote-platform mode (dev.sh dev_platform.sh): wait for the kit key and runtime env that dev.sh
 # streams into the tmpfs on docker exec stdin, and load them BEFORE the app or any command starts.
