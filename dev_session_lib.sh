@@ -47,9 +47,6 @@ DEV_SESSION_F_EXPIRES_AT="expires_at"
 DEV_SESSION_F_SESSION_EXP="session_exp"
 DEV_SESSION_F_API_URL="data_api_url"
 DEV_SESSION_F_CELL="cell_id"
-# The ready answer can name the developer's machines: a list of {label, fp_tail, added_at}.
-DEV_SESSION_F_MACHINES="machines"
-DEV_SESSION_F_FP_TAIL="fp_tail"
 DEV_SESSION_F_CODE="code"                  # a refusal's body is {"code": ..., "error": ...}
 DEV_SESSION_STATE_STARTED="started"
 DEV_SESSION_STATE_PENDING="machine_pending"
@@ -64,6 +61,10 @@ DEV_SESSION_CODE_MACHINE_LIMIT="machine_limit"
 DEV_SESSION_CODE_DOOR="dev_door_refused"
 DEV_SESSION_CODE_ORG_NOT_READY="dev_org_not_ready"
 DEV_SESSION_CODE_ENV="env_mismatch"
+DEV_SESSION_CODE_SIGNIN_OLD="signin_too_old"
+DEV_SESSION_CODE_NO_MAIL="dev_notice_unavailable"
+# A bad signature and, on token and revoke, a key that the cockpit does not know.
+DEV_SESSION_CODE_KEY_UNKNOWN="dev_signature_invalid"
 # A pairing that ended: the wrong number too many times, or its time is over.
 DEV_SESSION_CODES_PAIRING_ENDED="match_wrong pairing_unknown"
 # The platform cannot serve developers: only an operator can act.
@@ -74,9 +75,9 @@ DEV_SESSION_F_RETRY_AFTER="retry_after"
 # revoke answers {} or {"revoked": true|false}; false = the cockpit ended nothing.
 DEV_SESSION_F_REVOKED="revoked"
 # Final refusals: the stored blob is of no more use, and the refresher stops.
-DEV_SESSION_CODES_FINAL="$DEV_SESSION_CODE_REPLAYED $DEV_SESSION_CODE_EXPIRED $DEV_SESSION_CODE_NOT_APPROVED grant_invalid $DEV_SESSION_CODE_NOT_DEVELOPER dev_blob_invalid machine_removed"
+DEV_SESSION_CODES_FINAL="$DEV_SESSION_CODE_REPLAYED $DEV_SESSION_CODE_EXPIRED $DEV_SESSION_CODE_NOT_APPROVED grant_invalid $DEV_SESSION_CODE_NOT_DEVELOPER dev_blob_invalid machine_removed $DEV_SESSION_CODE_KEY_UNKNOWN"
 # Final refusals after which `start` pairs again at once (a new sign-in gives a new session).
-DEV_SESSION_CODES_PAIR_AGAIN="$DEV_SESSION_CODE_REPLAYED $DEV_SESSION_CODE_EXPIRED grant_invalid dev_blob_invalid"
+DEV_SESSION_CODES_PAIR_AGAIN="$DEV_SESSION_CODE_REPLAYED $DEV_SESSION_CODE_EXPIRED grant_invalid dev_blob_invalid $DEV_SESSION_CODE_KEY_UNKNOWN"
 # The container side (the SDK's developer mode: ajna-cloud-sdk docs/DEVELOPER_MODE.md): the tmpfs,
 # the session file, the one-use entry secret of the local page and its entry path.
 DEV_SESSION_DROP="/run/ajna-kit"
@@ -85,7 +86,7 @@ DEV_SESSION_ENTER_NAME="dev-entry"
 DEV_SESSION_ENTER_PATH="/api/v1/dev/local/enter"
 # Fields that must stay outside the container: the SDK refuses a session file that has one. The
 # blob is cut out of the answer; an answer with one of the others is refused as a whole.
-DEV_SESSION_F_NEVER_IN_CONTAINER="grant id_token refresh_token"
+DEV_SESSION_F_NEVER_IN_CONTAINER="grant id_token refresh_token machines"
 # <<< the relay contract <<<
 
 # Timing (seconds). The refresh is below the token's life of 300 s; a retry after a lost answer is
@@ -94,7 +95,7 @@ DEV_SESSION_REFRESH_S=240
 DEV_SESSION_RETRY_S=5
 DEV_SESSION_GIVE_UP_S=300
 DEV_SESSION_POLL_S=3
-DEV_SESSION_PAIR_WAIT_S=600
+DEV_SESSION_PAIR_WAIT_S=180
 DEV_SESSION_HTTP_TIMEOUT_S=20
 DEV_SESSION_HTTP_MAX_BYTES=65536
 # Each call is https only, redirects too. (The tests name their local stand-in here.)
@@ -115,7 +116,7 @@ DEV_SESSION_PROJECT_INFIX="-dev-"
 # .env names (as patterns) that are an app identity, an edge secret, a cloud runtime marker or a
 # sign-in setting: never on a developer machine. The SDK's developer mode refuses to start with
 # one of them (ajna-cloud-sdk docs/DEVELOPER_MODE.md); dev.sh refuses first, by name.
-DEV_SESSION_ENV_REFUSED="COCKPIT_APP_CREDENTIAL AJNA_ORIGIN_VERIFY_SECRET AJNA_KIT_RUNTIME_KEY_PEM AJNA_KIT_KEY_FILE AJNA_WORKLOAD_PROOF AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN AWS_LAMBDA_FUNCTION_NAME CONTAINER_APP_NAME WEBSITE_INSTANCE_ID FUNCTIONS_WORKER_RUNTIME AJNA_LOGIN_ADAPTER COCKPIT_SSO_[A-Z0-9_]* AWS_EXECUTION_ENV ECS_CONTAINER_METADATA_URI ECS_CONTAINER_METADATA_URI_V4 AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN K_SERVICE KUBERNETES_SERVICE_HOST AJNA_RUNTIME_ADAPTER"
+DEV_SESSION_ENV_REFUSED="COCKPIT_APP_CREDENTIAL AJNA_ORIGIN_VERIFY_SECRET AJNA_KIT_RUNTIME_KEY_PEM AJNA_KIT_KEY_FILE AJNA_WORKLOAD_PROOF AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN AWS_LAMBDA_FUNCTION_NAME CONTAINER_APP_NAME WEBSITE_INSTANCE_ID FUNCTIONS_WORKER_RUNTIME AJNA_LOGIN_ADAPTER COCKPIT_SSO_[A-Z0-9_]* AWS_EXECUTION_ENV ECS_CONTAINER_METADATA_URI ECS_CONTAINER_METADATA_URI_V4 AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN K_SERVICE KUBERNETES_SERVICE_HOST AJNA_RUNTIME_ADAPTER AUTH_MODE"
 
 DEV_SESSION_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ajna/dev-session"
 DEV_SESSION_KEY_FILE="$DEV_SESSION_DIR/machine.pem"
@@ -295,6 +296,12 @@ _dev_refusal_line() {
       echo "Developer session ($code): developer access is not enabled for the organisation $DEV_SESSION_ORG; ask the operator. $again after that." ;;
     "$DEV_SESSION_CODE_ENV")
       echo "Developer session ($code): the app at $DEV_SESSION_DOOR is not the dev environment. The developer mode works with a dev door only." ;;
+    "$DEV_SESSION_CODE_SIGNIN_OLD")
+      echo "Developer session ($code): your sign-in in the browser is too old. Sign in again in the browser. $again." ;;
+    "$DEV_SESSION_CODE_NO_MAIL")
+      echo "Developer session ($code): developer access is not ready: the operator must set up mail. $again after that." ;;
+    "$DEV_SESSION_CODE_KEY_UNKNOWN")
+      echo "Developer session ($code): this machine is not registered or its key changed. $again to pair." ;;
     "$DEV_SESSION_CODE_CLOCK")
       echo "Developer session ($code): this machine's clock differs from the server's by more than 30 s. Set the clock. $again." ;;
     *)
@@ -469,23 +476,6 @@ _dev_label() {
   printf '%s\n' "${label:0:$DEV_SESSION_LABEL_MAX}"
 }
 
-# One line that names the developer's machines, when the answer has that list. Each name and
-# fingerprint tail is shown only in its own character set; a list that cannot be read says nothing.
-_dev_machines_line() {
-  local list item label tail names="" n=0 nl=$'\n'
-  list="$(printf '%s' "$1" | sed -n -E 's/.*"'"$DEV_SESSION_F_MACHINES"'"[[:space:]]*:[[:space:]]*\[([^]]*)\].*/\1/p')"
-  [ -n "$list" ] || return 0
-  while IFS= read -r item; do
-    [[ "$item" == *"{"* ]] || continue
-    label="$(printf '%s' "$item" | _dev_json_str "$DEV_SESSION_F_LABEL")"
-    tail="$(printf '%s' "$item" | _dev_json_str "$DEV_SESSION_F_FP_TAIL")"
-    [[ "$label" =~ ^[A-Za-z0-9._/-]{1,64}$ ]] && [[ "$tail" =~ ^[0-9a-f]{4,16}$ ]] || return 0
-    names="${names:+$names, }$label (...$tail)"
-    n=$((n + 1))
-  done <<< "${list//\}/$nl}"
-  [ "$n" -eq 0 ] || info "Developer session: $n machines registered: $names"
-}
-
 # Start a pairing, show the match number, open the door's consent page, then ask for the result
 # with signed requests until the relay gives the first token answer.
 dev_session_pair() {
@@ -517,6 +507,7 @@ dev_session_pair() {
   echo "      ==========================="
   echo ""
   info "Type this number in the browser page that opens. Never type a number someone sent you."
+  info "You have $((DEV_SESSION_PAIR_WAIT_S / 60)) minutes."
   _dev_open "$consent" || info "Open the page above in your browser."
   deadline=$(( $(date +%s) + DEV_SESSION_PAIR_WAIT_S ))
   body="{\"$DEV_SESSION_F_PAIRING\":\"$pairing\"}"
@@ -528,7 +519,6 @@ dev_session_pair() {
       elif [ -n "$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_BLOB")" ]; then
         _dev_take_answer "$DEV_HTTP_BODY" || return 1
         info "Developer session: this machine is signed in (key ...${DEV_SESSION_FP: -8})"
-        _dev_machines_line "$DEV_HTTP_BODY"
         return 0
       else
         state="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_STATE")"

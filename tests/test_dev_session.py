@@ -678,7 +678,8 @@ def test_every_endpoint_header_and_field_name_is_defined_once_at_the_top():
                     "public_key_pem", "consent_url", "session_exp", "data_api_url", "cell_id", '"blob"',
                     "grant_replayed", "session_expired", "machine_not_approved", "not_a_developer",
                     "dev_relay_unavailable", "machine_limit", "expires_at", '"scope"', "retry_after", "revoked",
-                    "dev_org_not_ready", "dev_rate_limited", "match_wrong", "pairing_unknown", '"machines"', "fp_tail"):
+                    "dev_org_not_ready", "dev_rate_limited", "match_wrong", "pairing_unknown", "signin_too_old",
+                    "dev_notice_unavailable", "dev_signature_invalid"):
         assert literal in head and literal not in rest, literal
 
 
@@ -1201,18 +1202,44 @@ def test_a_local_host_file_that_is_not_this_modes_is_not_used(tmp_path, stored):
     assert "USED" not in out.stdout
 
 
-def test_the_machines_of_the_developer_are_named_at_the_start(tmp_path, relay):
-    machines = [{"label": "mac-1/Darwin", "fp_tail": "0a1b2c3d", "added_at": 1765400000},
-                {"label": "box/Linux", "fp_tail": "ffee0011", "added_at": 1765400100}]
-    r = relay(_pair_plan(_answer(_blob(), machines=machines), "p" * 32, states=()))
-    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }", "dev_session_pair"]))
-    assert out.returncode == 0, out.stderr
-    assert "2 machines registered: mac-1/Darwin (...0a1b2c3d), box/Linux (...ffee0011)" in out.stdout
+def test_a_machine_list_in_an_answer_is_refused_whole(tmp_path, relay):
+    """The contract has no machines key in an answer, and the SDK refuses a session file with
+    one: such an answer is not used at all."""
+    r = relay({f"{RELAY}/token": [[200, _answer(_blob(), machines=[{"label": "x", "fp_tail": "0a1b2c3d"}])]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'",
+                                       'dev_session_token || echo "RC=$?"']))
+    assert "RC=" in out.stdout and "DEV_ANSWER_MALFORMED" in out.stderr and "machines" in out.stderr
+    assert "machines registered" not in session_text()
 
 
-@pytest.mark.parametrize("machines", [None, [], [{"label": "a b\"; rm", "fp_tail": "zz"}]])
-def test_no_or_unusable_machine_list_says_nothing(tmp_path, relay, machines):
-    extra = {} if machines is None else {"machines": machines}
-    r = relay(_pair_plan(_answer(_blob(), **extra), "p" * 32, states=()))
-    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }", "dev_session_pair"]))
-    assert out.returncode == 0 and "machines registered" not in out.stdout, out.stderr
+def test_a_pairing_waits_three_minutes_and_says_so(tmp_path, relay):
+    r = relay(_pair_plan(_answer(_blob()), "p" * 32, states=()))
+    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }",
+                                       'echo "WAIT=$DEV_SESSION_PAIR_WAIT_S"', "dev_session_pair"]))
+    assert "WAIT=180" in out.stdout and "You have 3 minutes." in out.stdout, out.stderr
+
+
+@pytest.mark.parametrize("code,words", [
+    ("signin_too_old", "Sign in again in the browser"),
+    ("dev_notice_unavailable", "developer access is not ready: the operator must set up mail"),
+    ("dev_signature_invalid", "this machine is not registered or its key changed")])
+def test_the_review_refusals_have_their_own_lines(tmp_path, code, words):
+    out = harness(tmp_path, f'dev_session_door "{DOOR}"; DEV_HTTP_STATUS=401; _dev_refusal_line {code}')
+    (line,) = out.stdout.splitlines()
+    assert code in line and words in line and f"./dev.sh start --developer={DOOR} again" in line
+
+
+def test_a_key_the_cockpit_does_not_know_ends_the_stored_session_and_the_next_start_pairs(tmp_path, relay):
+    r = relay({**_pair_plan(_answer(_blob()), "p" * 32, states=()),
+               f"{RELAY}/token": [[401, {"code": "dev_signature_invalid", "error": "x"}]]})
+    body = [use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }", f"_dev_blob_write '{_blob()}'", _LIVE_LOOP,
+            'dev_session_obtain && echo OBTAINED; kill "$loop"']
+    out = harness(tmp_path, "\n".join(body))
+    assert "OBTAINED" in out.stdout and r.requests(f"{RELAY}/pair/start"), out.stderr
+
+
+def test_auth_mode_is_a_refused_env_name(tmp_path):
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "repo" / ".env").write_text("APP_NAME=acme\nAUTH_MODE=cognito\n")
+    out = harness(tmp_path, "dev_session_env_check && echo OK")
+    assert "OK" not in out.stdout and "DEV_ENV_HAS_APP_IDENTITY" in out.stderr and "AUTH_MODE" in out.stderr
