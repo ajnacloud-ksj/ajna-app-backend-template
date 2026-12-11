@@ -1212,11 +1212,11 @@ def test_a_machine_list_in_an_answer_is_refused_whole(tmp_path, relay):
     assert "machines registered" not in session_text()
 
 
-def test_a_pairing_waits_three_minutes_and_says_so(tmp_path, relay):
+def test_a_pairing_waits_five_minutes_and_says_so(tmp_path, relay):
     r = relay(_pair_plan(_answer(_blob()), "p" * 32, states=()))
     out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }",
                                        'echo "WAIT=$DEV_SESSION_PAIR_WAIT_S"', "dev_session_pair"]))
-    assert "WAIT=180" in out.stdout and "You have 3 minutes." in out.stdout, out.stderr
+    assert "WAIT=300" in out.stdout and "You have 5 minutes." in out.stdout, out.stderr
 
 
 @pytest.mark.parametrize("code,words", [
