@@ -61,7 +61,6 @@ DEV_SESSION_CODE_MACHINE_LIMIT="machine_limit"
 DEV_SESSION_CODE_DOOR="dev_door_refused"
 DEV_SESSION_CODE_ORG_NOT_READY="dev_org_not_ready"
 DEV_SESSION_CODE_ENV="env_mismatch"
-DEV_SESSION_CODE_SIGNIN_OLD="signin_too_old"
 DEV_SESSION_CODE_NO_MAIL="dev_notice_unavailable"
 # A bad signature and, on token and revoke, a key that the cockpit does not know.
 DEV_SESSION_CODE_KEY_UNKNOWN="dev_signature_invalid"
@@ -296,8 +295,6 @@ _dev_refusal_line() {
       echo "Developer session ($code): developer access is not enabled for the organisation $DEV_SESSION_ORG; ask the operator. $again after that." ;;
     "$DEV_SESSION_CODE_ENV")
       echo "Developer session ($code): the app at $DEV_SESSION_DOOR is not the dev environment. The developer mode works with a dev door only." ;;
-    "$DEV_SESSION_CODE_SIGNIN_OLD")
-      echo "Developer session ($code): your sign-in in the browser is too old. Sign in again in the browser. $again." ;;
     "$DEV_SESSION_CODE_NO_MAIL")
       echo "Developer session ($code): developer access is not ready: the operator must set up mail. $again after that." ;;
     "$DEV_SESSION_CODE_KEY_UNKNOWN")

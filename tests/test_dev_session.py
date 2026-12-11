@@ -678,8 +678,7 @@ def test_every_endpoint_header_and_field_name_is_defined_once_at_the_top():
                     "public_key_pem", "consent_url", "session_exp", "data_api_url", "cell_id", '"blob"',
                     "grant_replayed", "session_expired", "machine_not_approved", "not_a_developer",
                     "dev_relay_unavailable", "machine_limit", "expires_at", '"scope"', "retry_after", "revoked",
-                    "dev_org_not_ready", "dev_rate_limited", "match_wrong", "pairing_unknown", "signin_too_old",
-                    "dev_notice_unavailable", "dev_signature_invalid"):
+                    "dev_org_not_ready", "dev_rate_limited", "match_wrong", "pairing_unknown", "dev_notice_unavailable", "dev_signature_invalid"):
         assert literal in head and literal not in rest, literal
 
 
@@ -1220,7 +1219,6 @@ def test_a_pairing_waits_five_minutes_and_says_so(tmp_path, relay):
 
 
 @pytest.mark.parametrize("code,words", [
-    ("signin_too_old", "Sign in again in the browser"),
     ("dev_notice_unavailable", "developer access is not ready: the operator must set up mail"),
     ("dev_signature_invalid", "this machine is not registered or its key changed")])
 def test_the_review_refusals_have_their_own_lines(tmp_path, code, words):
@@ -1278,3 +1276,8 @@ def test_a_port_with_a_leading_zero_is_refused(tmp_path, port):
 def test_an_app_name_that_cannot_be_a_host_label_is_refused(tmp_path, name):
     out = harness(tmp_path, "kit_app() { echo " + name + '; }; dev_session_door "https://devs.' + name.lower() + '.example.test" && echo OK')
     assert "OK" not in out.stdout
+
+
+def test_a_code_the_cockpit_removed_has_no_line_of_its_own(tmp_path):
+    """signin_too_old is not in the final contract: no constant and no text for it."""
+    assert "signin_too_old" not in session_text()
