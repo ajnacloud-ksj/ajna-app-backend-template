@@ -215,6 +215,22 @@ dev_session_ports() {
   fi
 }
 
+# The image the backend builds on. Not set: the compose file's own (the released base image). Set:
+# that ONE image, named aloud at the start. It is for a proof of an SDK that has no release yet
+# (a base image built from an SDK commit: the app still runs the libraries BAKED in its image).
+dev_session_base_image() {
+  local ref="${AJNA_DEV_BASE_IMAGE:-}"
+  local re='^[a-z0-9][a-z0-9._-]*(:[0-9]{1,5})?(/[a-z0-9][a-z0-9._-]*)*(:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127})?(@sha256:[0-9a-f]{64})?$'
+  DEV_SESSION_BASE_IMAGE=""
+  [ -n "$ref" ] || return 0
+  if [ "${#ref}" -gt 255 ] || ! [[ "$ref" =~ $re ]]; then
+    error "DEV_BASE_IMAGE_REFUSED: AJNA_DEV_BASE_IMAGE is not an image reference (name[:tag][@sha256:digest])"
+    return 1
+  fi
+  DEV_SESSION_BASE_IMAGE="$ref"
+  warn "DEV_BASE_IMAGE: the backend builds on $ref (AJNA_DEV_BASE_IMAGE), not on the compose file's base image"
+}
+
 # ── The machine key ────────────────────────────────────────────────────────────────────────────
 # The first 10 characters of `ls -ld` (type and permissions) equal $2. The same on macOS and Linux.
 _dev_perms_are() {
@@ -530,6 +546,7 @@ dev_session_obtain() {
 dev_session_write_overlay() {
   local hosts
   dev_session_ports || return 1
+  dev_session_base_image || return 1
   # The UI's proxy calls backend:<port>; the container's health check calls localhost:<port>.
   hosts="backend:$DEV_SESSION_CONTAINER_PORT,localhost:$DEV_SESSION_CONTAINER_PORT"
   mkdir -p "$SCRIPT_DIR/.local"
@@ -541,6 +558,11 @@ dev_session_write_overlay() {
       echo "# the container on docker exec stdin (dev_session.sh dev_session_deliver)."
       echo "services:"
       echo "  backend:"
+      if [ -n "$DEV_SESSION_BASE_IMAGE" ]; then
+        echo "    build:"
+        echo "      args:"
+        echo "        BASE_IMAGE: \"$DEV_SESSION_BASE_IMAGE\""
+      fi
       echo "    environment:"
       echo "      AJNA_DEVELOPER_MODE: \"on\""
       echo "      AJNA_DEV_SESSION_FILE: $DEV_SESSION_DROP/$DEV_SESSION_FILE_NAME"

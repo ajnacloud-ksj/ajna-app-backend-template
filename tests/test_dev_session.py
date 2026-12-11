@@ -732,3 +732,35 @@ def test_a_machine_with_no_browser_opener_gets_the_entry_address_printed_once(tm
         _DOCKER_STUB.format(d=tmp_path), "_dev_open() { return 1; }", "_dev_enter"]))
     secret = (tmp_path / "stdin.0").read_text().strip()
     assert (out.stdout + out.stderr).count(secret) == 1 and "works one time" in out.stdout
+
+
+# ── the base image the backend builds on: the compose file's, or ONE named other ───────────────
+
+def _overlay_with(tmp_path, relay, env=None):
+    blob = _blob()
+    r = relay({f"{RELAY}/token": [[200, _answer(blob)]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{blob}'", "dev_session_token",
+                                       "dev_session_write_overlay"]), env=env or {})
+    return out, tmp_path / "repo" / ".local" / "dev-session.compose.yml"
+
+
+def test_the_overlay_names_no_base_image_by_default(tmp_path, relay):
+    out, overlay = _overlay_with(tmp_path, relay)
+    assert out.returncode == 0, out.stderr
+    assert "build:" not in overlay.read_text() and "BASE_IMAGE" not in overlay.read_text()
+    assert "DEV_BASE_IMAGE" not in out.stdout + out.stderr
+
+
+def test_a_named_base_image_is_the_build_argument_and_is_said_aloud(tmp_path, relay):
+    image = "ajna-lambda-base:devsession-0123abcd4567"
+    out, overlay = _overlay_with(tmp_path, relay, env={"AJNA_DEV_BASE_IMAGE": image})
+    assert out.returncode == 0, out.stderr
+    assert f'    build:\n      args:\n        BASE_IMAGE: "{image}"\n' in overlay.read_text()
+    assert "DEV_BASE_IMAGE" in out.stderr and image in out.stderr
+
+
+@pytest.mark.parametrize("image", ["two words", 'a"b', "a$b", "a\nb", "-leading", "a:b:c:d e", "x" * 300, "UPPER/case"])
+def test_a_base_image_that_is_not_an_image_reference_is_refused(tmp_path, relay, image):
+    out, overlay = _overlay_with(tmp_path, relay, env={"AJNA_DEV_BASE_IMAGE": image})
+    assert out.returncode != 0 and "DEV_BASE_IMAGE_REFUSED" in out.stderr
+    assert not overlay.exists()
