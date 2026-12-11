@@ -26,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from tests.dev_session_support import (BASH, DOOR, DOOR_HOST, OPENSSL, RELAY, ROOT, SESSION_SH, Relay, canonical,
+from tests.dev_session_support import (ALPINE_IMAGE, BASH, DOOR, DOOR_HOST, OPENSSL, RELAY, ROOT, SESSION_SH, Relay, canonical,
                                        fingerprint, harness, key_file, public_pem, use_stub, verifies)
 
 pytestmark = [pytest.mark.no_sdk,
@@ -244,7 +244,9 @@ def test_pairing_shows_the_match_number_opens_the_consent_page_and_polls_with_si
 
 @pytest.mark.parametrize("consent", ["https://evil.example.test/api/v1/dev/relay/pair/consent?p=x",
                                      f"http://{DOOR_HOST}{RELAY}/pair/consent?p=x",
-                                     f"{DOOR}{RELAY}/pair/consent?p=x y", f"{DOOR}/other?p=x"])
+                                     f"{DOOR}{RELAY}/pair/consent?p=x y", f"{DOOR}/other?p=x",
+                                     f"{DOOR}{RELAY}/pair/consent?q=x", f"{DOOR}{RELAY}/pair/consent?p=",
+                                     f"{DOOR}{RELAY}/pair/consent?p=x&next=https://evil.example.test"])
 def test_a_consent_url_that_is_not_the_doors_consent_page_is_never_opened(tmp_path, relay, consent):
     r = relay(_pair_plan(_answer(_blob()), "p" * 32, consent=consent))
     out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", '_dev_open() { echo "OPENED $1"; }',
@@ -265,7 +267,8 @@ def test_pairing_ends_after_its_time_without_an_answer(tmp_path, relay):
 
 REFUSALS = [("grant_replayed", 401, "was used from another place"),
             ("session_expired", 401, "has ended"),
-            ("machine_not_approved", 403, "is not approved")]
+            ("machine_not_approved", 403, "is not approved"),
+            ("not_a_developer", 403, "is not a developer of acme")]
 
 
 @pytest.mark.parametrize("code,status,words", REFUSALS)
@@ -281,12 +284,52 @@ def test_a_named_refusal_gives_one_clear_line_and_removes_the_blob(tmp_path, rel
     assert blob not in out.stdout + out.stderr
 
 
-def test_start_pairs_again_when_the_stored_session_has_ended_but_stops_for_an_unapproved_machine(tmp_path, relay):
+_LIVE_LOOP = ('sleep 30 & loop=$!; mkdir -p "$DEV_SESSION_LOOP_LOCK"; '
+              'echo "$loop|$(_dev_proc_start "$loop")" > "$DEV_SESSION_LOOP_LOCK/pid"')
+
+
+def test_a_start_with_a_stored_session_and_no_live_refresher_ends_it_and_pairs(tmp_path, relay):
+    """A copied key folder (key and blob side by side) gives nothing without the developer's sign-in."""
+    old, new_blob = _blob(), _blob()
+    r = relay({**_pair_plan(_answer(new_blob), "p" * 32, states=()), f"{RELAY}/revoke": [[200, {}]],
+               f"{RELAY}/token": [[200, _answer(_blob())]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", '_dev_open() { echo OPENED; }',
+                                       f"_dev_blob_write '{old}'", "dev_session_obtain && echo OBTAINED"]))
+    assert "OBTAINED" in out.stdout and "OPENED" in out.stdout, out.stderr
+    assert not r.requests(f"{RELAY}/token"), "a stored session is never used without a live refresher"
+    (revoked,) = r.requests(f"{RELAY}/revoke")
+    assert json.loads(revoked["body"]) == {"blob": old}
+    paths = [q["path"] for q in r.requests()]
+    assert paths.index(f"{RELAY}/revoke") < paths.index(f"{RELAY}/pair/start")
+    assert (key_file(tmp_path).parent / "acme.devs.blob").read_text() == new_blob
+    assert old not in out.stdout + out.stderr
+
+
+def test_a_stored_session_is_discarded_and_paired_again_when_the_relay_does_not_confirm_its_end(tmp_path, relay):
+    r = relay({**_pair_plan(_answer(_blob()), "p" * 32, states=()),
+               f"{RELAY}/revoke": [[503, {"code": "dev_relay_unavailable", "error": "x"}]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }",
+                                       f"_dev_blob_write '{_blob()}'", "dev_session_obtain && echo OBTAINED"]))
+    assert "OBTAINED" in out.stdout and r.requests(f"{RELAY}/pair/start"), out.stderr
+
+
+def test_a_start_reuses_the_stored_session_only_while_this_hosts_refresher_holds_it(tmp_path, relay):
+    """A container made again, or a second checkout in a session: no new sign-in."""
+    old, new_blob = _blob(), _blob()
+    r = relay({f"{RELAY}/token": [[200, _answer(new_blob)]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{old}'", _LIVE_LOOP,
+                                       'dev_session_obtain && echo OBTAINED; kill "$loop"']))
+    assert "OBTAINED" in out.stdout, out.stderr
+    assert [q["path"] for q in r.requests()] == [f"{RELAY}/token"]
+    assert (key_file(tmp_path).parent / "acme.devs.blob").read_text() == new_blob
+
+
+def test_start_pairs_again_when_the_held_session_has_ended_but_stops_for_an_unapproved_machine(tmp_path, relay):
     new_blob = _blob()
     plan = _pair_plan(_answer(new_blob), "p" * 32, states=())
     r = relay({**plan, f"{RELAY}/token": [[401, {"code": "session_expired", "error": "x"}]]})
-    body = [use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }", f"_dev_blob_write '{_blob()}'",
-            "dev_session_obtain && echo OBTAINED"]
+    body = [use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }", f"_dev_blob_write '{_blob()}'", _LIVE_LOOP,
+            'dev_session_obtain && echo OBTAINED; kill "$loop"']
     out = harness(tmp_path, "\n".join(body))
     assert "OBTAINED" in out.stdout, out.stderr
     assert (key_file(tmp_path).parent / "acme.devs.blob").read_text() == new_blob
@@ -301,7 +344,7 @@ def test_start_pairs_again_when_the_stored_session_has_ended_but_stops_for_an_un
 # ── 3. the refresher: stdin only, no blob in a container ───────────────────────────────────────
 
 _DOCKER_STUB = ('docker() {{ local n; n=$(ls "{d}"/stdin.* 2>/dev/null | wc -l | tr -d " "); echo "ARGS $*" >> "{d}/docker.log";'
-                ' case "$*" in "ps -q"*) echo cid1; echo cid2 ;; "exec -i "*) cat > "{d}/stdin.$n" ;; esac; }}')
+                ' case "$*" in "ps --filter"*) echo "cid1 acme-dev-0a0a0a0a"; echo "cid2 acme-dev-1b1b1b1b"; echo "cid3 acme"; echo "cid4 other-dev-0a0a0a0a" ;; "exec -i "*) cat > "{d}/stdin.$n" ;; esac; }}')
 
 
 def test_the_refresher_pushes_each_token_on_stdin_only_and_stops_with_one_line_on_a_refusal(tmp_path, relay):
@@ -321,7 +364,7 @@ def test_the_refresher_pushes_each_token_on_stdin_only_and_stops_with_one_line_o
     assert all(re.fullmatch(r"ARGS exec -i cid[12] sh -c umask 077 && cat > /run/ajna-kit/dev-session.json.part "
                             r"&& mv /run/ajna-kit/dev-session.json.part /run/ajna-kit/dev-session.json", c)
                for c in calls), calls
-    assert "label=ajna.dev-session=acme.devs" in log
+    assert f"label=ajna.dev-session=acme.devs.{fingerprint(key_file(tmp_path))[:16]} " in log
     pushed = [json.loads((tmp_path / f"stdin.{i}").read_text()) for i in range(4)]
     assert pushed == [{k: v for k, v in a.items() if k != "blob"} for a in answers for _ in (1, 2)]
     for secret in blobs + [a["token"] for a in answers]:
@@ -353,11 +396,14 @@ def test_an_answer_whose_blob_cannot_be_taken_out_is_never_pushed(tmp_path, rela
                                          ("data_api_url", "https://ibexapi.evil.test"), ("data_api_url", "https://example.test"),
                                          ("data_api_url", "https://203.0.113.7"), ("data_api_url", "https://xexample.test"), ("data_api_url", 'https://x"\n  y: z'),
                                          ("cell_id", "a b"), ("tenant", "a b"), ("session_exp", "soon"),
+                                         ("tenant", "other"), ("scope", "app:other:acme"), ("scope", "app:devs:other"),
+                                         ("scope", "org:devs"), ("scope", "platform"), ("expires_at", "soon"),
                                          ("grant", "g"), ("id_token", "t"), ("refresh_token", "r")])
 def test_an_answer_with_a_bad_field_is_refused(tmp_path, relay, field, value):
     r = relay({f"{RELAY}/token": [[200, _answer(_blob(), **{field: value})]]})
     out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'", 'dev_session_token || echo "RC=$?"']))
-    assert "RC=3" in out.stdout and ("DEV_ANSWER_MALFORMED" in out.stderr or "DEV_DATA_URL_REFUSED" in out.stderr)
+    assert "RC=3" in out.stdout and re.search(
+        r"DEV_ANSWER_MALFORMED|DEV_DATA_URL_REFUSED|DEV_ANSWER_NOT_FOR_THIS_DOOR", out.stderr)
 
 
 def test_one_refresher_for_all_checkouts_and_a_dead_ones_lock_is_taken(tmp_path, relay):
@@ -404,7 +450,7 @@ def test_stop_keeps_the_shared_refresher_while_another_checkouts_backend_runs(tm
         use_stub(r.port), f"_dev_blob_write '{_blob()}'", 'mkdir -p "$SCRIPT_DIR/.local"',
         f'printf "%s\\n" "{DOOR}" > "$DEV_SESSION_ACTIVE_FILE"', "sleep 30 & loop=$!",
         'mkdir -p "$DEV_SESSION_LOOP_LOCK"; echo "$loop|$(_dev_proc_start "$loop")" > "$DEV_SESSION_LOOP_LOCK/pid"',
-        'dev_session_dc() { :; }', 'docker() { case "$*" in "ps -q"*) echo other-cid ;; esac; }',
+        'dev_session_dc() { :; }', 'docker() { case "$*" in "ps --filter"*) echo "other-cid acme-dev-12345678" ;; esac; }',
         "dev_session_stop", 'kill -0 "$loop" 2>/dev/null && echo ALIVE || echo GONE; kill "$loop"']))
     assert "ALIVE" in out.stdout and not r.requests(f"{RELAY}/revoke")
     assert (key_file(tmp_path).parent / "acme.devs.blob").exists()
@@ -424,10 +470,13 @@ def test_the_mode_refuses_every_bind_address_but_loopback(tmp_path, addr, ok):
 @pytest.mark.parametrize("door", ["http://devs.acme.example.test", "https://devs.acme.example.test/x",
                                   "https://DEVS.acme.example.test", "https://devs.acme.example.test:8443",
                                   "devs.acme.example.test", "https://localhost", "https://-x.example.test", "",
-                                  "https://devs.acme.test", "https://devs.acme"])
+                                  "https://devs.acme.test", "https://devs.acme",
+                                  "https://devs.other.example.test", "https://devs.acme.evil.test",
+                                  "https://devs.acme.xexample.test", "https://acme.example.test",
+                                  "https://devs.x.acme.example.test"])
 def test_a_door_that_is_not_a_plain_https_host_is_refused(tmp_path, door):
     out = harness(tmp_path, f"dev_session_door '{door}' && echo OK")
-    assert "OK" not in out.stdout and "DEV_DOOR_REFUSED" in out.stderr
+    assert "OK" not in out.stdout and re.search(r"DEV_DOOR_REFUSED|DEV_DOOR_ZONE_REFUSED", out.stderr)
 
 
 def test_the_door_gives_the_host_the_organisation_and_the_https_base(tmp_path):
@@ -498,7 +547,7 @@ def test_the_overlay_holds_the_developer_settings_and_no_secret(tmp_path, relay)
                  'IBEX_API_URL: "https://ibexapi.example.test"', 'IBEX_CELL_ID: "ibex:dev:ap-south-1"',
                  'AJNA_DEV_ALLOWED_HOSTS: "backend:8000,localhost:8000"', 'APP_NAME: "acme"',
                  'AJNA_DEV_ALLOWED_ORIGINS: "http://devs.acme.localhost:5173"',
-                 "- /run/ajna-kit:mode=0700", 'ajna.dev-session: "acme.devs"',
+                 "- /run/ajna-kit:mode=0700", f'ajna.dev-session: "acme.devs.{fingerprint(key_file(tmp_path))[:16]}"',
                  "- ./local_dev_session.sh:/var/task/local_dev_session.sh:ro", 'VITE_HMR_CLIENT_PORT: "5173"'):
         assert line in text, line
     for absent in ("COCKPIT_", "AJNA_KIT_DROP", "runtime.pem", "PRIVATE KEY", "ORIGIN_VERIFY", blob, answer["blob"],
@@ -547,12 +596,14 @@ needs_docker = pytest.mark.skipif(
 
 @needs_docker
 def test_live_docker_inspect_holds_neither_the_token_nor_the_blob(tmp_path, relay):
-    from tests.test_dev_platform import ALPINE_IMAGE
     blob, answer = _blob(), _answer(_blob())
     r = relay({f"{RELAY}/token": [[200, answer]]})
     name = f"ajna-dev-session-test-{secrets.token_hex(4)}"
+    harness(tmp_path, "dev_session_key")
+    fp16 = fingerprint(key_file(tmp_path))[:16]
     subprocess.run(["docker", "run", "-d", "--rm", "--name", name, "--tmpfs", "/run/ajna-kit:mode=0700",
-                    "--label", "ajna.dev-session=acme.devs", "--label", "com.docker.compose.service=backend",
+                    "--label", f"ajna.dev-session=acme.devs.{fp16}", "--label", "com.docker.compose.service=backend",
+                    "--label", "com.docker.compose.project=acme-dev-0a0a0a0a",
                     ALPINE_IMAGE, "sleep", "120"], check=True, capture_output=True)
     try:
         out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{blob}'", "dev_session_token",
@@ -625,7 +676,8 @@ def test_every_endpoint_header_and_field_name_is_defined_once_at_the_top():
     assert "# >>> the relay contract (spec 3.3, 3.4) >>>" in head
     for literal in ("/api/v1/dev/relay", "X-Ajna-Dev-", "AJNA-DEV-REQ-V1", "pair/start", "pair/status", "pairing_id",
                     "public_key_pem", "consent_url", "session_exp", "data_api_url", "cell_id", '"blob"',
-                    "grant_replayed", "session_expired", "machine_not_approved"):
+                    "grant_replayed", "session_expired", "machine_not_approved", "not_a_developer",
+                    "dev_relay_unavailable", "machine_limit", "expires_at", '"scope"'):
         assert literal in head and literal not in rest, literal
 
 
@@ -688,6 +740,15 @@ def test_the_developer_mode_refuses_a_shell_trace(tmp_path):
     assert "STARTED" not in out.stdout and "DEV_TRACE_REFUSED" in out.stderr and not key_file(tmp_path).exists()
 
 
+@pytest.mark.parametrize("command", ["dev_session_stop", "dev_session_status"])
+def test_stop_and_status_refuse_a_shell_trace_too(tmp_path, command):
+    out = harness(tmp_path, "\n".join(['mkdir -p "$SCRIPT_DIR/.local"',
+                                       f'printf "%s\\n" "{DOOR}" > "$DEV_SESSION_ACTIVE_FILE"',
+                                       'dev_session_dc() { echo "DC $*"; }', "docker() { :; }",
+                                       f"set -x; {command} && echo RAN"]))
+    assert "RAN" not in out.stdout and "DC " not in out.stdout and "DEV_TRACE_REFUSED" in out.stderr
+
+
 def test_the_refresher_log_is_owner_only(tmp_path, relay):
     r = relay({f"{RELAY}/token": [[401, {"code": "session_expired", "error": "x"}]]})
     harness(tmp_path, "\n".join([use_stub(r.port), "umask 022", f"_dev_blob_write '{_blob()}'", "DEV_SESSION_REFRESH_S=0",
@@ -711,27 +772,40 @@ def test_the_environment_the_backend_gets_holds_no_setting_that_stops_the_sdks_s
     assert "ENVIRONMENT: development" in backend
 
 
-def test_the_entry_secret_goes_to_the_backend_on_stdin_and_only_to_the_browser_opener(tmp_path):
-    out = harness(tmp_path, "\n".join([
-        f'dev_session_door "{DOOR}"', "dev_session_ports", 'dev_session_dc() { echo cid9; }',
-        _DOCKER_STUB.format(d=tmp_path), f'_dev_open() {{ echo "$1" > "{tmp_path}/opened"; }}', "_dev_enter"]))
+_ENTER = [f'dev_session_door "{DOOR}"', "dev_session_ports", 'dev_session_dc() { echo cid9; }']
+
+
+def test_the_entry_secret_is_in_no_argument_the_browser_opens_an_owner_only_page_that_goes_away(tmp_path):
+    seen = tmp_path / "seen"
+    seen.mkdir()
+    out = harness(tmp_path, "\n".join(_ENTER + [
+        _DOCKER_STUB.format(d=tmp_path), "DEV_SESSION_ENTER_PAGE_S=1",
+        f'_dev_open() {{ echo "$*" > "{seen}/args"; cat "$1" > "{seen}/page"; ls -ld "$1" > "{seen}/ls"; ls -ld "$(dirname "$1")" >> "{seen}/ls"; }}',
+        "_dev_enter", "wait", '[ -e "$(cat "' + str(seen) + '/args")" ] && echo STILL_THERE || echo REMOVED']))
     assert out.returncode == 0, out.stderr
     secret = (tmp_path / "stdin.0").read_text()
     assert re.fullmatch(r"[0-9a-f]{64}\n", secret)
-    assert (tmp_path / "opened").read_text().strip() == \
-        f"http://devs.acme.localhost:5173/api/v1/dev/local/enter?k={secret.strip()}"
+    args = (seen / "args").read_text().strip()
+    assert secret.strip() not in args and args.endswith(".html") and " " not in args
+    page = (seen / "page").read_text()
+    url = f"http://devs.acme.localhost:5173/api/v1/dev/local/enter?k={secret.strip()}"
+    assert f'<meta http-equiv="refresh" content="0;url={url}">' in page and 'content="no-referrer"' in page
+    file_line, dir_line = (seen / "ls").read_text().splitlines()
+    assert file_line.startswith("-rw-------") and dir_line.startswith("drwx------")
+    assert "REMOVED" in out.stdout and not Path(args).parent.exists()
     log = (tmp_path / "docker.log").read_text()
     assert "cat > /run/ajna-kit/dev-entry.part && mv /run/ajna-kit/dev-entry.part /run/ajna-kit/dev-entry" in log
     assert secret.strip() not in log + out.stdout + out.stderr
     assert "dev-cookie" not in SESSION_SH.read_text()
 
 
-def test_a_machine_with_no_browser_opener_gets_the_entry_address_printed_once(tmp_path):
-    out = harness(tmp_path, "\n".join([
-        f'dev_session_door "{DOOR}"', "dev_session_ports", 'dev_session_dc() { echo cid9; }',
-        _DOCKER_STUB.format(d=tmp_path), "_dev_open() { return 1; }", "_dev_enter"]))
+def test_a_machine_with_no_browser_opener_gets_the_entry_address_printed_once_and_no_page_stays(tmp_path):
+    out = harness(tmp_path, "\n".join(_ENTER + [
+        _DOCKER_STUB.format(d=tmp_path), f'export TMPDIR="{tmp_path}/t"; mkdir -p "$TMPDIR"',
+        "_dev_open() { return 1; }", "_dev_enter"]))
     secret = (tmp_path / "stdin.0").read_text().strip()
     assert (out.stdout + out.stderr).count(secret) == 1 and "works one time" in out.stdout
+    assert not list((tmp_path / "t").iterdir())
 
 
 # ── the base image the backend builds on: the compose file's, or ONE named other ───────────────
@@ -764,3 +838,169 @@ def test_a_base_image_that_is_not_an_image_reference_is_refused(tmp_path, relay,
     out, overlay = _overlay_with(tmp_path, relay, env={"AJNA_DEV_BASE_IMAGE": image})
     assert out.returncode != 0 and "DEV_BASE_IMAGE_REFUSED" in out.stderr
     assert not overlay.exists()
+
+
+# ── from the independent security review (H2, M3, M4, M8 and the low items) ────────────────────
+
+@pytest.mark.parametrize("name", ["My Mac Book", "höst näme", "a_b", "x" * 90, "semi;colon$(id)"])
+def test_the_machine_label_is_always_in_the_relays_character_set(tmp_path, relay, name):
+    r = relay(_pair_plan(_answer(_blob()), "p" * 32, states=()))
+    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }",
+                                       'hostname() { printf "%s\\n" "$FAKE_HOST"; }', "dev_session_pair"]),
+                  env={"FAKE_HOST": name})
+    assert out.returncode == 0, out.stderr
+    label = json.loads(r.requests(f"{RELAY}/pair/start")[0]["body"])["label"]
+    assert re.fullmatch(r"[A-Za-z0-9._/-]{1,64}", label), label
+    assert label.endswith("/" + os.uname().sysname) or len(label) == 64
+
+
+def _zones(tmp_path: Path, text: str | None) -> None:
+    f = tmp_path / "repo" / ".ajna" / "dev-door-zones"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    if text is None:
+        f.unlink(missing_ok=True)
+        f.parent.rmdir()
+        (tmp_path / "repo" / ".ajna-no-zones").touch()
+    else:
+        f.write_text(text)
+
+
+@pytest.mark.parametrize("zones", ["", "# example.test\n", "other.test\n", "test\n", "le.test\n", "*.test\n",
+                                   "EXAMPLE.TEST extra\n"])
+def test_a_door_outside_the_committed_zone_list_is_refused(tmp_path, zones):
+    (tmp_path / "repo").mkdir()
+    _zones(tmp_path, zones)
+    out = harness(tmp_path, f'dev_session_door "{DOOR}" && echo OK', env={"AJNA_DEV_DOOR_ZONES": "example.test"})
+    assert "OK" not in out.stdout and "DEV_DOOR_ZONE_REFUSED" in out.stderr
+
+
+def test_a_checkout_with_no_zone_list_refuses_every_door(tmp_path):
+    out = harness(tmp_path, f'rm -rf "$SCRIPT_DIR/.ajna"; dev_session_door "{DOOR}" && echo OK')
+    assert "OK" not in out.stdout and "DEV_DOOR_ZONE_REFUSED" in out.stderr and ".ajna/dev-door-zones" in out.stderr
+
+
+@pytest.mark.parametrize("door", [DOOR, "https://devs.acme.mini.example.test"])
+def test_a_door_in_a_listed_zone_or_below_it_is_taken(tmp_path, door):
+    out = harness(tmp_path, f'dev_session_door "{door}" && echo "OK $DEV_SESSION_ZONE"')
+    assert f"OK {door.split('.acme.', 1)[1]}" in out.stdout, out.stderr
+
+
+def test_the_template_ships_its_zone_list():
+    lines = [x for x in (ROOT / ".ajna" / "dev-door-zones").read_text().splitlines() if x and not x.startswith("#")]
+    assert lines == ["samagra.cloud"]
+
+
+def test_an_answer_without_expires_at_is_refused(tmp_path, relay):
+    answer = _answer(_blob())
+    del answer["expires_at"]
+    r = relay({f"{RELAY}/token": [[200, answer]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'", 'dev_session_token || echo "RC=$?"']))
+    assert "RC=3" in out.stdout and "DEV_ANSWER_MALFORMED" in out.stderr
+
+
+def test_the_scope_names_the_apps_namespace(tmp_path, relay):
+    """plant-manager is the namespace plant_manager (the data service's rule)."""
+    r = relay({f"{RELAY}/token": [[200, _answer(_blob(), scope="app:devs:plant_manager")]]})
+    out = harness(tmp_path, "\n".join([
+        "kit_app() { echo plant-manager; }", 'dev_session_door "https://devs.plant-manager.example.test"',
+        f'DEV_SESSION_BASE_URL="http://127.0.0.1:{r.port}"; DEV_SESSION_CURL_PROTO="=http"; dev_session_key',
+        f"_dev_blob_write '{_blob()}'", "dev_session_token && echo TAKEN"]))
+    assert "TAKEN" in out.stdout, out.stderr
+
+
+def test_each_call_is_https_only_and_reads_no_curl_config(tmp_path):
+    out = harness(tmp_path, "\n".join([f'dev_session_door "{DOOR}"', "dev_session_key",
+                                       'curl() { echo "CURL $*" >&2; cat > /dev/null; return 7; }',
+                                       f'_dev_post "{RELAY}/token" "{{}}" || true']))
+    line = next(x for x in out.stderr.splitlines() if x.startswith("CURL "))
+    assert line.startswith("CURL -q ") and " --proto =https " in line and " --proto-redir =https " in line
+
+
+def test_a_plain_http_relay_is_never_called(tmp_path, relay):
+    r = relay({f"{RELAY}/token": [[200, _answer(_blob())]]})
+    out = harness(tmp_path, "\n".join([f'dev_session_door "{DOOR}"', f'DEV_SESSION_BASE_URL="http://127.0.0.1:{r.port}"',
+                                       "dev_session_key", f"_dev_blob_write '{_blob()}'",
+                                       'dev_session_token || echo "RC=$?"']))
+    assert "RC=1" in out.stdout and not r.requests()
+
+
+def test_a_request_body_over_the_relays_limit_is_not_sent(tmp_path, relay):
+    r = relay({f"{RELAY}/token": [[200, {}]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), f'big="$(printf "%08193d" 0)"',
+                                       f'_dev_post "{RELAY}/token" "$big" || echo "RC=$?"']))
+    assert "RC=1" in out.stdout and "DEV_REQUEST_TOO_LARGE" in out.stderr and not r.requests()
+
+
+@pytest.mark.parametrize("stored", ['a"b', "a b", "a\\nb", "x" * 4097, '","blob":"x'])
+def test_a_stored_blob_outside_its_character_set_is_never_put_in_a_request(tmp_path, relay, stored):
+    r = relay({f"{RELAY}/token": [[200, _answer(_blob())]], f"{RELAY}/revoke": [[200, {}]]})
+    blob_file = key_file(tmp_path).parent / "acme.devs.blob"
+    out = harness(tmp_path, "\n".join([use_stub(r.port), f'printf "%s" "$BAD" > "{blob_file}"',
+                                       'dev_session_token || echo "RC=$? CODE=$DEV_SESSION_REFUSAL"',
+                                       f'printf "%s" "$BAD" > "{blob_file}"', "_dev_end_stored"]), env={"BAD": stored})
+    assert "RC=2 CODE=session_expired" in out.stdout, out.stderr
+    assert not r.requests() and not blob_file.exists()
+
+
+def test_a_key_folder_of_another_owner_is_refused(tmp_path):
+    harness(tmp_path, "dev_session_key")
+    out = harness(tmp_path, "\n".join(['_dev_owned_by_me() { return 1; }', "dev_session_key && echo OK"]))
+    assert "OK" not in out.stdout and "DEV_KEY_NOT_OWNER_ONLY" in out.stderr
+    assert "_dev_owned_by_me()" in SESSION_SH.read_text() and '[ -O "$1" ]' in SESSION_SH.read_text()
+
+
+def test_stop_takes_the_call_lock_before_it_stops_the_refresher(tmp_path, relay):
+    """A refresher in the middle of a token call is never stopped between the call and the new blob."""
+    r = relay({f"{RELAY}/revoke": [[200, {}]]})
+    out = harness(tmp_path, "\n".join([
+        use_stub(r.port), f"_dev_blob_write '{_blob()}'", 'mkdir -p "$SCRIPT_DIR/.local"',
+        f'printf "%s\\n" "{DOOR}" > "$DEV_SESSION_ACTIVE_FILE"', _LIVE_LOOP,
+        'dev_session_dc() { :; }', "docker() { :; }", "DEV_SESSION_CALL_LOCK_WAIT_S=1",
+        'mkdir "$DEV_SESSION_CALL_LOCK"', 'dev_session_stop || echo "STOP_RC=$?"',
+        'kill -0 "$loop" 2>/dev/null && echo ALIVE || echo GONE; kill "$loop"']))
+    assert "STOP_RC=1" in out.stdout and "ALIVE" in out.stdout, out.stderr
+    assert not r.requests() and (key_file(tmp_path).parent / "acme.devs.blob").exists()
+
+
+def test_the_relays_own_refusals_have_one_line_each(tmp_path):
+    out = harness(tmp_path, "\n".join([f'dev_session_door "{DOOR}"', "DEV_HTTP_STATUS=503",
+                                       "_dev_refusal_line dev_relay_unavailable", "_dev_refusal_line not_a_developer"]))
+    first, second = out.stdout.splitlines()
+    assert "dev_relay_unavailable" in first and "cannot serve developers now" in first
+    assert "not_a_developer" in second and "is not a developer of acme in the organisation devs" in second
+
+
+def test_a_third_machine_is_told_to_ask_the_operator(tmp_path):
+    out = harness(tmp_path, f'dev_session_door "{DOOR}"; DEV_HTTP_STATUS=409; _dev_refusal_line machine_limit')
+    assert "machine_limit" in out.stdout and "Ask the operator to remove an old machine" in out.stdout
+
+
+# ── the SDK contract fa26f91: the cloud runtime names, in the .env and in the shell ────────────
+CLOUD_NAMES = ["AWS_EXECUTION_ENV", "ECS_CONTAINER_METADATA_URI", "ECS_CONTAINER_METADATA_URI_V4",
+               "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+               "AWS_WEB_IDENTITY_TOKEN_FILE", "AWS_ROLE_ARN", "K_SERVICE", "KUBERNETES_SERVICE_HOST",
+               "AJNA_RUNTIME_ADAPTER"]
+
+
+@pytest.mark.parametrize("name", CLOUD_NAMES)
+def test_a_cloud_runtime_name_is_refused_in_the_env_file_and_in_the_shell(tmp_path, name):
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "repo" / ".env").write_text(f"APP_NAME=acme\n{name}=x\n")
+    in_file = harness(tmp_path, "dev_session_env_check && echo OK")
+    assert "OK" not in in_file.stdout and f"sets {name}" in in_file.stderr
+    (tmp_path / "repo" / ".env").write_text("APP_NAME=acme\n")
+    in_shell = harness(tmp_path, "dev_session_env_check && echo OK", env={name: "x"})
+    assert "OK" not in in_shell.stdout and f"environment sets {name}" in in_shell.stderr
+    assert "OK" in harness(tmp_path, "dev_session_env_check && echo OK").stdout
+
+
+def test_the_compose_hands_no_host_aws_setting_to_the_backend():
+    compose = (ROOT / "docker-compose.local.yml").read_text()
+    assert not re.search(r"\$\{?AWS_", compose) and ".aws:" not in compose
+    assert not re.search(r"^\s+- AWS_[A-Z_]+\s*$", compose, re.M)
+
+
+def test_the_session_file_is_owner_only_before_it_has_its_name():
+    """The SDK refuses a session file that is not 0600: the mode is set on the .part file."""
+    put = re.search(r"^_platform_put\(\) \{\n.*?^\}\n", (ROOT / "dev_platform.sh").read_text(), re.M | re.S).group(0)
+    assert put.index("umask 077") < put.index(".part") < put.index("mv ")

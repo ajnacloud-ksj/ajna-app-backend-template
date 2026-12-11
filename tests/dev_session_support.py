@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -22,6 +23,20 @@ DOOR_HOST = "devs.acme.example.test"
 DOOR = f"https://{DOOR_HOST}"
 RELAY = "/api/v1/dev/relay"
 PREFIX = "AJNA-DEV-REQ-V1"
+_IMAGE = re.compile(r"[a-z0-9][a-z0-9._/-]*(:[A-Za-z0-9_.-]+)?")
+
+
+def _alpine_image() -> str:
+    """The image of the live Docker test: AJNA_TEST_ALPINE_IMAGE when set (CI), else Docker Hub's."""
+    if "AJNA_TEST_ALPINE_IMAGE" not in os.environ:
+        return "alpine:3.20"
+    value = os.environ["AJNA_TEST_ALPINE_IMAGE"]
+    if not _IMAGE.fullmatch(value):
+        raise ValueError(f"AJNA_TEST_ALPINE_IMAGE must be an image reference, got {value!r}")
+    return value
+
+
+ALPINE_IMAGE = _alpine_image()
 
 
 def canonical(method: str, host: str, path: str, ts: str, nonce: str, fp: str, body: bytes) -> bytes:
@@ -64,6 +79,10 @@ def harness(tmp_path: Path, body: str, *, env: dict | None = None,
     work.mkdir(exist_ok=True)
     if not (work / ".env").exists():
         (work / ".env").write_text("APP_NAME=acme\n")
+    zones = work / ".ajna" / "dev-door-zones"
+    if not zones.exists():
+        zones.parent.mkdir(exist_ok=True)
+        zones.write_text("# the zones a developer door can be in\nexample.test\n")
     script = "\n".join([
         "set -euo pipefail",
         f'SCRIPT_DIR="{work}"', f'COMPOSE_FILE="{ROOT}/docker-compose.local.yml"',
@@ -84,7 +103,8 @@ def harness(tmp_path: Path, body: str, *, env: dict | None = None,
 
 def use_stub(port: int) -> str:
     """Shell lines: the door (its host is what the signature names), with the stub as the server."""
-    return f'dev_session_door "{DOOR}"\nDEV_SESSION_BASE_URL="http://127.0.0.1:{port}"\ndev_session_key'
+    return (f'dev_session_door "{DOOR}"\nDEV_SESSION_BASE_URL="http://127.0.0.1:{port}"\n'
+            'DEV_SESSION_CURL_PROTO="=http"\ndev_session_key')
 
 
 _STUB = r"""

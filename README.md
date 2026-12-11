@@ -216,13 +216,16 @@ This mode starts only the backend and the UI of this app. The cockpit, the sign-
 service stay in cloud dev. You need Docker and a browser. You need no AWS access, no kit and no
 platform checkout. `dev_session.sh` has the details.
 
+- **The door.** `<devorg>` is the developer organisation and `<app>` is this app. The zone must
+  be in `.ajna/dev-door-zones` (a committed file of the app). No setting changes that list.
 - **First start on a machine.** `dev.sh` makes a key for this machine
-  (`~/.config/ajna/dev-session/machine.pem`, owner-only). It shows a match number and opens the
-  sign-in page. Confirm on the page only if it shows the same number. A cockpit operator approves
-  a new machine one time.
-- **Each start.** `dev.sh` gets a data session token and gives it to the backend container. A
-  background loop gets a new token every 4 minutes. The private key and the sealed session stay
-  on this machine, outside every container.
+  (`~/.config/ajna/dev-session/machine.pem`, owner-only). Your sign-in adds the machine. You can
+  have 2 machines for an app; an operator can remove an old one.
+- **Each start.** `dev.sh` shows a match number and opens the sign-in page. Confirm on the page
+  only if it shows the same number. Then `dev.sh` gets a data session token and gives it to the
+  backend container. A background loop gets a new token every 4 minutes. The private key and the
+  sealed session stay on this machine, outside every container. A start in a session that is
+  active on this machine (a second checkout, a container made again) needs no new sign-in.
 - **Stop.** `./dev.sh stop` stops the containers and ends the session of this machine.
 - **Limits.** The mode publishes on `127.0.0.1` only. It does not go with `--platform` or
   `--local`. Database setup, scheduled jobs and webhooks are not available: test them on the

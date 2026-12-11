@@ -1,0 +1,3 @@
+# The zones a developer door can be in (./dev.sh start --developer=https://<devorg>.<app>.<zone>).
+# One zone per line. A door in a zone below a listed zone is taken too. No setting changes this list.
+samagra.cloud
