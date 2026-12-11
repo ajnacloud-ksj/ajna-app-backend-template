@@ -209,15 +209,17 @@ README one level up for the full add-an-entity cycle.
 ## Developer mode: the app here, the platform in cloud dev
 
 ```bash
-./dev.sh start --developer=https://<devorg>.<app host>
+./dev.sh start --developer                                  # the door in .ajna/dev-door
+./dev.sh start --developer=https://<devorg>.<app>.<zone>    # or a door that you name
 ```
 
 This mode starts only the backend and the UI of this app. The cockpit, the sign-in and the data
 service stay in cloud dev. You need Docker and a browser. You need no AWS access, no kit and no
-platform checkout. `dev_session.sh` has the details.
+platform checkout. `dev_session.sh` and `dev_session_lib.sh` have the details.
 
-- **The door.** `<devorg>` is the developer organisation and `<app>` is this app. The zone must
-  be in `.ajna/dev-door-zones` (a committed file of the app). No setting changes that list.
+- **The door.** `<devorg>` is the developer organisation and `<app>` is this app. Put the door
+  of the app in `.ajna/dev-door` (one line, committed). The zone must be in
+  `.ajna/dev-door-zones` (a committed file of the app). No setting changes that list.
 - **First start on a machine.** `dev.sh` makes a key for this machine
   (`~/.config/ajna/dev-session/machine.pem`, owner-only). Your sign-in adds the machine. You can
   have 2 machines for an app; an operator can remove an old one.
@@ -227,17 +229,19 @@ platform checkout. `dev_session.sh` has the details.
   sealed session stay on this machine, outside every container. A start in a session that is
   active on this machine (a second checkout, a container made again) needs no new sign-in.
 - **Stop.** `./dev.sh stop` stops the containers and ends the session of this machine.
+- **The local page.** Its address is `http://<devorg>.<app>-<16 hex>.localhost:<port>`. The hex
+  part is new at each start. `dev.sh` prints the address and opens it.
 - **Limits.** The mode publishes on `127.0.0.1` only. It does not go with `--platform` or
   `--local`. Database setup, scheduled jobs and webhooks are not available: test them on the
-  deployed dev app. A second checkout of the same app needs its own ports
-  (`AJNA_DEV_PORT_BACKEND`, `AJNA_DEV_PORT_UI`).
+  deployed dev app. A second checkout of the same app gets the next free ports; `dev.sh` prints
+  them. You can set them: `AJNA_DEV_PORT_BACKEND`, `AJNA_DEV_PORT_UI`.
 
 ---
 
 ## Template parity: one way to start every app
 
 Every app starts locally the same way. These files are the template's, unchanged:
-`dev.sh`, `dev_platform.sh`, `dev_session.sh`, `local_start.sh`, `local_kit_key.sh`,
+`dev.sh`, `dev_platform.sh`, `dev_session.sh`, `dev_session_lib.sh`, `local_start.sh`, `local_kit_key.sh`,
 `local_dev_session.sh`, `local_dev.py` and
 `docker-compose.local.yml`. The compose's `BASE_IMAGE` line is the one exception: it is the
 app's SDK pin. `ci/template_parity.py` checks it, and it fails naming the app and the file.

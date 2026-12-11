@@ -16,6 +16,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SESSION_SH = ROOT / "dev_session.sh"
+SESSION_LIB = ROOT / "dev_session_lib.sh"
+
+
+def session_text() -> str:
+    """Both files of the developer mode, as one text."""
+    return SESSION_SH.read_text() + SESSION_LIB.read_text()
 PLATFORM_SH = ROOT / "dev_platform.sh"
 BASH = shutil.which("bash") or ""
 OPENSSL = shutil.which("openssl") or ""

@@ -26,8 +26,8 @@ from pathlib import Path
 
 import pytest
 
-from tests.dev_session_support import (ALPINE_IMAGE, BASH, DOOR, DOOR_HOST, OPENSSL, RELAY, ROOT, SESSION_SH, Relay, canonical,
-                                       fingerprint, harness, key_file, public_pem, use_stub, verifies)
+from tests.dev_session_support import (ALPINE_IMAGE, BASH, DOOR, DOOR_HOST, OPENSSL, RELAY, ROOT, SESSION_LIB, SESSION_SH, Relay, canonical,
+                                       fingerprint, harness, key_file, public_pem, session_text, use_stub, verifies)
 
 pytestmark = [pytest.mark.no_sdk,
               pytest.mark.skipif(not BASH or not OPENSSL or not shutil.which("curl"),
@@ -538,7 +538,7 @@ def test_the_overlay_holds_the_developer_settings_and_no_secret(tmp_path, relay)
     blob, answer = _blob(), _answer(_blob())
     r = relay({f"{RELAY}/token": [[200, answer]]})
     out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{blob}'", "dev_session_token",
-                                       "dev_session_write_overlay"]))
+                                       "_dev_local_new", "dev_session_write_overlay"]))
     assert out.returncode == 0, out.stderr
     overlay = tmp_path / "repo" / ".local" / "dev-session.compose.yml"
     text = overlay.read_text()
@@ -546,10 +546,10 @@ def test_the_overlay_holds_the_developer_settings_and_no_secret(tmp_path, relay)
     for line in ('AJNA_DEVELOPER_MODE: "on"', "AJNA_DEV_SESSION_FILE: /run/ajna-kit/dev-session.json",
                  'IBEX_API_URL: "https://ibexapi.example.test"', 'IBEX_CELL_ID: "ibex:dev:ap-south-1"',
                  'AJNA_DEV_ALLOWED_HOSTS: "backend:8000,localhost:8000"', 'APP_NAME: "acme"',
-                 'AJNA_DEV_ALLOWED_ORIGINS: "http://devs.acme.localhost:5173"',
                  "- /run/ajna-kit:mode=0700", f'ajna.dev-session: "acme.devs.{fingerprint(key_file(tmp_path))[:16]}"',
                  "- ./local_dev_session.sh:/var/task/local_dev_session.sh:ro", 'VITE_HMR_CLIENT_PORT: "5173"'):
         assert line in text, line
+    assert re.search(r'AJNA_DEV_ALLOWED_ORIGINS: "http://devs\.acme-[0-9a-f]{16}\.localhost:5173"\n', text)
     for absent in ("COCKPIT_", "AJNA_KIT_DROP", "runtime.pem", "PRIVATE KEY", "ORIGIN_VERIFY", blob, answer["blob"],
                    answer["token"], answer["sub"], "machine.pem",
                    # ajna-cloud-sdk docs/DEVELOPER_MODE.md, "Settings that stop the start":
@@ -667,25 +667,25 @@ def test_dev_sh_sources_the_developer_mode_and_routes_its_commands():
     assert '. "$SCRIPT_DIR/dev_session.sh"' in text
     assert "if dev_session_active; then dev_session_dc \"$@\"; return; fi" in _dev_function("dc")
     assert "dev_session_stop" in _dev_function("cmd_stop") and "dev_session_status" in _dev_function("cmd_status")
-    assert "--developer=https://<devorg>.<app host>" in text          # the help names the flag
+    assert "--developer=https://<devorg>.<app>.<zone>" in text and "  --developer  " in text    # the help
 
 
 def test_every_endpoint_header_and_field_name_is_defined_once_at_the_top():
-    text = SESSION_SH.read_text()
-    head, rest = text.split("# <<< the relay contract <<<", 1)
+    head, rest = SESSION_LIB.read_text().split("# <<< the relay contract <<<", 1)
+    rest += SESSION_SH.read_text()
     assert "# >>> the relay contract (spec 3.3, 3.4) >>>" in head
     for literal in ("/api/v1/dev/relay", "X-Ajna-Dev-", "AJNA-DEV-REQ-V1", "pair/start", "pair/status", "pairing_id",
                     "public_key_pem", "consent_url", "session_exp", "data_api_url", "cell_id", '"blob"',
                     "grant_replayed", "session_expired", "machine_not_approved", "not_a_developer",
                     "dev_relay_unavailable", "machine_limit", "expires_at", '"scope"', "retry_after", "revoked",
-                    "dev_org_not_ready", "dev_rate_limited", "match_wrong", "pairing_unknown"):
+                    "dev_org_not_ready", "dev_rate_limited", "match_wrong", "pairing_unknown", '"machines"', "fp_tail"):
         assert literal in head and literal not in rest, literal
 
 
 def test_the_new_files_are_parity_files_and_sigpipe_guarded():
     from tests.test_no_sigpipe_checks import SCRIPTS
     from tests.test_template_parity import tp
-    for name in ("dev_session.sh", "local_dev_session.sh"):
+    for name in ("dev_session.sh", "dev_session_lib.sh", "local_dev_session.sh"):
         assert name in tp.PARITY_FILES and name in SCRIPTS, name
 
 
@@ -773,7 +773,7 @@ def test_the_environment_the_backend_gets_holds_no_setting_that_stops_the_sdks_s
     assert "ENVIRONMENT: development" in backend
 
 
-_ENTER = [f'dev_session_door "{DOOR}"', "dev_session_ports", 'dev_session_dc() { echo cid9; }']
+_ENTER = [f'dev_session_door "{DOOR}"', "dev_session_ports", "_dev_local_new", 'dev_session_dc() { echo cid9; }']
 
 
 def test_the_entry_secret_is_in_no_argument_the_browser_opens_an_owner_only_page_that_goes_away(tmp_path):
@@ -789,7 +789,9 @@ def test_the_entry_secret_is_in_no_argument_the_browser_opens_an_owner_only_page
     args = (seen / "args").read_text().strip()
     assert secret.strip() not in args and args.endswith(".html") and " " not in args
     page = (seen / "page").read_text()
-    url = f"http://devs.acme.localhost:5173/api/v1/dev/local/enter?k={secret.strip()}"
+    host = (tmp_path / "repo" / ".local" / "dev-session.local").read_text().strip()
+    assert re.fullmatch(r"[0-9a-f]{16}", host)
+    url = f"http://devs.acme-{host}.localhost:5173/api/v1/dev/local/enter?k={secret.strip()}"
     assert f'<meta http-equiv="refresh" content="0;url={url}">' in page and 'content="no-referrer"' in page
     file_line, dir_line = (seen / "ls").read_text().splitlines()
     assert file_line.startswith("-rw-------") and dir_line.startswith("drwx------")
@@ -797,7 +799,7 @@ def test_the_entry_secret_is_in_no_argument_the_browser_opens_an_owner_only_page
     log = (tmp_path / "docker.log").read_text()
     assert "cat > /run/ajna-kit/dev-entry.part && mv /run/ajna-kit/dev-entry.part /run/ajna-kit/dev-entry" in log
     assert secret.strip() not in log + out.stdout + out.stderr
-    assert "dev-cookie" not in SESSION_SH.read_text()
+    assert "dev-cookie" not in session_text()
 
 
 def test_a_machine_with_no_browser_opener_gets_the_entry_address_printed_once_and_no_page_stays(tmp_path):
@@ -815,7 +817,7 @@ def _overlay_with(tmp_path, relay, env=None):
     blob = _blob()
     r = relay({f"{RELAY}/token": [[200, _answer(blob)]]})
     out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{blob}'", "dev_session_token",
-                                       "dev_session_write_overlay"]), env=env or {})
+                                       "_dev_local_new", "dev_session_write_overlay"]), env=env or {})
     return out, tmp_path / "repo" / ".local" / "dev-session.compose.yml"
 
 
@@ -947,7 +949,7 @@ def test_a_key_folder_of_another_owner_is_refused(tmp_path):
     harness(tmp_path, "dev_session_key")
     out = harness(tmp_path, "\n".join(['_dev_owned_by_me() { return 1; }', "dev_session_key && echo OK"]))
     assert "OK" not in out.stdout and "DEV_KEY_NOT_OWNER_ONLY" in out.stderr
-    assert "_dev_owned_by_me()" in SESSION_SH.read_text() and '[ -O "$1" ]' in SESSION_SH.read_text()
+    assert "_dev_owned_by_me()" in session_text() and '[ -O "$1" ]' in session_text()
 
 
 def test_stop_takes_the_call_lock_before_it_stops_the_refresher(tmp_path, relay):
@@ -984,15 +986,29 @@ CLOUD_NAMES = ["AWS_EXECUTION_ENV", "ECS_CONTAINER_METADATA_URI", "ECS_CONTAINER
 
 
 @pytest.mark.parametrize("name", CLOUD_NAMES)
-def test_a_cloud_runtime_name_is_refused_in_the_env_file_and_in_the_shell(tmp_path, name):
+def test_a_cloud_runtime_name_is_refused_in_the_env_file(tmp_path, name):
     (tmp_path / "repo").mkdir()
     (tmp_path / "repo" / ".env").write_text(f"APP_NAME=acme\n{name}=x\n")
     in_file = harness(tmp_path, "dev_session_env_check && echo OK")
     assert "OK" not in in_file.stdout and f"sets {name}" in in_file.stderr
-    (tmp_path / "repo" / ".env").write_text("APP_NAME=acme\n")
-    in_shell = harness(tmp_path, "dev_session_env_check && echo OK", env={name: "x"})
-    assert "OK" not in in_shell.stdout and f"environment sets {name}" in in_shell.stderr
-    assert "OK" in harness(tmp_path, "dev_session_env_check && echo OK").stdout
+
+
+def test_the_shells_cloud_names_never_reach_compose_and_nothing_is_said(tmp_path):
+    """A developer with other AWS work in this shell is not stopped: compose runs without the names."""
+    shell = {name: "from-the-shell" for name in CLOUD_NAMES + ["COCKPIT_SSO_CLIENT", "COCKPIT_APP_CREDENTIAL",
+                                                               "AJNA_ORIGIN_VERIFY_SECRET", "AJNA_LOGIN_ADAPTER"]}
+    out = harness(tmp_path, "\n".join([
+        "dev_session_env_check && echo CHECK_OK", f'dev_session_door "{DOOR}"',
+        'mkdir -p "$SCRIPT_DIR/.local"; : > "$DEV_SESSION_OVERLAY"',
+        'docker() { echo "DOCKER $*"; env; }', "dev_session_dc ps", 'echo "AFTER=${AWS_ROLE_ARN:-gone}"']),
+        env={**shell, "KEEP_ME": "kept"})
+    assert out.returncode == 0 and "CHECK_OK" in out.stdout, out.stderr
+    seen = out.stdout.split("DOCKER ", 1)[1].split("AFTER=", 1)[0]
+    assert "KEEP_ME=kept" in seen and "AJNA_BIND_ADDR=127.0.0.1" in seen
+    for name in shell:
+        assert f"{name}=" not in seen, name
+    assert "AFTER=from-the-shell" in out.stdout, "the developer's own shell keeps its settings"
+    assert not any(name in out.stderr for name in shell)
 
 
 def test_the_compose_hands_no_host_aws_setting_to_the_backend():
@@ -1086,3 +1102,117 @@ def test_the_refresher_waits_the_relays_time_after_a_rate_limit(tmp_path, relay)
         'sleep() { echo "SLEEP $1"; }', f"DEV_SESSION_EXP={int(time.time()) + 3600}", "dev_session_loop"]))
     assert [x for x in out.stdout.splitlines() if x.startswith("SLEEP")][:3] == ["SLEEP 0", "SLEEP 1", "SLEEP 0"]
     assert [json.loads(q["body"])["blob"] for q in r.requests(f"{RELAY}/token")] == [blobs[0], blobs[0], blobs[1]]
+
+
+def test_each_file_of_the_developer_mode_is_under_the_size_limit():
+    for f in (SESSION_SH, SESSION_LIB):
+        assert len(f.read_text().splitlines()) <= 800, f.name
+
+
+# ── fewer steps for the developer: a default door, free ports, a private local host name ──────
+def _door_file(tmp_path: Path, text: str | None) -> None:
+    f = tmp_path / "repo" / ".ajna" / "dev-door"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    if text is not None:
+        f.write_text(text)
+
+
+def test_start_with_no_door_uses_the_apps_committed_door(tmp_path):
+    (tmp_path / "repo").mkdir()
+    _door_file(tmp_path, f"# the app's developer door\n\n{DOOR}\n")
+    out = harness(tmp_path, 'door="$(_dev_default_door)" && dev_session_door "$door" && echo "DOOR=$DEV_SESSION_DOOR"')
+    assert f"DOOR={DOOR}" in out.stdout, out.stderr
+
+
+@pytest.mark.parametrize("text", [None, "", "# only a comment\n", "not-set\n", "# x\nnot-set\n"])
+def test_a_door_file_that_the_app_did_not_set_is_refused_by_name(tmp_path, text):
+    (tmp_path / "repo").mkdir()
+    _door_file(tmp_path, text)
+    out = harness(tmp_path, 'door="$(_dev_default_door)" && echo "GOT $door"')
+    assert "GOT" not in out.stdout and "DEV_DOOR_NOT_SET" in out.stderr and ".ajna/dev-door" in out.stderr
+
+
+@pytest.mark.parametrize("text", ["https://devs.other.example.test\n", "https://devs.acme.evil.test\n"])
+def test_the_committed_door_passes_the_same_checks_as_a_typed_one(tmp_path, text):
+    (tmp_path / "repo").mkdir()
+    _door_file(tmp_path, text)
+    out = harness(tmp_path, 'door="$(_dev_default_door)" && dev_session_door "$door" && echo OK')
+    assert "OK" not in out.stdout and re.search(r"DEV_DOOR_REFUSED|DEV_DOOR_ZONE_REFUSED", out.stderr)
+
+
+def test_the_template_ships_a_door_file_that_is_not_set():
+    lines = [x for x in (ROOT / ".ajna" / "dev-door").read_text().splitlines() if x and not x.startswith("#")]
+    assert lines == ["not-set"]
+
+
+def test_dev_sh_takes_developer_with_and_without_a_door():
+    start = _dev_function("cmd_start")
+    assert "--developer=*) developer=" in start and "--developer) developer_flag=1" in start
+    assert "--developer|--developer=*" in _dev_function("cmd_restart")
+
+
+def test_a_start_picks_free_ports_when_the_usual_ones_are_in_use_and_says_so(tmp_path, relay):
+    busy = relay({}).port
+    out = harness(tmp_path, "\n".join([
+        f'dev_session_door "{DOOR}"', f"DEV_SESSION_DEFAULT_PORT_BACKEND={busy}", "docker() { :; }",
+        '_dev_pick_ports && echo "PORTS=$PORT_BACKEND,$PORT_UI"',
+        'PORT_BACKEND=; PORT_UI=; dev_session_ports && echo "AGAIN=$PORT_BACKEND,$PORT_UI"']))
+    assert out.returncode == 0, out.stderr
+    backend, ui = out.stdout.split("PORTS=", 1)[1].splitlines()[0].split(",")
+    assert int(backend) > busy and ui == "5173" and backend != ui
+    assert f"backend {backend}" in out.stdout and "in use" in out.stdout
+    assert f"AGAIN={backend},{ui}" in out.stdout, "the same ports for the life of this start"
+
+
+def test_free_usual_ports_are_taken_without_a_word(tmp_path):
+    out = harness(tmp_path, "\n".join([f'dev_session_door "{DOOR}"', "docker() { :; }", "_dev_port_busy() { return 1; }",
+                                       '_dev_pick_ports && echo "PORTS=$PORT_BACKEND,$PORT_UI"']))
+    assert out.stdout.strip() == "PORTS=8000,5173"
+
+
+def test_the_developers_own_ports_are_used_as_they_are(tmp_path):
+    out = harness(tmp_path, "\n".join([f'dev_session_door "{DOOR}"', "docker() { :; }", "_dev_port_busy() { return 0; }",
+                                       '_dev_pick_ports && echo "PORTS=$PORT_BACKEND,$PORT_UI"']),
+                  env={"AJNA_DEV_PORT_BACKEND": "8010", "AJNA_DEV_PORT_UI": "5180"})
+    assert "PORTS=8010,5180" in out.stdout, out.stderr
+
+
+def test_a_running_checkout_keeps_its_ports_and_a_stopped_one_picks_again(tmp_path):
+    body = [f'dev_session_door "{DOOR}"', 'mkdir -p "$SCRIPT_DIR/.local"; echo "8044 5199" > "$DEV_SESSION_PORTS_FILE"',
+            "_dev_port_busy() { return 1; }"]
+    running = harness(tmp_path, "\n".join(body + ['docker() { case "$*" in ps*) echo cid ;; esac; }',
+                                                  '_dev_pick_ports && echo "PORTS=$PORT_BACKEND,$PORT_UI"']))
+    assert "PORTS=8044,5199" in running.stdout, running.stderr
+    stopped = harness(tmp_path, "\n".join(body + ["docker() { :; }", '_dev_pick_ports && echo "PORTS=$PORT_BACKEND,$PORT_UI"']))
+    assert "PORTS=8000,5173" in stopped.stdout, stopped.stderr
+
+
+def test_each_start_has_a_new_local_host_name_and_the_start_keeps_it(tmp_path):
+    out = harness(tmp_path, "\n".join([f'dev_session_door "{DOOR}"', "_dev_local_new", 'echo "A=$(_dev_local_host)"',
+                                       'echo "A2=$(_dev_local_host)"', "_dev_local_new", 'echo "B=$(_dev_local_host)"']))
+    got = dict(x.split("=", 1) for x in out.stdout.splitlines() if "=" in x)
+    assert re.fullmatch(r"devs\.acme-[0-9a-f]{16}\.localhost", got["A"]) and got["A"] == got["A2"] != got["B"]
+
+
+@pytest.mark.parametrize("stored", [None, "", "xyz", "0123456789abcdef.evil.test", "0123456789ABCDEF"])
+def test_a_local_host_file_that_is_not_this_modes_is_not_used(tmp_path, stored):
+    make = "" if stored is None else f'mkdir -p "$SCRIPT_DIR/.local"; printf "%s\\n" "{stored}" > "$DEV_SESSION_LOCAL_FILE"'
+    out = harness(tmp_path, "\n".join([f'dev_session_door "{DOOR}"', make, '_dev_local_host && echo USED']))
+    assert "USED" not in out.stdout
+
+
+def test_the_machines_of_the_developer_are_named_at_the_start(tmp_path, relay):
+    machines = [{"label": "mac-1/Darwin", "fp_tail": "0a1b2c3d", "added_at": 1765400000},
+                {"label": "box/Linux", "fp_tail": "ffee0011", "added_at": 1765400100}]
+    r = relay(_pair_plan(_answer(_blob(), machines=machines), "p" * 32, states=()))
+    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }", "dev_session_pair"]))
+    assert out.returncode == 0, out.stderr
+    assert "2 machines registered: mac-1/Darwin (...0a1b2c3d), box/Linux (...ffee0011)" in out.stdout
+
+
+@pytest.mark.parametrize("machines", [None, [], [{"label": "a b\"; rm", "fp_tail": "zz"}]])
+def test_no_or_unusable_machine_list_says_nothing(tmp_path, relay, machines):
+    extra = {} if machines is None else {"machines": machines}
+    r = relay(_pair_plan(_answer(_blob(), **extra), "p" * 32, states=()))
+    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }", "dev_session_pair"]))
+    assert out.returncode == 0 and "machines registered" not in out.stdout, out.stderr

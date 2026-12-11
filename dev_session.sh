@@ -5,7 +5,8 @@
 # in cloud dev: the cockpit, the sign-in and the data service. The developer has no AWS access, no
 # kit and no platform checkout (design v3.1; spec 3.4 and 6).
 #
-#   ./dev.sh start --developer=https://<devorg>.<app host>
+#   ./dev.sh start --developer                       (the app's own door: .ajna/dev-door)
+#   ./dev.sh start --developer=https://<devorg>.<app>.<zone>
 #
 # How it works:
 #   * THE MACHINE KEY. One P-256 key for this machine, made here with openssl, owner-only
@@ -35,158 +36,9 @@
 # compose overlay. The compose mounts an EMPTY file where the kit key is and sets no cockpit
 # credential: a developer machine holds no app identity.
 
-# >>> the relay contract (spec 3.3, 3.4) >>>
-# Every endpoint path, header name, JSON field and refusal code that this file uses. The server
-# side is built from the same specification: change a name here and nowhere else.
-DEV_SESSION_RELAY_PREFIX="/api/v1/dev/relay"
-DEV_SESSION_PATH_PAIR_START="$DEV_SESSION_RELAY_PREFIX/pair/start"
-DEV_SESSION_PATH_PAIR_CONSENT="$DEV_SESSION_RELAY_PREFIX/pair/consent"
-DEV_SESSION_PATH_PAIR_STATUS="$DEV_SESSION_RELAY_PREFIX/pair/status"
-DEV_SESSION_PATH_TOKEN="$DEV_SESSION_RELAY_PREFIX/token"
-DEV_SESSION_PATH_REVOKE="$DEV_SESSION_RELAY_PREFIX/revoke"
-# The signed request (spec 3.4): a detached DER ECDSA P-256 SHA-256 signature of the canonical
-# string, in base64. The canonical string is these 8 fields joined by a newline, no last newline:
-#   format, method, host (lower case), viewer path, ts, nonce, fp, hex sha256 of the body bytes.
-DEV_SESSION_SIG_FORMAT="AJNA-DEV-REQ-V1"
-DEV_SESSION_SIG_METHOD="POST"
-DEV_SESSION_HDR_KEY="X-Ajna-Dev-Key"       # fp: hex SHA-256 of the DER SubjectPublicKeyInfo
-DEV_SESSION_HDR_TS="X-Ajna-Dev-Ts"         # unix seconds
-DEV_SESSION_HDR_NONCE="X-Ajna-Dev-Nonce"   # 32 hex, one use
-DEV_SESSION_HDR_SIG="X-Ajna-Dev-Sig"       # base64 of the DER signature
-# JSON fields: requests.
-DEV_SESSION_F_PUBLIC_KEY="public_key_pem"
-DEV_SESSION_F_LABEL="label"
-DEV_SESSION_F_PAIRING="pairing_id"
-DEV_SESSION_F_BLOB="blob"
-# Limits of the relay: a request body, the machine's label, the sealed blob, the consent ticket.
-DEV_SESSION_BODY_MAX=8192
-DEV_SESSION_LABEL_MAX=64
-DEV_SESSION_LABEL_NOT='A-Za-z0-9._/-'
-DEV_SESSION_SEALED_RE='^[A-Za-z0-9._-]+$'   # a sealed blob and a consent ticket
-DEV_SESSION_SEALED_MAX=4096
-DEV_SESSION_CONSENT_QUERY="p"
-# JSON fields: answers. The token answer goes to the backend as it is, without the blob field.
-DEV_SESSION_F_MATCH="match"
-DEV_SESSION_F_CONSENT="consent_url"
-DEV_SESSION_F_STATE="state"
-DEV_SESSION_F_TOKEN="token"
-DEV_SESSION_F_TENANT="tenant"
-DEV_SESSION_F_SCOPE="scope"                # app:<tenant>:<the app's namespace>
-DEV_SESSION_F_EXPIRES_AT="expires_at"
-DEV_SESSION_F_SESSION_EXP="session_exp"
-DEV_SESSION_F_API_URL="data_api_url"
-DEV_SESSION_F_CELL="cell_id"
-DEV_SESSION_F_CODE="code"                  # a refusal's body is {"code": ..., "error": ...}
-DEV_SESSION_STATE_STARTED="started"
-DEV_SESSION_STATE_PENDING="machine_pending"
-# Refusal codes with their own line for the developer.
-DEV_SESSION_CODE_REPLAYED="grant_replayed"
-DEV_SESSION_CODE_EXPIRED="session_expired"
-DEV_SESSION_CODE_NOT_APPROVED="machine_not_approved"
-DEV_SESSION_CODE_CLOCK="dev_request_stale"
-DEV_SESSION_CODE_NOT_DEVELOPER="not_a_developer"
-DEV_SESSION_CODE_UNAVAILABLE="dev_relay_unavailable"
-DEV_SESSION_CODE_MACHINE_LIMIT="machine_limit"
-DEV_SESSION_CODE_DOOR="dev_door_refused"
-DEV_SESSION_CODE_ORG_NOT_READY="dev_org_not_ready"
-DEV_SESSION_CODE_ENV="env_mismatch"
-# A pairing that ended: the wrong number too many times, or its time is over.
-DEV_SESSION_CODES_PAIRING_ENDED="match_wrong pairing_unknown"
-# The platform cannot serve developers: only an operator can act.
-DEV_SESSION_CODES_PLATFORM="dev_store_not_atomic dev_sessions_unavailable"
-# Too many requests: wait (the answer's retry_after seconds, when it has that field) and go on.
-DEV_SESSION_CODES_RATE="relay_proof_rate_limited dev_rate_limited"
-DEV_SESSION_F_RETRY_AFTER="retry_after"
-# revoke answers {} or {"revoked": true|false}; false = the cockpit ended nothing.
-DEV_SESSION_F_REVOKED="revoked"
-# Final refusals: the stored blob is of no more use, and the refresher stops.
-DEV_SESSION_CODES_FINAL="$DEV_SESSION_CODE_REPLAYED $DEV_SESSION_CODE_EXPIRED $DEV_SESSION_CODE_NOT_APPROVED grant_invalid $DEV_SESSION_CODE_NOT_DEVELOPER dev_blob_invalid machine_removed"
-# Final refusals after which `start` pairs again at once (a new sign-in gives a new session).
-DEV_SESSION_CODES_PAIR_AGAIN="$DEV_SESSION_CODE_REPLAYED $DEV_SESSION_CODE_EXPIRED grant_invalid dev_blob_invalid"
-# The container side (the SDK's developer mode: ajna-cloud-sdk docs/DEVELOPER_MODE.md): the tmpfs,
-# the session file, the one-use entry secret of the local page and its entry path.
-DEV_SESSION_DROP="/run/ajna-kit"
-DEV_SESSION_FILE_NAME="dev-session.json"
-DEV_SESSION_ENTER_NAME="dev-entry"
-DEV_SESSION_ENTER_PATH="/api/v1/dev/local/enter"
-# Fields that must stay outside the container: the SDK refuses a session file that has one. The
-# blob is cut out of the answer; an answer with one of the others is refused as a whole.
-DEV_SESSION_F_NEVER_IN_CONTAINER="grant id_token refresh_token"
-# <<< the relay contract <<<
-
-# Timing (seconds). The refresh is below the token's life of 300 s; a retry after a lost answer is
-# inside the cockpit's 10 s grace for the previous blob.
-DEV_SESSION_REFRESH_S=240
-DEV_SESSION_RETRY_S=5
-DEV_SESSION_GIVE_UP_S=300
-DEV_SESSION_POLL_S=3
-DEV_SESSION_PAIR_WAIT_S=600
-DEV_SESSION_HTTP_TIMEOUT_S=20
-DEV_SESSION_HTTP_MAX_BYTES=65536
-# Each call is https only, redirects too. (The tests name their local stand-in here.)
-DEV_SESSION_CURL_PROTO="=https"
-# How long the one-use entry page stays on this machine before it is removed.
-DEV_SESSION_ENTER_PAGE_S=20
-DEV_SESSION_CALL_LOCK_WAIT_S=60
-
-# Ports. Developer mode has no kit table, so the two ports are these, or the developer's own.
-DEV_SESSION_DEFAULT_PORT_BACKEND=8000
-DEV_SESSION_DEFAULT_PORT_UI=5173
-DEV_SESSION_CONTAINER_PORT=8000
-DEV_SESSION_BIND_ADDR="127.0.0.1"
-DEV_SESSION_LOCAL_ZONE="localhost"
-DEV_SESSION_LABEL="ajna.dev-session"
-# A checkout's compose project: <app>-dev-<8 hex of the checkout's path>.
-DEV_SESSION_PROJECT_INFIX="-dev-"
-# .env names (as patterns) that are an app identity, an edge secret, a cloud runtime marker or a
-# sign-in setting: never on a developer machine. The SDK's developer mode refuses to start with
-# one of them (ajna-cloud-sdk docs/DEVELOPER_MODE.md); dev.sh refuses first, by name.
-DEV_SESSION_ENV_REFUSED="COCKPIT_APP_CREDENTIAL AJNA_ORIGIN_VERIFY_SECRET AJNA_KIT_RUNTIME_KEY_PEM AJNA_KIT_KEY_FILE AJNA_WORKLOAD_PROOF AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN AWS_LAMBDA_FUNCTION_NAME CONTAINER_APP_NAME WEBSITE_INSTANCE_ID FUNCTIONS_WORKER_RUNTIME AJNA_LOGIN_ADAPTER COCKPIT_SSO_[A-Z0-9_]* AWS_EXECUTION_ENV ECS_CONTAINER_METADATA_URI ECS_CONTAINER_METADATA_URI_V4 AWS_CONTAINER_CREDENTIALS_RELATIVE_URI AWS_CONTAINER_CREDENTIALS_FULL_URI AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN K_SERVICE KUBERNETES_SERVICE_HOST AJNA_RUNTIME_ADAPTER"
-
-DEV_SESSION_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/ajna/dev-session"
-DEV_SESSION_KEY_FILE="$DEV_SESSION_DIR/machine.pem"
-# The zones a door can be in: one per line, committed with the app. A door is taken when its zone
-# is a listed zone or below one. No setting and no flag changes the list.
-DEV_SESSION_ZONES_FILE="$SCRIPT_DIR/.ajna/dev-door-zones"
-DEV_SESSION_OVERLAY="$SCRIPT_DIR/.local/dev-session.compose.yml"
-DEV_SESSION_ACTIVE_FILE="$SCRIPT_DIR/.local/dev-session.active"
-DEV_SESSION_PID_FILE="$SCRIPT_DIR/.local/dev-session.pid"
-DEV_SESSION_LOG="$SCRIPT_DIR/.local/dev-session.log"
-
-DEV_SESSION_HOST=""; DEV_SESSION_DOOR=""; DEV_SESSION_BASE_URL=""; DEV_SESSION_ORG=""; DEV_SESSION_APP=""
-DEV_SESSION_ZONE=""; DEV_SESSION_SCOPE=""
-DEV_SESSION_FP=""; DEV_SESSION_ANSWER=""; DEV_SESSION_EXP=0; DEV_SESSION_API_URL=""; DEV_SESSION_CELL_ID=""
-DEV_SESSION_REFUSAL=""; DEV_HTTP_STATUS=""; DEV_HTTP_BODY=""; DEV_SESSION_WAIT_S=""
-DEV_SIG_TS=""; DEV_SIG_NONCE=""; DEV_SIG_B64=""
-DEV_SESSION_BLOB_FILE=""; DEV_SESSION_LOOP_LOCK=""; DEV_SESSION_CALL_LOCK=""
-
-# ── JSON, with standard tools only (the host has no guaranteed Python) ─────────────────────────
-# One string field of a one-line JSON text on stdin. A value with a backslash gives nothing: the
-# caller refuses an empty value, so an escaped value is never used half read.
-_dev_json_str() {
-  sed -n -E 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*"([^"\\]*)".*/\1/p'
-}
-
-# One whole-number field.
-_dev_json_num() {
-  sed -n -E 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*([0-9]+)[[:space:]]*[,}].*/\1/p'
-}
-
-# How many times a field name is in the JSON on stdin.
-_dev_json_count() {
-  grep -o '"'"$1"'"[[:space:]]*:' | wc -l | tr -d ' '
-}
-
-# A sealed value of the relay (a blob, a consent ticket): its character set and its length. (No
-# {1,4096} in the pattern: the regex library of macOS takes no count over 255.)
-_dev_is_sealed() {
-  [[ "$1" =~ $DEV_SESSION_SEALED_RE ]] && [ "${#1}" -le "$DEV_SESSION_SEALED_MAX" ]
-}
-
-# The JSON on stdin without its blob field.
-_dev_strip_blob() {
-  sed -E 's/"'"$DEV_SESSION_F_BLOB"'"[[:space:]]*:[[:space:]]*"[^"\\]*"[[:space:]]*,?[[:space:]]*//; s/,[[:space:]]*\}[[:space:]]*$/}/'
-}
+# The relay side (the contract, the key, the signed request, the answer checks, the pairing).
+# shellcheck source=dev_session_lib.sh
+. "${BASH_SOURCE[0]%/*}/dev_session_lib.sh"
 
 # ── The checks before anything starts ──────────────────────────────────────────────────────────
 # A shell trace would print the session: no command of this mode runs under one.
@@ -277,18 +129,108 @@ dev_session_env_check() {
       error "DEV_ENV_HAS_APP_IDENTITY: $BACKEND_ENV sets $name: a developer machine holds no app identity and no edge secret; remove the line"
       bad=1
     fi
-    # The shell's own environment too: a name the compose could hand to the backend.
-    if env | grep -E "^${name}=" >/dev/null 2>&1; then
-      error "DEV_ENV_HAS_APP_IDENTITY: this shell's environment sets $name (a cloud runtime or an app identity): unset it; refused"
-      bad=1
-    fi
   done
   [ "$bad" -eq 0 ]
 }
 
+# In a subshell that runs compose: take away each name of the refused list that this shell has, so
+# no cloud runtime name and no app identity of the developer's other work reaches a container. The
+# developer's own shell keeps its settings, and nothing is said.
+_dev_unset_refused() {
+  local name pattern
+  for pattern in $DEV_SESSION_ENV_REFUSED; do
+    while IFS= read -r name; do
+      if [[ "$name" =~ ^${pattern}$ ]]; then unset "$name"; fi
+    done < <(compgen -e)
+  done
+}
+
+# The default door of this app: the one line of its committed door file.
+_dev_default_door() {
+  local line door=""
+  if [ -f "$DEV_SESSION_DOOR_FILE" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line//[[:space:]]/}"
+      case "$line" in "" | "#"*) continue ;; esac
+      door="$line"
+      break
+    done < "$DEV_SESSION_DOOR_FILE"
+  fi
+  if [ -z "$door" ] || [ "$door" = "$DEV_SESSION_DOOR_NOT_SET" ]; then
+    error "DEV_DOOR_NOT_SET: this app has no developer door yet: put https://<devorg>.<app>.<zone> in ${DEV_SESSION_DOOR_FILE#"$SCRIPT_DIR/"} (one line, committed), or give --developer=<door>"
+    return 1
+  fi
+  printf '%s\n' "$door"
+}
+
+# The local page's host: <devorg>.<app>-<16 hex>.localhost. The hex is new at each start and the
+# same for the life of that start, so the page's cookie belongs to a name that no other local
+# service has. The organisation stays the FIRST label: the UI reads it there.
+_dev_local_new() {
+  local hex
+  hex="$(openssl rand -hex 8)" && [[ "$hex" =~ ^[0-9a-f]{16}$ ]] \
+    || { error "Developer session: could not make the local host name (openssl rand)"; return 1; }
+  mkdir -p "$SCRIPT_DIR/.local"
+  printf '%s\n' "$hex" > "$DEV_SESSION_LOCAL_FILE"
+}
+
+_dev_local_host() {
+  local hex
+  hex="$(cat "$DEV_SESSION_LOCAL_FILE" 2>/dev/null || true)"
+  [[ "$hex" =~ ^[0-9a-f]{16}$ ]] || return 1
+  printf '%s\n' "$DEV_SESSION_ORG.$DEV_SESSION_APP-$hex.$DEV_SESSION_LOCAL_ZONE"
+}
+
+_dev_project() {
+  printf '%s\n' "$DEV_SESSION_APP$DEV_SESSION_PROJECT_INFIX$(printf '%s' "$SCRIPT_DIR" | _sha256 | cut -c1-8)"
+}
+
+# Something listens on this loopback port.
+_dev_port_busy() {
+  (exec 3<>"/dev/tcp/$DEV_SESSION_BIND_ADDR/$1") 2>/dev/null
+}
+
+# The first free port from $1 up that is not $2.
+_dev_free_port() {
+  local port="$1" tries=0
+  while [ "$tries" -lt "$DEV_SESSION_PORT_TRIES" ]; do
+    if [ "$port" != "${2:-}" ] && ! _dev_port_busy "$port"; then printf '%s\n' "$port"; return 0; fi
+    port=$((port + 1)); tries=$((tries + 1))
+  done
+  return 1
+}
+
+# The ports of this start. The developer's own (AJNA_DEV_PORT_*) are used as they are. Else a
+# checkout whose containers run keeps its ports; else the usual ports, or the next free ones when
+# another checkout (or another program) has them: said in one line.
+_dev_pick_ports() {
+  local backend ui
+  if [ -z "${AJNA_DEV_PORT_BACKEND:-}" ] && [ -z "${AJNA_DEV_PORT_UI:-}" ]; then
+    if [ -f "$DEV_SESSION_PORTS_FILE" ] \
+       && [ -z "$(docker ps -q --filter "label=com.docker.compose.project=$(_dev_project)" 2>/dev/null)" ]; then
+      rm -f "$DEV_SESSION_PORTS_FILE"
+    fi
+    if [ ! -f "$DEV_SESSION_PORTS_FILE" ]; then
+      if ! backend="$(_dev_free_port "$DEV_SESSION_DEFAULT_PORT_BACKEND")" \
+         || ! ui="$(_dev_free_port "$DEV_SESSION_DEFAULT_PORT_UI" "$backend")"; then
+        error "DEV_PORT_REFUSED: no free port near $DEV_SESSION_DEFAULT_PORT_BACKEND and $DEV_SESSION_DEFAULT_PORT_UI: set AJNA_DEV_PORT_BACKEND and AJNA_DEV_PORT_UI"
+        return 1
+      fi
+      mkdir -p "$SCRIPT_DIR/.local"
+      printf '%s %s\n' "$backend" "$ui" > "$DEV_SESSION_PORTS_FILE"
+      if [ "$backend" != "$DEV_SESSION_DEFAULT_PORT_BACKEND" ] || [ "$ui" != "$DEV_SESSION_DEFAULT_PORT_UI" ]; then
+        info "Developer session: the usual ports are in use, so this checkout uses backend $backend and ui $ui"
+      fi
+    fi
+  fi
+  dev_session_ports
+}
+
 dev_session_ports() {
-  PORT_BACKEND="${AJNA_DEV_PORT_BACKEND:-$DEV_SESSION_DEFAULT_PORT_BACKEND}"
-  PORT_UI="${AJNA_DEV_PORT_UI:-$DEV_SESSION_DEFAULT_PORT_UI}"
+  local chosen_backend="" chosen_ui=""
+  if [ -f "$DEV_SESSION_PORTS_FILE" ]; then read -r chosen_backend chosen_ui < "$DEV_SESSION_PORTS_FILE" || true; fi
+  PORT_BACKEND="${AJNA_DEV_PORT_BACKEND:-${chosen_backend:-$DEV_SESSION_DEFAULT_PORT_BACKEND}}"
+  PORT_UI="${AJNA_DEV_PORT_UI:-${chosen_ui:-$DEV_SESSION_DEFAULT_PORT_UI}}"
   if ! [[ "$PORT_BACKEND" =~ ^[0-9]{2,5}$ ]] || ! [[ "$PORT_UI" =~ ^[0-9]{2,5}$ ]] || [ "$PORT_BACKEND" = "$PORT_UI" ]; then
     error "DEV_PORT_REFUSED: AJNA_DEV_PORT_BACKEND and AJNA_DEV_PORT_UI must be two different port numbers"
     return 1
@@ -311,412 +253,11 @@ dev_session_base_image() {
   warn "DEV_BASE_IMAGE: the backend builds on $ref (AJNA_DEV_BASE_IMAGE), not on the compose file's base image"
 }
 
-# ── The machine key ────────────────────────────────────────────────────────────────────────────
-# The first 10 characters of `ls -ld` (type and permissions) equal $2. The same on macOS and Linux.
-_dev_perms_are() {
-  local line
-  line="$(ls -ld "$1" 2>/dev/null)" || return 1
-  # The 11th character + is an access list (macOS, Linux): more than the owner could read.
-  [ "${line:0:10}" = "$2" ] && [ "${line:10:1}" != "+" ]
-}
-
-_dev_owned_by_me() {
-  [ -O "$1" ]
-}
-
-# Make the key on the first start; check it on each start. Sets DEV_SESSION_FP.
-dev_session_key() {
-  local dir="$DEV_SESSION_DIR" key="$DEV_SESSION_KEY_FILE" fp
-  if [ ! -e "$key" ]; then
-    ( umask 077 && mkdir -p "$dir" && chmod 700 "$dir" \
-        && openssl ecparam -name prime256v1 -genkey -noout -out "$key.part.$$" 2>/dev/null \
-        && chmod 600 "$key.part.$$" && ln "$key.part.$$" "$key" ) 2>/dev/null || true
-    # `ln` never replaces a key: when another start made one in between, that key stays and is used.
-    rm -f "$key.part.$$"
-    [ -e "$key" ] || { error "DEV_KEY_NOT_MADE: could not make this machine's key in $dir (openssl)"; return 1; }
-    info "Developer session: this machine's key is in $dir (it never leaves this machine)"
-  fi
-  if ! _dev_perms_are "$dir" "drwx------" || ! _dev_perms_are "$key" "-rw-------" \
-     || ! _dev_owned_by_me "$dir" || ! _dev_owned_by_me "$key"; then
-    error "DEV_KEY_NOT_OWNER_ONLY: $key must be yours, 0600 in a 0700 folder of yours (chmod 700 '$dir' && chmod 600 '$key'); refused"
-    return 1
-  fi
-  if ! openssl ec -in "$key" -noout -text 2>/dev/null | grep -E 'prime256v1|P-256' >/dev/null; then
-    error "DEV_KEY_UNREADABLE: $key is not a P-256 private key; move it away and start again (a new key needs a new approval)"
-    return 1
-  fi
-  fp="$(openssl ec -in "$key" -pubout -outform DER 2>/dev/null | _sha256)" && [[ "$fp" =~ ^[0-9a-f]{64}$ ]] \
-    || { error "DEV_KEY_UNREADABLE: could not read the public key of $key"; return 1; }
-  DEV_SESSION_FP="$fp"
-}
-
-# ── The signed request (spec 3.4) ──────────────────────────────────────────────────────────────
-# The canonical string: method, host, viewer path, ts, nonce, fp, hex sha256 of the body.
-dev_session_canonical() {
-  printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s' "$DEV_SESSION_SIG_FORMAT" "$1" "$2" "$3" "$4" "$5" "$6" "$7"
-}
-
-# Sign one request: sets DEV_SIG_TS, DEV_SIG_NONCE and DEV_SIG_B64. The body goes to the hash on
-# stdin; openssl reads the key by its file name.
-dev_session_sign() {
-  local path="$1" body="$2" body_sha
-  body_sha="$(printf '%s' "$body" | _sha256)" || return 1
-  DEV_SIG_TS="$(date +%s)"
-  DEV_SIG_NONCE="$(openssl rand -hex 16)" && [[ "$DEV_SIG_NONCE" =~ ^[0-9a-f]{32}$ ]] \
-    || { error "Developer session: could not make a nonce (openssl rand)"; return 1; }
-  DEV_SIG_B64="$(dev_session_canonical "$DEV_SESSION_SIG_METHOD" "$DEV_SESSION_HOST" "$path" "$DEV_SIG_TS" \
-                   "$DEV_SIG_NONCE" "$DEV_SESSION_FP" "$body_sha" \
-                 | openssl dgst -sha256 -sign "$DEV_SESSION_KEY_FILE" | openssl base64 -A)" && [ -n "$DEV_SIG_B64" ] \
-    || { error "Developer session: could not sign the request (openssl)"; return 1; }
-}
-
-# One signed POST. The body (it can hold the blob) goes on curl's STDIN, never in an argument.
-# Sets DEV_HTTP_STATUS and DEV_HTTP_BODY (one line). Returns 1 when no answer came.
-_dev_post() {
-  local path="$1" body="$2" out
-  DEV_HTTP_STATUS=""; DEV_HTTP_BODY=""
-  if [ "${#body}" -gt "$DEV_SESSION_BODY_MAX" ]; then
-    error "DEV_REQUEST_TOO_LARGE: a request of ${#body} bytes is over the relay's limit ($DEV_SESSION_BODY_MAX); not sent"
-    return 1
-  fi
-  dev_session_sign "$path" "$body" || return 1
-  # -q first: no curl config file of this machine changes the call.
-  out="$(printf '%s' "$body" | curl -q -sS --proto "$DEV_SESSION_CURL_PROTO" --proto-redir "$DEV_SESSION_CURL_PROTO" --max-time "$DEV_SESSION_HTTP_TIMEOUT_S" --max-filesize "$DEV_SESSION_HTTP_MAX_BYTES" -X "$DEV_SESSION_SIG_METHOD" \
-           -H "Content-Type: application/json" \
-           -H "$DEV_SESSION_HDR_KEY: $DEV_SESSION_FP" -H "$DEV_SESSION_HDR_TS: $DEV_SIG_TS" \
-           -H "$DEV_SESSION_HDR_NONCE: $DEV_SIG_NONCE" -H "$DEV_SESSION_HDR_SIG: $DEV_SIG_B64" \
-           --data-binary @- -w '\n%{http_code}' "$DEV_SESSION_BASE_URL$path")" || return 1
-  DEV_HTTP_STATUS="${out##*$'\n'}"
-  DEV_HTTP_BODY="${out%$'\n'*}"
-  DEV_HTTP_BODY="${DEV_HTTP_BODY//$'\n'/}"
-  DEV_HTTP_BODY="${DEV_HTTP_BODY//$'\r'/}"
-}
-
-# The refusal code of the last answer (lower case letters and _ only), else "unknown".
-_dev_code() {
-  local code
-  code="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_CODE")"
-  [[ "$code" =~ ^[a-z_]{1,64}$ ]] || code="unknown"
-  printf '%s\n' "$code"
-}
-
-# How long to wait after a rate limit: the answer's own number when it is 1 to DEV_SESSION_GIVE_UP_S
-# seconds, else the usual retry time.
-_dev_wait_after_limit() {
-  local s
-  s="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_num "$DEV_SESSION_F_RETRY_AFTER")"
-  if [[ "$s" =~ ^[0-9]{1,4}$ ]] && [ "$s" -ge 1 ] && [ "$s" -le "$DEV_SESSION_GIVE_UP_S" ]; then printf '%s\n' "$s"
-  else printf '%s\n' "$DEV_SESSION_RETRY_S"; fi
-}
-
-_dev_in() {
-  case " $2 " in *" $1 "*) return 0 ;; esac
-  return 1
-}
-
-# One clear line for a refusal.
-_dev_refusal_line() {
-  local code="$1" again="Run ./dev.sh start --developer=$DEV_SESSION_DOOR again"
-  case "$code" in
-    "$DEV_SESSION_CODE_REPLAYED")
-      echo "Developer session ($code): this session was used from another place, so the cockpit closed it. $again and sign in." ;;
-    "$DEV_SESSION_CODE_EXPIRED")
-      echo "Developer session ($code): your sign-in has ended (the session maximum). $again and sign in." ;;
-    "$DEV_SESSION_CODE_NOT_APPROVED")
-      echo "Developer session ($code): this machine (key ...${DEV_SESSION_FP: -8}) is not approved. Ask a cockpit operator to approve it. $again after that." ;;
-    "$DEV_SESSION_CODE_NOT_DEVELOPER")
-      echo "Developer session ($code): your account is not a developer of $DEV_SESSION_APP in the organisation $DEV_SESSION_ORG. Ask an admin of that organisation for the developer role. $again after that." ;;
-    "$DEV_SESSION_CODE_MACHINE_LIMIT")
-      echo "Developer session ($code): you have the maximum number of machines for $DEV_SESSION_APP. Ask the operator to remove an old machine. $again after that." ;;
-    "$DEV_SESSION_CODE_UNAVAILABLE")
-      echo "Developer session ($code): the deployed dev app at $DEV_SESSION_DOOR cannot serve developers now (HTTP ${DEV_HTTP_STATUS:-none}). Tell the platform operator. $again later." ;;
-    "$DEV_SESSION_CODE_DOOR")
-      echo "Developer session ($code): $DEV_SESSION_DOOR is not a developer door of $DEV_SESSION_APP. Use https://<developer organisation>.$DEV_SESSION_APP.<zone>." ;;
-    "$DEV_SESSION_CODE_ORG_NOT_READY")
-      echo "Developer session ($code): developer access is not enabled for the organisation $DEV_SESSION_ORG; ask the operator. $again after that." ;;
-    "$DEV_SESSION_CODE_ENV")
-      echo "Developer session ($code): the app at $DEV_SESSION_DOOR is not the dev environment. The developer mode works with a dev door only." ;;
-    "$DEV_SESSION_CODE_CLOCK")
-      echo "Developer session ($code): this machine's clock differs from the server's by more than 30 s. Set the clock. $again." ;;
-    *)
-      if _dev_in "$code" "$DEV_SESSION_CODES_PAIRING_ENDED"; then
-        echo "Developer session ($code): this pairing has ended (a wrong number too many times, or its time is over). $again."
-      elif _dev_in "$code" "$DEV_SESSION_CODES_PLATFORM"; then
-        echo "Developer session ($code): the platform cannot serve developers now. Tell the platform operator. $again later."
-      elif _dev_in "$code" "$DEV_SESSION_CODES_RATE"; then
-        echo "Developer session ($code): too many requests. Wait a minute. $again."
-      else
-        echo "Developer session ($code): the relay refused the request (HTTP ${DEV_HTTP_STATUS:-none}). $again."
-      fi ;;
-  esac
-}
-
-# ── The sealed blob: beside the key, owner-only, replaced by write-then-rename ─────────────────
-_dev_blob_write() {
-  local part="$DEV_SESSION_BLOB_FILE.part.$$"
-  ( umask 077 && printf '%s' "$1" > "$part" && mv "$part" "$DEV_SESSION_BLOB_FILE" ) \
-    || { rm -f "$part"; error "Developer session: could not store the session in $DEV_SESSION_DIR"; return 1; }
-}
-
-_dev_blob_remove() {
-  rm -f "$DEV_SESSION_BLOB_FILE"
-}
-
-# The stored blob, only when it is in the blob's character set: it goes into a JSON text. A file
-# with another content is removed (it is not this script's). Prints nothing then, and returns 1.
-_dev_blob_read() {
-  local blob
-  blob="$(cat "$DEV_SESSION_BLOB_FILE" 2>/dev/null || true)"
-  if ! _dev_is_sealed "$blob"; then
-    _dev_blob_remove
-    return 1
-  fi
-  printf '%s\n' "$blob"
-}
-
-# One caller at a time reads the blob, calls the relay and stores the new blob (the grant has
-# one holder). A lock older than a minute is a dead caller's.
-_dev_call_lock() {
-  local waited=0 stale="$DEV_SESSION_CALL_LOCK.stale.$$"
-  until mkdir "$DEV_SESSION_CALL_LOCK" 2>/dev/null; do
-    if [ -n "$(find "$DEV_SESSION_CALL_LOCK" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then
-      # Moved away under a name of this process, then checked again: a lock that another caller
-      # took in between is new, and goes back.
-      if mv "$DEV_SESSION_CALL_LOCK" "$stale" 2>/dev/null; then
-        if [ -n "$(find "$stale" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then rmdir "$stale" 2>/dev/null || true
-        else mv "$stale" "$DEV_SESSION_CALL_LOCK" 2>/dev/null || true; fi
-      fi
-      continue
-    fi
-    [ "$waited" -lt "$DEV_SESSION_CALL_LOCK_WAIT_S" ] \
-      || { error "Developer session: another dev.sh holds the session ($DEV_SESSION_CALL_LOCK)"; return 1; }
-    sleep 1
-    waited=$((waited + 1))
-  done
-}
-
-_dev_call_unlock() {
-  rmdir "$DEV_SESSION_CALL_LOCK" 2>/dev/null || true
-}
-
-# Take a token answer: check each field this file uses, store the new blob, and keep the answer
-# WITHOUT the blob for the backend (DEV_SESSION_ANSWER). On any doubt nothing is kept.
-_dev_take_answer() {
-  local body="$1" blob exp api cell tenant token kept name api_host scope expires
-  # Each field this file checks is in the answer one time: the backend's JSON reader must see the
-  # value that was checked here, never a second one.
-  for name in "$DEV_SESSION_F_BLOB" "$DEV_SESSION_F_TOKEN" "$DEV_SESSION_F_TENANT" "$DEV_SESSION_F_API_URL" \
-              "$DEV_SESSION_F_CELL" "$DEV_SESSION_F_SESSION_EXP" "$DEV_SESSION_F_SCOPE" "$DEV_SESSION_F_EXPIRES_AT"; do
-    if [ "$(printf '%s\n' "$body" | _dev_json_count "$name")" != "1" ]; then
-      error "DEV_ANSWER_MALFORMED: the relay's answer does not have each field one time; nothing kept"
-      return 1
-    fi
-  done
-  for name in $DEV_SESSION_F_NEVER_IN_CONTAINER; do
-    if [ "$(printf '%s\n' "$body" | _dev_json_count "$name")" != "0" ]; then
-      error "DEV_ANSWER_MALFORMED: the relay's answer has the field $name, which must never reach a container; nothing kept"
-      return 1
-    fi
-  done
-  blob="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_BLOB")"
-  token="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_TOKEN")"
-  tenant="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_TENANT")"
-  api="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_API_URL")"
-  cell="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_CELL")"
-  exp="$(printf '%s' "$body" | _dev_json_num "$DEV_SESSION_F_SESSION_EXP")"
-  scope="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_SCOPE")"
-  expires="$(printf '%s' "$body" | _dev_json_num "$DEV_SESSION_F_EXPIRES_AT")"
-  kept="$(printf '%s' "$body" | _dev_strip_blob)"
-  if ! _dev_is_sealed "$blob" || [ -z "$token" ] || ! [[ "$exp" =~ ^[0-9]{9,11}$ ]] \
-     || ! [[ "$expires" =~ ^[0-9]{9,11}$ ]] \
-     || ! [[ "$tenant" =~ ^[A-Za-z0-9_-]{1,128}$ ]] || ! [[ "$cell" =~ ^[A-Za-z0-9:._-]{1,128}$ ]] \
-     || ! [[ "$api" =~ ^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{2,5})?(/[A-Za-z0-9._/-]*)?$ ]]; then
-    error "DEV_ANSWER_MALFORMED: the relay's answer is not a token answer this dev.sh can use; nothing kept"
-    return 1
-  fi
-  # The session is for THIS door's organisation and THIS app, or it is not used at all.
-  if [ "$tenant" != "$DEV_SESSION_ORG" ] || [ "$scope" != "$DEV_SESSION_SCOPE" ]; then
-    error "DEV_ANSWER_NOT_FOR_THIS_DOOR: the relay's answer is not for the organisation $DEV_SESSION_ORG and the scope $DEV_SESSION_SCOPE; nothing kept"
-    return 1
-  fi
-  api_host="${api#https://}"; api_host="${api_host%%/*}"; api_host="${api_host%%:*}"
-  if [ "${api_host%".$DEV_SESSION_ZONE"}" = "$api_host" ]; then
-    error "DEV_DATA_URL_REFUSED: the relay named a data service outside the door's zone ($DEV_SESSION_ZONE); nothing kept"
-    return 1
-  fi
-  case "$kept" in
-    *"$blob"* | *"\"$DEV_SESSION_F_BLOB\""*)
-      error "DEV_ANSWER_MALFORMED: could not take the sealed blob out of the answer; nothing goes to a container"
-      return 1 ;;
-  esac
-  _dev_blob_write "$blob" || return 1
-  DEV_SESSION_ANSWER="$kept"
-  DEV_SESSION_EXP="$exp"
-  DEV_SESSION_API_URL="$api"
-  DEV_SESSION_CELL_ID="$cell"
-}
-
-# One token call with the stored blob. Returns 0 (new token and blob taken), 2 (the relay refused:
-# DEV_SESSION_REFUSAL has the code; a final refusal removed the blob), 3 (an answer that cannot be
-# used), 1 (no answer, or a refusal that can pass: try again).
-dev_session_token() {
-  local blob rc=0
-  DEV_SESSION_REFUSAL=""; DEV_SESSION_WAIT_S=""
-  _dev_call_lock || return 1
-  if ! blob="$(_dev_blob_read)"; then
-    _dev_call_unlock
-    DEV_SESSION_REFUSAL="$DEV_SESSION_CODE_EXPIRED"
-    return 2
-  fi
-  if ! _dev_post "$DEV_SESSION_PATH_TOKEN" "{\"$DEV_SESSION_F_BLOB\":\"$blob\"}"; then
-    rc=1
-  elif [ "$DEV_HTTP_STATUS" = "200" ]; then
-    _dev_take_answer "$DEV_HTTP_BODY" || { _dev_blob_remove; rc=3; }
-  else
-    DEV_SESSION_REFUSAL="$(_dev_code)"
-    if _dev_in "$DEV_SESSION_REFUSAL" "$DEV_SESSION_CODES_FINAL"; then
-      _dev_blob_remove
-      rc=2
-    elif _dev_in "$DEV_SESSION_REFUSAL" "$DEV_SESSION_CODES_RATE"; then
-      DEV_SESSION_WAIT_S="$(_dev_wait_after_limit)"
-      rc=1
-    else
-      warn "$(_dev_refusal_line "$DEV_SESSION_REFUSAL")"
-      rc=1
-    fi
-  fi
-  _dev_call_unlock
-  return "$rc"
-}
-
-# ── Pairing (design 3.3) ───────────────────────────────────────────────────────────────────────
-# Open an address in the developer's browser. Returns 1 when this machine has no opener.
-_dev_open() {
-  if [ "$(uname -s)" = "Darwin" ] && command -v open >/dev/null 2>&1; then
-    open "$1" >/dev/null 2>&1
-  elif command -v xdg-open >/dev/null 2>&1; then
-    xdg-open "$1" >/dev/null 2>&1
-  else
-    return 1
-  fi
-}
-
-# This machine's name for the operator's list: hostname/os in the relay's character set (each
-# other byte is a "-"), cut to the relay's length.
-_dev_label() {
-  local label
-  label="$(hostname -s 2>/dev/null || hostname)/$(uname -s)"
-  label="$(printf '%s' "$label" | LC_ALL=C tr -c "$DEV_SESSION_LABEL_NOT" '-')"
-  printf '%s\n' "${label:0:$DEV_SESSION_LABEL_MAX}"
-}
-
-# Start a pairing, show the match number, open the door's consent page, then ask for the result
-# with signed requests until the relay gives the first token answer.
-dev_session_pair() {
-  local pem body pairing match consent state deadline told=0 page ticket
-  pem="$(openssl ec -in "$DEV_SESSION_KEY_FILE" -pubout 2>/dev/null | awk '{ printf "%s\\n", $0 }')" && [ -n "$pem" ] \
-    || { error "DEV_KEY_UNREADABLE: could not read the public key of $DEV_SESSION_KEY_FILE"; return 1; }
-  body="{\"$DEV_SESSION_F_PUBLIC_KEY\":\"$pem\",\"$DEV_SESSION_F_LABEL\":\"$(_dev_label)\"}"
-  _dev_post "$DEV_SESSION_PATH_PAIR_START" "$body" \
-    || { error "Developer session: no answer from $DEV_SESSION_DOOR (is the deployed dev app up?)"; return 1; }
-  [ "$DEV_HTTP_STATUS" = "200" ] || { error "$(_dev_refusal_line "$(_dev_code)")"; return 1; }
-  pairing="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_PAIRING")"
-  match="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_MATCH")"
-  consent="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_CONSENT")"
-  if ! [[ "$pairing" =~ ^[A-Za-z0-9_-]{16,128}$ ]] || ! [[ "$match" =~ ^[0-9]{3}-[0-9]{3}$ ]]; then
-    error "DEV_ANSWER_MALFORMED: the relay's pairing answer has no pairing id or match number"
-    return 1
-  fi
-  # Only the door's own consent page is opened, never another address from an answer.
-  page="$DEV_SESSION_DOOR$DEV_SESSION_PATH_PAIR_CONSENT?$DEV_SESSION_CONSENT_QUERY="
-  ticket="${consent#"$page"}"
-  if [ "$ticket" = "$consent" ] || ! _dev_is_sealed "$ticket"; then
-    error "DEV_CONSENT_URL_REFUSED: the relay's consent address is not $DEV_SESSION_DOOR$DEV_SESSION_PATH_PAIR_CONSENT; not opened"
-    return 1
-  fi
-  info "Developer session: sign in on the page that opens now: $consent"
-  echo ""
-  echo "      ==========================="
-  echo "        Match number:  $match"
-  echo "      ==========================="
-  echo ""
-  info "Type this number in the browser page that opens. Never type a number someone sent you."
-  _dev_open "$consent" || info "Open the page above in your browser."
-  deadline=$(( $(date +%s) + DEV_SESSION_PAIR_WAIT_S ))
-  body="{\"$DEV_SESSION_F_PAIRING\":\"$pairing\"}"
-  while :; do
-    if _dev_post "$DEV_SESSION_PATH_PAIR_STATUS" "$body"; then
-      if [ "$DEV_HTTP_STATUS" != "200" ]; then
-        _dev_in "$(_dev_code)" "$DEV_SESSION_CODES_RATE" || { error "$(_dev_refusal_line "$(_dev_code)")"; return 1; }
-        sleep "$(_dev_wait_after_limit)"
-      elif [ -n "$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_BLOB")" ]; then
-        _dev_take_answer "$DEV_HTTP_BODY" || return 1
-        info "Developer session: this machine is signed in (key ...${DEV_SESSION_FP: -8})"
-        return 0
-      else
-        state="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_STATE")"
-        case "$state" in
-          "$DEV_SESSION_STATE_STARTED") ;;
-          "$DEV_SESSION_STATE_PENDING")
-            [ "$told" -eq 1 ] || info "Developer session: this machine (key ...${DEV_SESSION_FP: -8}) waits for a cockpit operator's approval"
-            told=1 ;;
-          *) error "DEV_ANSWER_MALFORMED: the relay's pairing answer has no known state"; return 1 ;;
-        esac
-      fi
-    fi
-    if [ "$(date +%s)" -ge "$deadline" ]; then
-      error "DEV_PAIRING_TIMED_OUT: no confirmation in ${DEV_SESSION_PAIR_WAIT_S}s. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again"
-      return 1
-    fi
-    sleep "$DEV_SESSION_POLL_S"
-  done
-}
-
-# End the stored session at the cockpit (best effort) and remove it from this machine.
-_dev_end_stored() {
-  local blob
-  [ -e "$DEV_SESSION_BLOB_FILE" ] || return 0
-  _dev_call_lock || return 1
-  if blob="$(_dev_blob_read)"; then
-    if ! _dev_post "$DEV_SESSION_PATH_REVOKE" "{\"$DEV_SESSION_F_BLOB\":\"$blob\"}" || [ "$DEV_HTTP_STATUS" != "200" ] \
-       || printf '%s' "$DEV_HTTP_BODY" | grep -E "\"$DEV_SESSION_F_REVOKED\"[[:space:]]*:[[:space:]]*false" >/dev/null; then
-      warn "Developer session: the cockpit did not confirm the end of this machine's session: its access ends at the session's end or when the operator removes the machine"
-    fi
-  fi
-  _dev_blob_remove
-  _dev_call_unlock
-}
-
-# A session for this start. EACH start pairs: the developer signs in and confirms the match
-# number. The one exception: a refresher of this host runs and holds the stored session (a
-# container made again, a second checkout in the session). A stored session with NO live refresher
-# is ended and removed first: a copied key folder (key and blob) gives nothing without a sign-in.
-dev_session_obtain() {
-  local rc=0
-  if [ -e "$DEV_SESSION_BLOB_FILE" ]; then
-    if [ -n "$(_dev_loop_pid || true)" ]; then
-      dev_session_token || rc=$?
-      case "$rc" in
-        0) return 0 ;;
-        2) if ! _dev_in "$DEV_SESSION_REFUSAL" "$DEV_SESSION_CODES_PAIR_AGAIN"; then
-             error "$(_dev_refusal_line "$DEV_SESSION_REFUSAL")"
-             return 1
-           fi
-           info "Developer session: the session is over ($DEV_SESSION_REFUSAL): a new sign-in" ;;
-        *) error "Developer session: no usable answer from $DEV_SESSION_DOOR"; return 1 ;;
-      esac
-    else
-      info "Developer session: a session from an earlier start is ended; this start signs in again"
-      _dev_end_stored || return 1
-    fi
-  fi
-  dev_session_pair
-}
-
 # ── The compose: an overlay with checked, non-secret settings ──────────────────────────────────
 dev_session_write_overlay() {
-  local hosts
+  local hosts local_host
   dev_session_ports || return 1
+  local_host="$(_dev_local_host)" || { error "Developer session: this start has no local host name"; return 1; }
   dev_session_base_image || return 1
   # The UI's proxy calls backend:<port>; the container's health check calls localhost:<port>.
   hosts="backend:$DEV_SESSION_CONTAINER_PORT,localhost:$DEV_SESSION_CONTAINER_PORT"
@@ -738,7 +279,7 @@ dev_session_write_overlay() {
       echo "      AJNA_DEVELOPER_MODE: \"on\""
       echo "      AJNA_DEV_SESSION_FILE: $DEV_SESSION_DROP/$DEV_SESSION_FILE_NAME"
       echo "      AJNA_DEV_ALLOWED_HOSTS: \"$hosts\""
-      echo "      AJNA_DEV_ALLOWED_ORIGINS: \"http://$DEV_SESSION_ORG.$DEV_SESSION_APP.$DEV_SESSION_LOCAL_ZONE:$PORT_UI\""
+      echo "      AJNA_DEV_ALLOWED_ORIGINS: \"http://$local_host:$PORT_UI\""
       echo "      APP_NAME: \"$DEV_SESSION_APP\""
       echo "      IBEX_API_URL: \"$DEV_SESSION_API_URL\""
       echo "      IBEX_CELL_ID: \"$DEV_SESSION_CELL_ID\""
@@ -766,11 +307,13 @@ dev_session_dc() {
   local local_dir="$SCRIPT_DIR/.local" empty="$SCRIPT_DIR/.local/dev-session-empty" project lp="$PLUGINS_DIR"
   _dev_resume || return 1
   dev_session_ports || return 1
-  project="$DEV_SESSION_APP$DEV_SESSION_PROJECT_INFIX$(printf '%s' "$SCRIPT_DIR" | _sha256 | cut -c1-8)"
+  project="$(_dev_project)"
   mkdir -p "$empty/sdk" "$empty/bricks" "$empty/certs"
   _dev_empty_file "$local_dir/no-kit-key"
   _dev_empty_file "$local_dir/no-kit-env"
   if [ -d "$lp" ]; then lp="$(cd "$lp" && pwd)"; else lp="./local-plugins"; fi
+  (
+  _dev_unset_refused
   APP_IMAGE="$project-backend" \
   AJNA_BIND_ADDR="$DEV_SESSION_BIND_ADDR" \
   AJNA_KIT_RUNTIME_ENV="$local_dir/no-kit-env" \
@@ -791,6 +334,7 @@ dev_session_dc() {
   KIT_APP_CELL_ID="set-in-the-overlay" \
   KIT_DOOR_ZONE="$DEV_SESSION_LOCAL_ZONE" \
     docker compose -p "$project" -f "$COMPOSE_FILE" -f "$DEV_SESSION_OVERLAY" "$@"
+  )
 }
 
 # The label value of this machine's backends: app, organisation and the first 16 hex of the
@@ -846,12 +390,13 @@ _dev_open_entry() {
 # The local page's one-use secret: into this checkout's backend on stdin, then the browser opens
 # the entry address (the SDK sets the page's cookie from it and deletes the secret).
 _dev_enter() {
-  local cid secret url
+  local cid secret url local_host
+  local_host="$(_dev_local_host)" || { error "Developer session: this start has no local host name"; return 1; }
   cid="$(dev_session_dc ps -q backend)" && [ -n "$cid" ] \
     || { error "Developer session: the backend container is not running"; return 1; }
   secret="$(openssl rand -hex 32)" && [[ "$secret" =~ ^[0-9a-f]{64}$ ]] || return 1
   _platform_put "$cid" "$DEV_SESSION_ENTER_NAME" "$secret" || return 1
-  url="http://$DEV_SESSION_ORG.$DEV_SESSION_APP.$DEV_SESSION_LOCAL_ZONE:$PORT_UI$DEV_SESSION_ENTER_PATH"
+  url="http://$local_host:$PORT_UI$DEV_SESSION_ENTER_PATH"
   # The secret is in the address by design (one use). It is printed only on a machine with no
   # opener, where the developer must open it by hand.
   if _dev_open_entry "$url?k=$secret"; then
@@ -960,6 +505,7 @@ dev_session_start() {
   esac
   _dev_no_trace || return 1
   dev_session_bind_check || return 1
+  if [ -z "$door" ]; then door="$(_dev_default_door)" || return 1; fi
   dev_session_door "$door" || return 1
   dev_session_ports || return 1
   dev_session_env_check || return 1
@@ -975,7 +521,9 @@ dev_session_start() {
     return
   fi
   dev_session_key || return 1
+  _dev_pick_ports || return 1
   dev_session_obtain || return 1
+  _dev_local_new || return 1
   dev_session_write_overlay || return 1
   printf '%s\n' "$DEV_SESSION_DOOR" > "$DEV_SESSION_ACTIVE_FILE"
   # The backend starts ALONE first: its start waits for the session file, and the UI waits for
@@ -990,7 +538,7 @@ dev_session_start() {
   echo ""
   info "Developer mode: $DEV_SESSION_APP in the developer organisation $DEV_SESSION_ORG (data: cloud dev, through $DEV_SESSION_DOOR)"
   echo "  Backend  →  http://localhost:$PORT_BACKEND  (loopback only)"
-  echo "  UI       →  http://$DEV_SESSION_ORG.$DEV_SESSION_APP.$DEV_SESSION_LOCAL_ZONE:$PORT_UI"
+  echo "  UI       →  http://$(_dev_local_host):$PORT_UI  (this name is new at each start)"
   echo "  Stop     →  ./dev.sh stop  (it also ends the session of this machine)"
   # A new backend container has an empty tmpfs: a new entry secret, and the page opens again.
   _dev_enter
@@ -1006,7 +554,7 @@ dev_session_stop() {
   fi
   # A failed `down` must not keep the session alive: the end of the session goes on.
   dev_session_dc down || warn "Developer session: docker compose down failed; the session of this machine is ended all the same"
-  rm -f "$DEV_SESSION_ACTIVE_FILE" "$DEV_SESSION_OVERLAY"
+  rm -f "$DEV_SESSION_ACTIVE_FILE" "$DEV_SESSION_OVERLAY" "$DEV_SESSION_PORTS_FILE" "$DEV_SESSION_LOCAL_FILE"
   dev_session_key || warn "Developer session: this machine's key could not be read"
   others="$(_dev_backends 2>/dev/null || true)"
   if [ -n "$others" ]; then
@@ -1034,7 +582,7 @@ dev_session_status() {
   echo ""
   info "Developer mode: $DEV_SESSION_APP in $DEV_SESSION_ORG, through $DEV_SESSION_DOOR"
   echo "  Backend  →  http://localhost:$PORT_BACKEND"
-  echo "  UI       →  http://$DEV_SESSION_ORG.$DEV_SESSION_APP.$DEV_SESSION_LOCAL_ZONE:$PORT_UI"
+  echo "  UI       →  http://$(_dev_local_host || echo "<not started>"):$PORT_UI"
   pid="$(_dev_loop_pid || true)"
   if [ -n "$pid" ]; then
     echo "  Session  →  the refresher runs (process $pid)"

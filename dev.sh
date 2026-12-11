@@ -1268,6 +1268,7 @@ cmd_start() {
       --remote) IBEX_MODE=remote ;;
       --platform=*) AJNA_PLATFORM_HOST="${arg#--platform=}"; not_with="--platform" ;;
       --developer=*) developer="${arg#--developer=}"; developer_flag=1 ;;
+      --developer) developer_flag=1 ;;
       *)        svc="$arg" ;;
     esac
   done
@@ -1441,7 +1442,7 @@ cmd_restart() {
   # so --local / --remote are honored.
   local svc="" arg
   for arg in "$@"; do
-    case "$arg" in --local|--remote|--platform=*|--developer=*) ;; *) svc="$arg" ;; esac
+    case "$arg" in --local|--remote|--platform=*|--developer|--developer=*) ;; *) svc="$arg" ;; esac
   done
   cmd_stop "$svc" || true
   cmd_start "$@"
@@ -1763,11 +1764,12 @@ case "$CMD" in
     echo "  (default 'auto')   Use the local stack when present/cloneable, else remote"
     echo ""
     echo "Developer mode (start/restart): this app's backend and ui only, against cloud dev:"
-    echo "  --developer=https://<devorg>.<app host>"
-    echo "                     No kit, no AWS access. The first start makes this machine's key, shows"
-    echo "                     a match number and opens the sign-in page; an operator approves a new"
-    echo "                     machine one time. Not with --platform or --local. Loopback only."
-    echo "                     Ports: AJNA_DEV_PORT_BACKEND (8000), AJNA_DEV_PORT_UI (5173)."
+    echo "  --developer        The app's own developer door (.ajna/dev-door)."
+    echo "  --developer=https://<devorg>.<app>.<zone>"
+    echo "                     No kit, no AWS access. Each start shows a match number and opens the"
+    echo "                     sign-in page: type the number there. Your sign-in adds this machine."
+    echo "                     Not with --platform or --local. Loopback only. Ports: 8000 and 5173,"
+    echo "                     or the next free ones (AJNA_DEV_PORT_BACKEND, AJNA_DEV_PORT_UI).
     echo ""
     echo "Per-repo branches for pull/update (override via env var):"
     echo "  ajna-cloud-sdk → \$SDK_BRANCH (main)         ibex-db-lambda → \$IBEX_DB_BRANCH (develop)"
