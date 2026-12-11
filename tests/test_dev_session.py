@@ -677,7 +677,8 @@ def test_every_endpoint_header_and_field_name_is_defined_once_at_the_top():
     for literal in ("/api/v1/dev/relay", "X-Ajna-Dev-", "AJNA-DEV-REQ-V1", "pair/start", "pair/status", "pairing_id",
                     "public_key_pem", "consent_url", "session_exp", "data_api_url", "cell_id", '"blob"',
                     "grant_replayed", "session_expired", "machine_not_approved", "not_a_developer",
-                    "dev_relay_unavailable", "machine_limit", "expires_at", '"scope"'):
+                    "dev_relay_unavailable", "machine_limit", "expires_at", '"scope"', "retry_after", "revoked",
+                    "dev_org_not_ready", "dev_rate_limited", "match_wrong", "pairing_unknown"):
         assert literal in head and literal not in rest, literal
 
 
@@ -1004,3 +1005,84 @@ def test_the_session_file_is_owner_only_before_it_has_its_name():
     """The SDK refuses a session file that is not 0600: the mode is set on the .part file."""
     put = re.search(r"^_platform_put\(\) \{\n.*?^\}\n", (ROOT / "dev_platform.sh").read_text(), re.M | re.S).group(0)
     assert put.index("umask 077") < put.index(".part") < put.index("mv ")
+
+
+# ── the final relay contract (2b): typed match number, revoke answer, more refusal lines ──────
+def test_the_terminal_tells_the_developer_to_type_the_number_and_never_a_number_from_someone(tmp_path, relay):
+    r = relay(_pair_plan(_answer(_blob()), "p" * 32, states=()))
+    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }", "dev_session_pair"]))
+    assert "123-456" in out.stdout
+    assert "Type this number in the browser page that opens. Never type a number someone sent you." in out.stdout
+    assert "ONLY if it shows" not in out.stdout
+
+
+@pytest.mark.parametrize("code,status", [("match_wrong", 409), ("pairing_unknown", 404)])
+def test_a_pairing_that_ended_says_to_start_again(tmp_path, relay, code, status):
+    plan = _pair_plan({}, "p" * 32)
+    r = relay({**plan, f"{RELAY}/pair/status": [[200, {"state": "started"}], [status, {"code": code, "error": "x"}]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }",
+                                       "dev_session_pair && echo PAIRED"]))
+    assert "PAIRED" not in out.stdout and code in out.stderr
+    assert "this pairing has ended" in out.stderr and f"./dev.sh start --developer={DOOR} again" in out.stderr
+
+
+def test_a_revoke_that_ended_nothing_gives_one_warning_line(tmp_path, relay):
+    r = relay({f"{RELAY}/revoke": [[200, {"revoked": False}]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'", "_dev_end_stored"]))
+    lines = [x for x in out.stderr.splitlines() if "WARN" in x]
+    assert len(lines) == 1 and "ends at the session's end or when the operator removes the machine" in lines[0]
+    assert not (key_file(tmp_path).parent / "acme.devs.blob").exists()
+
+
+@pytest.mark.parametrize("answer", [{}, {"revoked": True}])
+def test_a_confirmed_revoke_gives_no_warning(tmp_path, relay, answer):
+    r = relay({f"{RELAY}/revoke": [[200, answer]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'", "_dev_end_stored"]))
+    assert "WARN" not in out.stderr and len(r.requests()) == 1
+
+
+MORE_LINES = [("dev_door_refused", "is not a developer door of acme"),
+              ("dev_org_not_ready", "developer access is not enabled for the organisation devs; ask the operator"),
+              ("env_mismatch", "is not the dev environment"),
+              ("dev_store_not_atomic", "Tell the platform operator"),
+              ("dev_sessions_unavailable", "Tell the platform operator"),
+              ("relay_proof_rate_limited", "Wait a minute"),
+              ("dev_rate_limited", "Wait a minute")]
+
+
+@pytest.mark.parametrize("code,words", MORE_LINES)
+def test_each_pass_through_refusal_has_its_own_line(tmp_path, code, words):
+    out = harness(tmp_path, f'dev_session_door "{DOOR}"; DEV_HTTP_STATUS=403; _dev_refusal_line {code}')
+    (line,) = out.stdout.splitlines()
+    assert code in line and words in line and "the relay refused the request" not in line
+
+
+@pytest.mark.parametrize("body,seconds", [('{"code":"dev_rate_limited","retry_after":7}', "7"),
+                                          ('{"code":"dev_rate_limited"}', "5"),
+                                          ('{"code":"dev_rate_limited","retry_after":99999}', "5"),
+                                          ('{"code":"dev_rate_limited","retry_after":"7; rm"}', "5"),
+                                          ('{"code":"dev_rate_limited","retry_after":0}', "5")])
+def test_the_wait_after_a_rate_limit_is_the_relays_number_when_it_is_a_sane_one(tmp_path, body, seconds):
+    out = harness(tmp_path, "DEV_HTTP_BODY=\"$BODY\"; _dev_wait_after_limit", env={"BODY": body})
+    assert out.stdout.strip() == seconds
+
+
+def test_a_rate_limited_pairing_poll_waits_and_goes_on(tmp_path, relay):
+    blob = _blob()
+    plan = _pair_plan(_answer(blob), "p" * 32, states=())
+    r = relay({**plan, f"{RELAY}/pair/status": [[429, {"code": "dev_rate_limited", "retry_after": 1}], [200, _answer(blob)]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }",
+                                       "dev_session_pair && echo PAIRED"]))
+    assert "PAIRED" in out.stdout, out.stderr
+    assert len(r.requests(f"{RELAY}/pair/status")) == 2
+
+
+def test_the_refresher_waits_the_relays_time_after_a_rate_limit(tmp_path, relay):
+    blobs = [_blob(), _blob()]
+    r = relay({f"{RELAY}/token": [[429, {"code": "dev_rate_limited", "retry_after": 1}], [200, _answer(blobs[1])],
+                                  [401, {"code": "session_expired", "error": "x"}]]})
+    out = harness(tmp_path, "\n".join([
+        use_stub(r.port), "DEV_SESSION_REFRESH_S=0", f"_dev_blob_write '{blobs[0]}'", "docker() { :; }",
+        'sleep() { echo "SLEEP $1"; }', f"DEV_SESSION_EXP={int(time.time()) + 3600}", "dev_session_loop"]))
+    assert [x for x in out.stdout.splitlines() if x.startswith("SLEEP")][:3] == ["SLEEP 0", "SLEEP 1", "SLEEP 0"]
+    assert [json.loads(q["body"])["blob"] for q in r.requests(f"{RELAY}/token")] == [blobs[0], blobs[0], blobs[1]]

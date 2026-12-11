@@ -221,8 +221,8 @@ platform checkout. `dev_session.sh` has the details.
 - **First start on a machine.** `dev.sh` makes a key for this machine
   (`~/.config/ajna/dev-session/machine.pem`, owner-only). Your sign-in adds the machine. You can
   have 2 machines for an app; an operator can remove an old one.
-- **Each start.** `dev.sh` shows a match number and opens the sign-in page. Confirm on the page
-  only if it shows the same number. Then `dev.sh` gets a data session token and gives it to the
+- **Each start.** `dev.sh` shows a match number and opens the sign-in page. Type the number on the page; never type a number that someone sent you.
+  Then `dev.sh` gets a data session token and gives it to the
   backend container. A background loop gets a new token every 4 minutes. The private key and the
   sealed session stay on this machine, outside every container. A start in a session that is
   active on this machine (a second checkout, a container made again) needs no new sign-in.

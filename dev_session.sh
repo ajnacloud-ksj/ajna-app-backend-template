@@ -87,6 +87,18 @@ DEV_SESSION_CODE_CLOCK="dev_request_stale"
 DEV_SESSION_CODE_NOT_DEVELOPER="not_a_developer"
 DEV_SESSION_CODE_UNAVAILABLE="dev_relay_unavailable"
 DEV_SESSION_CODE_MACHINE_LIMIT="machine_limit"
+DEV_SESSION_CODE_DOOR="dev_door_refused"
+DEV_SESSION_CODE_ORG_NOT_READY="dev_org_not_ready"
+DEV_SESSION_CODE_ENV="env_mismatch"
+# A pairing that ended: the wrong number too many times, or its time is over.
+DEV_SESSION_CODES_PAIRING_ENDED="match_wrong pairing_unknown"
+# The platform cannot serve developers: only an operator can act.
+DEV_SESSION_CODES_PLATFORM="dev_store_not_atomic dev_sessions_unavailable"
+# Too many requests: wait (the answer's retry_after seconds, when it has that field) and go on.
+DEV_SESSION_CODES_RATE="relay_proof_rate_limited dev_rate_limited"
+DEV_SESSION_F_RETRY_AFTER="retry_after"
+# revoke answers {} or {"revoked": true|false}; false = the cockpit ended nothing.
+DEV_SESSION_F_REVOKED="revoked"
 # Final refusals: the stored blob is of no more use, and the refresher stops.
 DEV_SESSION_CODES_FINAL="$DEV_SESSION_CODE_REPLAYED $DEV_SESSION_CODE_EXPIRED $DEV_SESSION_CODE_NOT_APPROVED grant_invalid $DEV_SESSION_CODE_NOT_DEVELOPER dev_blob_invalid machine_removed"
 # Final refusals after which `start` pairs again at once (a new sign-in gives a new session).
@@ -144,7 +156,7 @@ DEV_SESSION_LOG="$SCRIPT_DIR/.local/dev-session.log"
 DEV_SESSION_HOST=""; DEV_SESSION_DOOR=""; DEV_SESSION_BASE_URL=""; DEV_SESSION_ORG=""; DEV_SESSION_APP=""
 DEV_SESSION_ZONE=""; DEV_SESSION_SCOPE=""
 DEV_SESSION_FP=""; DEV_SESSION_ANSWER=""; DEV_SESSION_EXP=0; DEV_SESSION_API_URL=""; DEV_SESSION_CELL_ID=""
-DEV_SESSION_REFUSAL=""; DEV_HTTP_STATUS=""; DEV_HTTP_BODY=""
+DEV_SESSION_REFUSAL=""; DEV_HTTP_STATUS=""; DEV_HTTP_BODY=""; DEV_SESSION_WAIT_S=""
 DEV_SIG_TS=""; DEV_SIG_NONCE=""; DEV_SIG_B64=""
 DEV_SESSION_BLOB_FILE=""; DEV_SESSION_LOOP_LOCK=""; DEV_SESSION_CALL_LOCK=""
 
@@ -388,6 +400,15 @@ _dev_code() {
   printf '%s\n' "$code"
 }
 
+# How long to wait after a rate limit: the answer's own number when it is 1 to DEV_SESSION_GIVE_UP_S
+# seconds, else the usual retry time.
+_dev_wait_after_limit() {
+  local s
+  s="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_num "$DEV_SESSION_F_RETRY_AFTER")"
+  if [[ "$s" =~ ^[0-9]{1,4}$ ]] && [ "$s" -ge 1 ] && [ "$s" -le "$DEV_SESSION_GIVE_UP_S" ]; then printf '%s\n' "$s"
+  else printf '%s\n' "$DEV_SESSION_RETRY_S"; fi
+}
+
 _dev_in() {
   case " $2 " in *" $1 "*) return 0 ;; esac
   return 1
@@ -409,10 +430,24 @@ _dev_refusal_line() {
       echo "Developer session ($code): you have the maximum number of machines for $DEV_SESSION_APP. Ask the operator to remove an old machine. $again after that." ;;
     "$DEV_SESSION_CODE_UNAVAILABLE")
       echo "Developer session ($code): the deployed dev app at $DEV_SESSION_DOOR cannot serve developers now (HTTP ${DEV_HTTP_STATUS:-none}). Tell the platform operator. $again later." ;;
+    "$DEV_SESSION_CODE_DOOR")
+      echo "Developer session ($code): $DEV_SESSION_DOOR is not a developer door of $DEV_SESSION_APP. Use https://<developer organisation>.$DEV_SESSION_APP.<zone>." ;;
+    "$DEV_SESSION_CODE_ORG_NOT_READY")
+      echo "Developer session ($code): developer access is not enabled for the organisation $DEV_SESSION_ORG; ask the operator. $again after that." ;;
+    "$DEV_SESSION_CODE_ENV")
+      echo "Developer session ($code): the app at $DEV_SESSION_DOOR is not the dev environment. The developer mode works with a dev door only." ;;
     "$DEV_SESSION_CODE_CLOCK")
       echo "Developer session ($code): this machine's clock differs from the server's by more than 30 s. Set the clock. $again." ;;
     *)
-      echo "Developer session ($code): the relay refused the request (HTTP ${DEV_HTTP_STATUS:-none}). $again." ;;
+      if _dev_in "$code" "$DEV_SESSION_CODES_PAIRING_ENDED"; then
+        echo "Developer session ($code): this pairing has ended (a wrong number too many times, or its time is over). $again."
+      elif _dev_in "$code" "$DEV_SESSION_CODES_PLATFORM"; then
+        echo "Developer session ($code): the platform cannot serve developers now. Tell the platform operator. $again later."
+      elif _dev_in "$code" "$DEV_SESSION_CODES_RATE"; then
+        echo "Developer session ($code): too many requests. Wait a minute. $again."
+      else
+        echo "Developer session ($code): the relay refused the request (HTTP ${DEV_HTTP_STATUS:-none}). $again."
+      fi ;;
   esac
 }
 
@@ -526,7 +561,7 @@ _dev_take_answer() {
 # used), 1 (no answer, or a refusal that can pass: try again).
 dev_session_token() {
   local blob rc=0
-  DEV_SESSION_REFUSAL=""
+  DEV_SESSION_REFUSAL=""; DEV_SESSION_WAIT_S=""
   _dev_call_lock || return 1
   if ! blob="$(_dev_blob_read)"; then
     _dev_call_unlock
@@ -542,6 +577,9 @@ dev_session_token() {
     if _dev_in "$DEV_SESSION_REFUSAL" "$DEV_SESSION_CODES_FINAL"; then
       _dev_blob_remove
       rc=2
+    elif _dev_in "$DEV_SESSION_REFUSAL" "$DEV_SESSION_CODES_RATE"; then
+      DEV_SESSION_WAIT_S="$(_dev_wait_after_limit)"
+      rc=1
     else
       warn "$(_dev_refusal_line "$DEV_SESSION_REFUSAL")"
       rc=1
@@ -598,31 +636,36 @@ dev_session_pair() {
   fi
   info "Developer session: sign in on the page that opens now: $consent"
   echo ""
-  echo "      Match number:  $match"
+  echo "      ==========================="
+  echo "        Match number:  $match"
+  echo "      ==========================="
   echo ""
-  info "Confirm on the page ONLY if it shows this number."
+  info "Type this number in the browser page that opens. Never type a number someone sent you."
   _dev_open "$consent" || info "Open the page above in your browser."
   deadline=$(( $(date +%s) + DEV_SESSION_PAIR_WAIT_S ))
   body="{\"$DEV_SESSION_F_PAIRING\":\"$pairing\"}"
   while :; do
     if _dev_post "$DEV_SESSION_PATH_PAIR_STATUS" "$body"; then
-      [ "$DEV_HTTP_STATUS" = "200" ] || { error "$(_dev_refusal_line "$(_dev_code)")"; return 1; }
-      if [ -n "$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_BLOB")" ]; then
+      if [ "$DEV_HTTP_STATUS" != "200" ]; then
+        _dev_in "$(_dev_code)" "$DEV_SESSION_CODES_RATE" || { error "$(_dev_refusal_line "$(_dev_code)")"; return 1; }
+        sleep "$(_dev_wait_after_limit)"
+      elif [ -n "$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_BLOB")" ]; then
         _dev_take_answer "$DEV_HTTP_BODY" || return 1
         info "Developer session: this machine is signed in (key ...${DEV_SESSION_FP: -8})"
         return 0
+      else
+        state="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_STATE")"
+        case "$state" in
+          "$DEV_SESSION_STATE_STARTED") ;;
+          "$DEV_SESSION_STATE_PENDING")
+            [ "$told" -eq 1 ] || info "Developer session: this machine (key ...${DEV_SESSION_FP: -8}) waits for a cockpit operator's approval"
+            told=1 ;;
+          *) error "DEV_ANSWER_MALFORMED: the relay's pairing answer has no known state"; return 1 ;;
+        esac
       fi
-      state="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_STATE")"
-      case "$state" in
-        "$DEV_SESSION_STATE_STARTED") ;;
-        "$DEV_SESSION_STATE_PENDING")
-          [ "$told" -eq 1 ] || info "Developer session: this machine (key ...${DEV_SESSION_FP: -8}) waits for a cockpit operator's approval"
-          told=1 ;;
-        *) error "DEV_ANSWER_MALFORMED: the relay's pairing answer has no known state"; return 1 ;;
-      esac
     fi
     if [ "$(date +%s)" -ge "$deadline" ]; then
-      error "DEV_PAIRING_TIMED_OUT: no confirmation in ${DEV_SESSION_PAIR_WAIT_S}s. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again (after the operator's approval, if this machine is new)"
+      error "DEV_PAIRING_TIMED_OUT: no confirmation in ${DEV_SESSION_PAIR_WAIT_S}s. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again"
       return 1
     fi
     sleep "$DEV_SESSION_POLL_S"
@@ -635,9 +678,10 @@ _dev_end_stored() {
   [ -e "$DEV_SESSION_BLOB_FILE" ] || return 0
   _dev_call_lock || return 1
   if blob="$(_dev_blob_read)"; then
-    _dev_post "$DEV_SESSION_PATH_REVOKE" "{\"$DEV_SESSION_F_BLOB\":\"$blob\"}" \
-      && [ "$DEV_HTTP_STATUS" = "200" ] \
-      || warn "Developer session: the relay did not confirm the end of the stored session (it ends by itself at the session maximum)"
+    if ! _dev_post "$DEV_SESSION_PATH_REVOKE" "{\"$DEV_SESSION_F_BLOB\":\"$blob\"}" || [ "$DEV_HTTP_STATUS" != "200" ] \
+       || printf '%s' "$DEV_HTTP_BODY" | grep -E "\"$DEV_SESSION_F_REVOKED\"[[:space:]]*:[[:space:]]*false" >/dev/null; then
+      warn "Developer session: the cockpit did not confirm the end of this machine's session: its access ends at the session's end or when the operator removes the machine"
+    fi
   fi
   _dev_blob_remove
   _dev_call_unlock
@@ -863,7 +907,7 @@ dev_session_loop() {
          return 0 ;;
       3) _dev_tell "Developer session: the relay's answer could not be used. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again."
          return 0 ;;
-      *) failed_s=$((failed_s + DEV_SESSION_RETRY_S)); wait="$DEV_SESSION_RETRY_S"
+      *) wait="${DEV_SESSION_WAIT_S:-$DEV_SESSION_RETRY_S}"; failed_s=$((failed_s + wait))
          if [ "$failed_s" -ge "$DEV_SESSION_GIVE_UP_S" ]; then
            _dev_tell "Developer session: no answer from $DEV_SESSION_DOOR for ${DEV_SESSION_GIVE_UP_S}s. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again."
            return 0
