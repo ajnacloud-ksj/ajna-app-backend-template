@@ -49,7 +49,6 @@ DEV_SESSION_F_API_URL="data_api_url"
 DEV_SESSION_F_CELL="cell_id"
 DEV_SESSION_F_CODE="code"                  # a refusal's body is {"code": ..., "error": ...}
 DEV_SESSION_STATE_STARTED="started"
-DEV_SESSION_STATE_PENDING="machine_pending"
 # Refusal codes with their own line for the developer.
 DEV_SESSION_CODE_REPLAYED="grant_replayed"
 DEV_SESSION_CODE_EXPIRED="session_expired"
@@ -476,7 +475,7 @@ _dev_label() {
 # Start a pairing, show the match number, open the door's consent page, then ask for the result
 # with signed requests until the relay gives the first token answer.
 dev_session_pair() {
-  local pem body pairing match consent state deadline told=0 page ticket
+  local pem body pairing match consent state deadline page ticket
   pem="$(openssl ec -in "$DEV_SESSION_KEY_FILE" -pubout 2>/dev/null | awk '{ printf "%s\\n", $0 }')" && [ -n "$pem" ] \
     || { error "DEV_KEY_UNREADABLE: could not read the public key of $DEV_SESSION_KEY_FILE"; return 1; }
   body="{\"$DEV_SESSION_F_PUBLIC_KEY\":\"$pem\",\"$DEV_SESSION_F_LABEL\":\"$(_dev_label)\"}"
@@ -521,9 +520,6 @@ dev_session_pair() {
         state="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_STATE")"
         case "$state" in
           "$DEV_SESSION_STATE_STARTED") ;;
-          "$DEV_SESSION_STATE_PENDING")
-            [ "$told" -eq 1 ] || info "Developer session: this machine (key ...${DEV_SESSION_FP: -8}) waits for a cockpit operator's approval"
-            told=1 ;;
           *) error "DEV_ANSWER_MALFORMED: the relay's pairing answer has no known state"; return 1 ;;
         esac
       fi

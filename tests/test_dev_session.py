@@ -200,9 +200,9 @@ def test_a_relay_request_carries_the_four_headers_and_never_shows_the_blob_or_ke
 
 # ── 3. pairing ─────────────────────────────────────────────────────────────────────────────────
 
-def _pair_plan(answer: dict, pairing: str, states=("started", "machine_pending"), consent: str | None = None) -> dict:
+def _pair_plan(answer: dict, pairing: str, states=("started", "started"), consent: str | None = None) -> dict:
     return {
-        f"{RELAY}/pair/start": [[200, {"pairing_id": pairing, "match": "123-456", "expires_in": 600,
+        f"{RELAY}/pair/start": [[200, {"pairing_id": pairing, "match": "123-456", "expires_in": 300,
                                        "consent_url": consent or f"{DOOR}{RELAY}/pair/consent?p={pairing}"}]],
         f"{RELAY}/pair/status": [[200, {"state": s}] for s in states] + [[200, answer]],
     }
@@ -219,7 +219,6 @@ def test_pairing_shows_the_match_number_opens_the_consent_page_and_polls_with_si
     assert out.returncode == 0, out.stderr
     assert "123-456" in out.stdout
     assert f"OPENED {DOOR}{RELAY}/pair/consent?p={pairing}" in out.stdout
-    assert "waits for a cockpit operator" in out.stdout + out.stderr      # machine_pending, said once
     start = json.loads(r.requests(f"{RELAY}/pair/start")[0]["body"])
     key = key_file(tmp_path)
     assert start["public_key_pem"] == public_pem(key)
@@ -1281,3 +1280,14 @@ def test_an_app_name_that_cannot_be_a_host_label_is_refused(tmp_path, name):
 def test_a_code_the_cockpit_removed_has_no_line_of_its_own(tmp_path):
     """signin_too_old is not in the final contract: no constant and no text for it."""
     assert "signin_too_old" not in session_text()
+
+
+def test_the_retired_waiting_state_is_nowhere_and_is_not_a_known_state(tmp_path, relay):
+    """No operator approves a machine: the state name is not in the scripts, and an answer with it
+    is a malformed answer, not a wait."""
+    retired = "machine" + "_pending"
+    assert retired not in session_text() and "operator's approval" not in session_text()
+    r = relay(_pair_plan({}, "p" * 32, states=(retired,)))
+    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }",
+                                       "dev_session_pair"]))
+    assert out.returncode != 0 and "DEV_ANSWER_MALFORMED" in out.stdout + out.stderr
