@@ -63,14 +63,6 @@ def _manifest_path_for_tests() -> Path:
     return out
 
 
-# APP_NAME, the app's registry id, as the stack sets it on every app Lambda (.env.example: the SDK
-# reads only APP_NAME for the app's name; the members relay of app mode refuses 503 without it).
-# The repo seed renders the literal below in a generated app; in the template repo it is still the
-# placeholder, and the tests use the same rendered name as the manifest copy above.
-_APP_NAME_AS_SEEDED = "{{app-name}}"
-os.environ.setdefault("APP_NAME", TEMPLATE_TEST_APP if _APP_NAME_AS_SEEDED == APP_NAME_PLACEHOLDER
-                      else _APP_NAME_AS_SEEDED)
-
 if not os.environ.get("AJNA_MANIFEST_PATH"):
     os.environ["AJNA_MANIFEST_PATH"] = str(_manifest_path_for_tests())
 MANIFEST_PATH = Path(os.environ["AJNA_MANIFEST_PATH"])

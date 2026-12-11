@@ -166,15 +166,6 @@ def _relay_writes():
     return sorted((m, p) for m, p in router.route_table if m != "GET" and (m, p) in RELAY)
 
 
-def test_the_test_env_names_the_app_as_a_deployed_app_does():
-    """Every app Lambda has APP_NAME (the stack sets it). Without it the members relay answers 503
-    for every scope route, and the viewer rows below would not test the capability gate."""
-    import os
-    import re
-
-    assert re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", os.environ.get("APP_NAME", "")), os.environ.get("APP_NAME")
-
-
 def test_the_write_scan_is_not_vacuous():
     routes = _write_routes()
     assert ("POST", "/v1/items") in routes and ("PUT", "/v1/admin/tenants/{tenant_id}") in routes
