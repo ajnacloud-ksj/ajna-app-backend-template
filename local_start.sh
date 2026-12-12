@@ -12,13 +12,29 @@ set -eu
 
 reload_dirs="--reload-dir /var/task/src"
 
-# The local CA (the stack's TLS proxy: https://cockpit.localtest.me and the doors). Set only when
-# the bundle is there and not empty: a set-but-missing CA path makes every TLS client fail
-# (botocore included), so an app without the local stack keeps the system roots.
-if [ -s /certs/ca-bundle.pem ]; then
-  export REQUESTS_CA_BUNDLE=/certs/ca-bundle.pem SSL_CERT_FILE=/certs/ca-bundle.pem
-fi
+# >>> kit CA >>>
+# The CA the app trusts for the platform's TLS doors (cockpit, keycloak, the data cell's
+# ibexapi[-<region>].<zone>), declared by dev.sh as AJNA_KIT_CA, never guessed from a file:
+#   kit           the local kit's own CA (/certs, KIT_CERTS_DIR): required; missing = refused;
+#   public-roots  a remote platform with a publicly trusted certificate (AJNA_PLATFORM_TLS=acme):
+#                 the image's public roots.
+case "${AJNA_KIT_CA:-}" in
+  kit)
+    if [ ! -s /certs/ca-bundle.pem ]; then
+      echo "KIT_CA_BUNDLE_MISSING: /certs/ca-bundle.pem is missing or empty (the kit's CA, KIT_CERTS_DIR): refused" >&2
+      exit 1
+    fi
+    export REQUESTS_CA_BUNDLE=/certs/ca-bundle.pem SSL_CERT_FILE=/certs/ca-bundle.pem ;;
+  public-roots) ;;
+  *) echo "AJNA_KIT_CA='${AJNA_KIT_CA:-}': must be kit or public-roots (dev.sh sets it): refused" >&2
+     exit 1 ;;
+esac
+# <<< kit CA <<<
 
+# Developer mode (dev.sh dev_session.sh): the developer has no platform checkout, so nothing is
+# mounted at /ajna-cloud-sdk and /ajna-cloud-bricks. The app runs the libraries of its image, and
+# only src reloads. Every other mode installs the mounted checkouts, as below.
+if [ "${AJNA_DEVELOPER_MODE:-}" != "on" ]; then
 SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AJNA_CLOUD="${AJNA_SDK_VERSION:-0.0.0+local}" \
   pip install --quiet --no-deps --no-build-isolation -e /ajna-cloud-sdk
 # Watch the SDK and EVERY brick package it carries itself (bricks/<name>/ajna_brick_*:
@@ -53,6 +69,21 @@ for module, mount in ((ajna_cloud, "/ajna-cloud-sdk/"),
     if not where.startswith(mount):
         sys.exit(f"{module.__name__} is not the mounted checkout: {where}")
 PY
+fi
+
+# Developer mode: wait for the first session file that dev.sh streams into the tmpfs on docker
+# exec stdin, BEFORE the app or any command starts.
+if [ "${AJNA_DEVELOPER_MODE:-}" = "on" ]; then
+  # The image's SDK must have developer mode with the session's cockpit address (ajna-cloud >=
+  # 7.3.0). 7.2.0 takes COCKPIT_API_URL unchecked; older SDKs ignore the setting and read the
+  # kit's bricks from .env, so they would fail later with an unclear error.
+  if ! python -c "from ajna_cloud.developer_guard import COCKPIT_MISMATCH" 2>/dev/null; then
+    echo "DEV_SDK_TOO_OLD: the image's ajna-cloud SDK has no developer mode with the session's cockpit address (needs 7.3.0 or later); the compose's BASE_IMAGE is too old: refused" >&2
+    exit 1
+  fi
+  . /var/task/local_dev_session.sh
+  dev_session_wait || exit 1
+fi
 
 # Remote-platform mode (dev.sh dev_platform.sh): wait for the kit key and runtime env that dev.sh
 # streams into the tmpfs on docker exec stdin, and load them BEFORE the app or any command starts.

@@ -94,8 +94,11 @@ the org portal, never in the app. The contract: `docs/ROLES_MIGRATION.md` in ajn
 
 ```bash
 ./dev.sh setup               # first-time guided setup (.env files, SDK check)
-./dev.sh status              # running containers + ports
-./dev.sh logs [backend|ui]   # tail logs
+./dev.sh doctor [--developer]  # checks before a start: Docker, ghcr, arch, ports, opener, .env keys, SDK
+./dev.sh status              # mode, URLs, the health of each container, SDK (exit 1 when not healthy)
+./dev.sh logs [backend|ui|all] [-f] [--since 10m] [--tail N] [--errors]
+                             # one merged stream: the last 200 lines; -f follows;
+                             # --errors keeps error lines and whole tracebacks (paste them in a bug report)
 ./dev.sh restart backend     # rebuild + restart one service
 ./dev.sh stop                # stop everything
 ./dev.sh db-setup            # (re)create tables — idempotent
@@ -206,6 +209,73 @@ README one level up for the full add-an-entity cycle.
 
 ---
 
+## Developer mode: the app here, the platform in cloud dev
+
+```bash
+./dev.sh start --developer                                  # the door in .ajna/dev-door
+./dev.sh start --developer=https://<devorg>.<app>.<zone>    # or a door that you name
+```
+
+This mode starts only the backend and the UI of this app. The cockpit, the sign-in and the data
+service stay in cloud dev. You need Docker and a browser. You need no AWS access, no kit and no
+platform checkout. `dev_session.sh` and `dev_session_lib.sh` have the details.
+
+- **The door.** `<devorg>` is the developer organisation and `<app>` is this app. Put the door
+  of the app in `.ajna/dev-door` (one line, committed). The zone must be in
+  `.ajna/dev-door-zones` (a committed file of the app). No setting changes that list.
+- **First start on a computer.** `dev.sh` makes a key for this computer
+  (`~/.config/ajna/dev-session/machine.pem`, owner-only). Your sign-in adds the computer. You can
+  have 2 computers for an app. To remove an old one, use the portal (My account → Computers), or
+  ask an admin of the organisation. An owner or admin of the organisation adds developers in the
+  portal (Developers page): no other approval is necessary.
+- **Windows: WSL 2 only.** Run `dev.sh` in a WSL 2 shell. The scripts are bash, so native
+  Windows is not supported.
+- **Each start.** `dev.sh` shows a match number and opens the sign-in page. Type the number on the page; never type a number that someone sent you.
+  Then `dev.sh` gets a data session token and gives it to the
+  backend container. A background loop gets a new token every 4 minutes. The private key and the
+  sealed session stay on this machine, outside every container. A start in a session that is
+  active on this machine (a second checkout, a container made again) needs no new sign-in.
+- **Stop.** `./dev.sh stop` stops the containers and ends the session of this machine.
+- **The local page.** Its address is `http://<devorg>.<app>-<16 hex>.localhost:<port>`. The hex
+  part is new at each start. `dev.sh` prints the address and opens it.
+- **Limits.** The mode publishes on `127.0.0.1` only. It does not go with `--platform` or
+  `--local`. Database setup, scheduled jobs and webhooks are not available: test them on the
+  deployed dev app. A second checkout of the same app gets the next free ports; `dev.sh` prints
+  them. You can set them: `AJNA_DEV_PORT_BACKEND`, `AJNA_DEV_PORT_UI`.
+
+---
+
+## Template parity: one way to start every app
+
+Every app starts locally the same way. These files are the template's, unchanged:
+`dev.sh`, `dev_platform.sh`, `dev_session.sh`, `dev_session_lib.sh`, `local_start.sh`, `local_kit_key.sh`,
+`local_dev_session.sh`, `local_dev.py` and
+`docker-compose.local.yml`. The compose's `BASE_IMAGE` line is the one exception: it is the
+app's SDK pin. `ci/template_parity.py` checks it, and it fails naming the app and the file.
+
+- **Your own local settings** go in `local_dev_hooks.py`: `DISPLAY_NAME` (the dev server's title)
+  and `extend(app)` (app-only local routes, for example a static mount). `local_dev.py` imports
+  it; do not edit `local_dev.py`.
+- **`.gitignore`** must contain every line of the template's required block
+  (`# >>> ajna required (template parity) >>>`). Add your own lines anywhere else.
+- **The pin.** `.ajna/template-ref` is one line: the full template commit the app was born from
+  or last moved to. The seed writes it when it creates an app. The check fetches that commit (this
+  repo is public: no credentials).
+- **The latest release.** A release is a `vX.Y.Z` tag that `.github/workflows/release-tag.yml`
+  makes when a promotion merges to `main`. `--latest fail` refuses a pin that is not the latest
+  release's commit: run it on the app's promotion PR into `main`, so no app releases on an old
+  template. `--latest warn` prints the same finding as a named WARNING line and keeps the exit
+  code: run it on develop, so a new template release never breaks every app's daily CI at once.
+- **Moving from release N to N+1** is one PR in the app: copy N+1's files and write N+1's commit
+  into `.ajna/template-ref`.
+- **Report mode** (`--template <path|commit>`) compares with a given template and reads no pin.
+
+```bash
+python3 ci/template_parity.py --latest warn               # develop: parity + a lag warning
+python3 ci/template_parity.py --latest fail               # promotion: parity + the latest pin
+python3 ci/template_parity.py --template <path|commit>    # report against a given template
+```
+
 ## Environment variables
 
 | Variable | Purpose |
@@ -214,7 +284,7 @@ README one level up for the full add-an-entity cycle.
 | `TENANT_ID` | The host's own tenant, for its shared system client only (a request's tenant is `X-Tenant-ID`) |
 | `DB_NAMESPACE` | IbexDB namespace (`default`); in per-app mode the SDK uses the app namespace instead |
 | `AJNA_DATA_AREA` | `per-app` — tenant data in `{tenant}_{app namespace}` (the default for new apps, same as the deployed app) |
-| `APP_NAME` | `{{app-name}}` — the cockpit app name; gives the per-app namespace |
+| `APP_NAME` | Not in `.env`. The app's registry id (the cockpit app name; gives the per-app namespace) is the one value line of `.ajna/app-name`; `dev.sh` passes it to the containers |
 | `AUTH_MODE` | `cognito` |
 | `COGNITO_USER_POOL_ID` / `COGNITO_CLIENT_ID` / `COGNITO_REGION` | Cognito pool (session token verification) |
 | `APP_PREFIX` | `{{app-name}}` — the app's name, from the cockpit's app record |

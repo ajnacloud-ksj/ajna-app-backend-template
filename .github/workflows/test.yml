@@ -21,7 +21,8 @@ name: Tests
 # runner project `ajna-gha-runner-dev-<repo>` (AWS account 808527335982, ap-south-1) when the
 # repo variable CI_ON_CODEBUILD is 'true' (set by the ghrunner-dev stack): one ephemeral build
 # per job, ARM Amazon Linux 2023 standard 3.0, `instance-size:small` (the suite runs in seconds,
-# in one process). No Docker: the runner project is unprivileged.
+# in one process). The project is unprivileged, but a Docker daemon still answers there: the live
+# Docker tests run, and they pull from public.ecr.aws, never Docker Hub (AJNA_TEST_*_IMAGE below).
 #
 # CODEARTIFACT, AND ONLY CODEARTIFACT, FOR ajna-cloud. The suite needs the private base SDK
 # `ajna-cloud`, which is NOT on public PyPI and must never come from it (dependency confusion).
@@ -82,6 +83,11 @@ jobs:
       CA_DOMAIN_OWNER: "808527335982"
       CA_REPO: ajna-pypi
       CA_REGION: ap-south-1
+      # The live Docker tests (tests/test_dev_platform.py) pull public.ecr.aws's copy of the Docker
+      # official images (same digests), never Docker Hub: its anonymous pull limit failed this job
+      # (ajna-app-infra#2077). Unset on a developer's machine: today's names.
+      AJNA_TEST_PYTHON_IMAGE: public.ecr.aws/docker/library/python:3.12-alpine
+      AJNA_TEST_ALPINE_IMAGE: public.ecr.aws/docker/library/alpine:3.20
     steps:
       # No-op on a GitHub-hosted runner; fails closed for a fork pull request on CodeBuild.
       - uses: ajnacloud-ksj/ajna-github-workflows/.github/actions/codebuild-guard@d946f95c269cea0379b76bfb5e874b6bf9d23b6e
@@ -157,6 +163,9 @@ jobs:
     env:
       AWS_EC2_METADATA_DISABLED: "true"
       PIP_CONFIG_FILE: /dev/null
+      # As in the job above (ajna-app-infra#2077).
+      AJNA_TEST_PYTHON_IMAGE: public.ecr.aws/docker/library/python:3.12-alpine
+      AJNA_TEST_ALPINE_IMAGE: public.ecr.aws/docker/library/alpine:3.20
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

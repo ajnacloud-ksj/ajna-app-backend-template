@@ -122,9 +122,11 @@ platform_read() {
   done <<< "$env_text"
   # The door stamps the origin header with this secret, and the SDK refuses a request without
   # it. Without the secret any tailnet peer could call the backend directly on its port.
-  printf '%s\n' "$env_text" | grep -qE '^AJNA_ORIGIN_VERIFY_SECRET=.+' \
+  # Here-strings and parameter expansion, never a pipe into grep -q / head: under pipefail the
+  # writer can take SIGPIPE and a good env would be refused at random (template #107).
+  grep -qE '^AJNA_ORIGIN_VERIFY_SECRET=.+' <<< "$env_text" \
     || { error "Remote platform: the kit's runtime.env has no AJNA_ORIGIN_VERIFY_SECRET: refused (the backend would answer any tailnet peer)"; return 1; }
-  [[ "$(printf '%s\n' "$pem" | head -1)" =~ ^-----BEGIN\ [A-Z\ ]*PRIVATE\ KEY-----$ ]] \
+  [[ "${pem%%$'\n'*}" =~ ^-----BEGIN\ [A-Z\ ]*PRIVATE\ KEY-----$ ]] \
     && [[ "$(printf '%s\n' "$pem" | tail -1)" =~ ^-----END\ [A-Z\ ]*PRIVATE\ KEY-----$ ]] \
     || { error "Remote platform: runtime.pem on $host is not a PEM private key (refused)"; return 1; }
   PLATFORM_RUNTIME_ENV="$env_text"
@@ -135,7 +137,7 @@ platform_read() {
 # values are refused (one fact, one value).
 platform_zone() {
   local kit_zone zone
-  kit_zone="$(printf '%s\n' "$PLATFORM_RUNTIME_ENV" | sed -n 's/^AJNA_SIGNIN_ZONE=//p' | head -1)"
+  kit_zone="$(awk -v k=AJNA_SIGNIN_ZONE= 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' <<< "$PLATFORM_RUNTIME_ENV")"
   zone="${AJNA_LOCAL_ZONE:-$kit_zone}"
   [ -n "$zone" ] || { error "Remote platform: no zone (set AJNA_LOCAL_ZONE, or the kit's AJNA_SIGNIN_ZONE)"; return 1; }
   if [ -n "$kit_zone" ] && [ "$zone" != "$kit_zone" ]; then
@@ -153,7 +155,7 @@ platform_bind_addr() {
   if [ -z "$addr" ]; then
     for cli in tailscale /Applications/Tailscale.app/Contents/MacOS/Tailscale; do
       command -v "$cli" >/dev/null 2>&1 || [ -x "$cli" ] || continue
-      addr="$("$cli" ip -4 2>/dev/null | head -1)" && [ -n "$addr" ] && break
+      addr="$("$cli" ip -4 2>/dev/null | awk 'NR == 1')" && [ -n "$addr" ] && break
     done
   fi
   _is_tailnet_ipv4 "$addr" \
@@ -220,7 +222,7 @@ platform_deliver() {
 platform_record_settings_check() {
   local key kit_value env_value
   for key in $KIT_RECORD_SETTINGS; do
-    kit_value="$(printf '%s\n' "$PLATFORM_RUNTIME_ENV" | sed -n "s/^$key=//p" | head -1 | tr -d ' ')"
+    kit_value="$(awk -v k="$key=" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' <<< "$PLATFORM_RUNTIME_ENV" | tr -d ' ')"
     [ -n "$kit_value" ] || { error "The platform's runtime.env has no $key"; return 1; }
     env_value="$(_env_val "$key" "$BACKEND_ENV" | tr -d ' ')"
     if [ -n "$env_value" ] && [ "$env_value" != "$kit_value" ]; then

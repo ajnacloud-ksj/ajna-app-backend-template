@@ -1,5 +1,4 @@
 # Python
-__pycache__/
 *.py[cod]
 *$py.class
 *.so
@@ -19,7 +18,6 @@ lib64/
 !src/lib/
 
 # Virtual environments
-.env
 .venv
 env/
 venv/
@@ -46,7 +44,6 @@ htmlcov/
 nosetests.xml
 coverage.xml
 *.cover
-.pytest_cache/
 
 # mypy
 .mypy_cache/
@@ -71,14 +68,15 @@ logs/
 local_settings.py
 secrets.json
 
-# SDK wheel (downloaded by CI)
-*.whl
-
-# Local dev harness state
-.dev_ports
-
-# Playwright MCP artifacts
-.playwright-mcp/
-
-# Local-only state made by dev.sh (empty mount points). Never commit.
+# >>> ajna required (template parity) >>>
+# Every app's .gitignore must contain these lines (ci/template_parity.py). They are the
+# files the local stack, dev.sh and the tests write into the checkout. Add your own lines
+# anywhere else in this file.
 .local/
+.dev_ports
+.env
+*.whl
+.playwright-mcp/
+__pycache__/
+.pytest_cache/
+# <<< ajna required <<<
