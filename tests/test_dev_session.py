@@ -998,14 +998,14 @@ def test_no_developer_text_sends_the_developer_to_the_operator_for_people_or_com
         assert retired not in text, retired
 
 
-_PRINTED = re.compile(r'\b(?:info|warn|error|echo)\s+"((?:[^"\\]|\\.)*)"')
+_PRINTED = re.compile(r'\b(?:info|warn|error|echo|_dx_check\s+\w+\s+\S+)\s+"((?:[^"\\]|\\.)*)"')
 
 
 def test_every_printed_developer_message_says_computer_not_machine():
     """Vocabulary rule (owner 2026-12-12): the developer reads "computer". Code names
     (machine_limit, machine.pem, variables) are not printed words and stay."""
     found = []
-    for path in (SESSION_SH, SESSION_LIB):
+    for path in (SESSION_SH, SESSION_LIB, ROOT / "dev.sh", ROOT / "dev_dx.sh"):
         for number, line in enumerate(path.read_text().splitlines(), 1):
             if line.lstrip().startswith("#"):
                 continue
