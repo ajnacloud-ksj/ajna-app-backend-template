@@ -998,6 +998,24 @@ def test_no_developer_text_sends_the_developer_to_the_operator_for_people_or_com
         assert retired not in text, retired
 
 
+_PRINTED = re.compile(r'\b(?:info|warn|error|echo)\s+"((?:[^"\\]|\\.)*)"')
+
+
+def test_every_printed_developer_message_says_computer_not_machine():
+    """Vocabulary rule (owner 2026-12-12): the developer reads "computer". Code names
+    (machine_limit, machine.pem, variables) are not printed words and stay."""
+    found = []
+    for path in (SESSION_SH, SESSION_LIB):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            for text in _PRINTED.findall(line):
+                words = re.sub(r"\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|machine[_.][a-z]+", "", text)
+                if re.search(r"\bmachines?\b", words, re.IGNORECASE):
+                    found.append(f"{path.name}:{number}: {text}")
+    assert not found, "\n".join(found)
+
+
 def test_the_readme_says_windows_means_wsl_2_only():
     """D9 (owner 2026-12-12)."""
     readme = (ROOT / "README.md").read_text()

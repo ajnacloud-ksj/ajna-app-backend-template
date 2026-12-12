@@ -191,8 +191,8 @@ dev_session_key() {
         && chmod 600 "$key.part.$$" && ln "$key.part.$$" "$key" ) 2>/dev/null || true
     # `ln` never replaces a key: when another start made one in between, that key stays and is used.
     rm -f "$key.part.$$"
-    [ -e "$key" ] || { error "DEV_KEY_NOT_MADE: could not make this machine's key in $dir (openssl)"; return 1; }
-    info "Developer session: this machine's key is in $dir (it never leaves this machine)"
+    [ -e "$key" ] || { error "DEV_KEY_NOT_MADE: could not make this computer's key in $dir (openssl)"; return 1; }
+    info "Developer session: this computer's key is in $dir (it never leaves this computer)"
   fi
   if ! _dev_perms_are "$dir" "drwx------" || ! _dev_perms_are "$key" "-rw-------" \
      || ! _dev_owned_by_me "$dir" || ! _dev_owned_by_me "$key"; then
@@ -508,7 +508,7 @@ dev_session_pair() {
         sleep "$(_dev_wait_after_limit)"
       elif [ -n "$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_BLOB")" ]; then
         _dev_take_answer "$DEV_HTTP_BODY" || return 1
-        info "Developer session: this machine is signed in (key ...${DEV_SESSION_FP: -8})"
+        info "Developer session: this computer is signed in (key ...${DEV_SESSION_FP: -8})"
         return 0
       else
         state="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_STATE")"
@@ -534,7 +534,7 @@ _dev_end_stored() {
   if blob="$(_dev_blob_read)"; then
     if ! _dev_post "$DEV_SESSION_PATH_REVOKE" "{\"$DEV_SESSION_F_BLOB\":\"$blob\"}" || [ "$DEV_HTTP_STATUS" != "200" ] \
        || printf '%s' "$DEV_HTTP_BODY" | grep -E "\"$DEV_SESSION_F_REVOKED\"[[:space:]]*:[[:space:]]*false" >/dev/null; then
-      warn "Developer session: the cockpit did not confirm the end of this machine's session: its access ends at the session's end or when this computer is removed in the portal (My account → Computers)"
+      warn "Developer session: the cockpit did not confirm the end of this computer's session: its access ends at the session's end or when this computer is removed in the portal (My account → Computers)"
     fi
   fi
   _dev_blob_remove
