@@ -453,14 +453,11 @@ dev_session_token() {
 
 # ── Pairing (design 3.3) ───────────────────────────────────────────────────────────────────────
 # Open an address in the developer's browser. Returns 1 when this machine has no opener.
+# The opener is dev_dx.sh's dx_opener: open (macOS), wslview (WSL), xdg-open (Linux).
 _dev_open() {
-  if [ "$(uname -s)" = "Darwin" ] && command -v open >/dev/null 2>&1; then
-    open "$1" >/dev/null 2>&1
-  elif command -v xdg-open >/dev/null 2>&1; then
-    xdg-open "$1" >/dev/null 2>&1
-  else
-    return 1
-  fi
+  local opener
+  opener="$(dx_opener)" || return 1
+  "$opener" "$1" >/dev/null 2>&1
 }
 
 # This machine's name for the operator's list: hostname/os in the relay's character set (each
@@ -497,11 +494,8 @@ dev_session_pair() {
     return 1
   fi
   info "Developer session: sign in on the page that opens now: $consent"
-  echo ""
-  echo "      ==========================="
-  echo "        Match number:  $match"
-  echo "      ==========================="
-  echo ""
+  # On the terminal even when stdout is a pipe (dev_dx.sh): a | tee hid it (2026-12-12).
+  dx_match_box "$match"
   info "Type this number in the browser page that opens. Never type a number someone sent you."
   info "You have $((DEV_SESSION_PAIR_WAIT_S / 60)) minutes."
   _dev_open "$consent" || info "Open the page above in your browser."

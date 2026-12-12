@@ -370,9 +370,37 @@ _dev_backends() {
   done <<< "$listed"
 }
 
-# Hand the session (the token answer without the blob) to each running backend, on stdin.
+# The running backend of THIS checkout only (its compose project, <app>-dev-<8 hex of the path>):
+# with two worktrees, a start waits on its own backend, never on the other checkout's.
+_dev_own_backends() {
+  local value
+  value="$(_dev_label_value)" || return 1
+  docker ps --filter "label=$DEV_SESSION_LABEL=$value" \
+    --filter "label=com.docker.compose.service=backend" \
+    --filter "label=com.docker.compose.project=$(_dev_project)" --format '{{.ID}}'
+}
+
+# A backend container that exits at its start (state not running, or restarted already): its
+# compose restart policy brings it back, so the start would see only a failed handover. Then its
+# OWN last error lines are shown (DEV_SDK_TOO_OLD is local_start.sh's line, not dev.sh's).
+_dev_backend_exiting() {
+  local state
+  state="$(docker inspect -f '{{.State.Status}} {{.RestartCount}}' "$1" 2>/dev/null)" || state="gone 0"
+  [ "${state%% *}" != "running" ] || [ "${state#* }" != "0" ]
+}
+
+_dev_backend_errors() {
+  error "DEV_BACKEND_EXITING: the backend container exits at its start; its last error lines:"
+  dx_container_last_errors "$1" >&2
+  error "  More: ./dev.sh logs backend --errors; checks: ./dev.sh doctor --developer; refused"
+}
+
+# Hand the session (the token answer without the blob) to each running backend, on stdin. Never
+# with no answer loaded: an empty session file would end the running backend's session.
 dev_session_deliver() {
   local cids cid failed=0
+  [ -n "${DEV_SESSION_ANSWER:-}" ] \
+    || { error "DEV_SESSION_NO_ANSWER: no session answer is loaded, so nothing is handed over"; return 1; }
   cids="$(_dev_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
   for cid in $cids; do
     _platform_put "$cid" "$DEV_SESSION_FILE_NAME" "$DEV_SESSION_ANSWER" \
@@ -389,7 +417,7 @@ DEV_SESSION_DELIVER_POLL_S="${DEV_SESSION_DELIVER_POLL_S:-2}"
 dev_session_deliver_first() {
   local cids="" waited=0
   while :; do
-    cids="$(_dev_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
+    cids="$(_dev_own_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
     [ -n "$cids" ] && break
     if [ "$waited" -ge "$DEV_SESSION_DELIVER_WAIT_S" ]; then
       error "DEV_BACKEND_NOT_FOUND: no running backend container of this machine after ${DEV_SESSION_DELIVER_WAIT_S}s, so the session was not handed over. Check: docker ps -a, then ./dev.sh logs backend; refused"
@@ -398,7 +426,11 @@ dev_session_deliver_first() {
     sleep "$DEV_SESSION_DELIVER_POLL_S"
     waited=$((waited + DEV_SESSION_DELIVER_POLL_S))
   done
-  dev_session_deliver
+  if _dev_backend_exiting "${cids%%$'\n'*}"; then _dev_backend_errors "${cids%%$'\n'*}"; return 1; fi
+  if ! dev_session_deliver; then
+    if _dev_backend_exiting "${cids%%$'\n'*}"; then _dev_backend_errors "${cids%%$'\n'*}"; fi
+    return 1
+  fi
 }
 
 # Wait until the backend container reports healthy (its compose health check), before the ui
@@ -408,7 +440,7 @@ DEV_SESSION_HEALTH_WAIT_S="${DEV_SESSION_HEALTH_WAIT_S:-300}"
 DEV_SESSION_HEALTH_POLL_S="${DEV_SESSION_HEALTH_POLL_S:-2}"
 dev_session_wait_healthy() {
   local cids cid state status health waited=0
-  cids="$(_dev_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
+  cids="$(_dev_own_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
   cid="${cids%%$'\n'*}"
   [ -n "$cid" ] || { error "DEV_BACKEND_NOT_FOUND: no running backend container of this machine. Check: docker ps -a, then ./dev.sh logs backend; refused"; return 1; }
   info "Developer session: waiting for the backend to be healthy (up to ${DEV_SESSION_HEALTH_WAIT_S}s)"
@@ -417,11 +449,15 @@ dev_session_wait_healthy() {
     status="${state%% *}"; health="${state#* }"
     if [ "$status" != "running" ]; then
       error "DEV_BACKEND_NOT_RUNNING: the backend container is '${status:-gone}', not running. Check: ./dev.sh logs backend; refused"
+      error "  Its last error lines:"
+      dx_container_last_errors "$cid" >&2
       return 1
     fi
     [ "$health" = "healthy" ] && return 0
     if [ "$waited" -ge "$DEV_SESSION_HEALTH_WAIT_S" ]; then
       error "DEV_BACKEND_NOT_HEALTHY: the backend is not healthy after ${DEV_SESSION_HEALTH_WAIT_S}s (health: ${health:-none}). Check: ./dev.sh logs backend; refused"
+      error "  Its last error lines:"
+      dx_container_last_errors "$cid" >&2
       return 1
     fi
     sleep "$DEV_SESSION_HEALTH_POLL_S"; waited=$((waited + DEV_SESSION_HEALTH_POLL_S))
@@ -577,14 +613,17 @@ dev_session_start() {
   fi
   if [ "$svc" = "ui" ]; then
     dev_session_active || { error "The developer mode's ui needs the backend first: ./dev.sh start --developer=$door"; return 1; }
-    # The ui alone: never recreate the backend that holds the session (--no-deps).
+    # The ui alone: never recreate the backend that holds the session (--no-deps). Nothing is
+    # handed over: the backend keeps its session, and no key or answer is loaded on this path.
     dev_session_dc up -d --build --no-deps ui || return 1
-    dev_session_deliver || warn "Developer session: the session could not be handed over again (the refresher retries)"
     return
   fi
   dev_session_key || return 1
   _dev_pick_ports || return 1
   dev_session_obtain || return 1
+  # The session end (a unix time, no secret) for ./dev.sh status (dev_dx.sh).
+  mkdir -p "$SCRIPT_DIR/.local"
+  printf '%s\n' "$DEV_SESSION_EXP" > "$DX_SESSION_EXP_FILE"
   _dev_local_new || return 1
   dev_session_write_overlay || return 1
   printf '%s\n' "$DEV_SESSION_DOOR" > "$DEV_SESSION_ACTIVE_FILE"
@@ -604,9 +643,10 @@ dev_session_start() {
   dev_session_spawn
   echo ""
   info "Developer mode: $DEV_SESSION_APP in the developer organisation $DEV_SESSION_ORG (data: cloud dev, through $DEV_SESSION_DOOR)"
-  echo "  Backend  →  http://localhost:$PORT_BACKEND  (loopback only)"
-  echo "  UI       →  http://$(_dev_local_host):$PORT_UI  (this name is new at each start)"
-  echo "  Stop     →  ./dev.sh stop  (it also ends the session of this machine)"
+  # The one box to read (dev_dx.sh): also on the terminal when stdout is a pipe. The UI name is
+  # new at each start; ./dev.sh stop also ends the session of this machine.
+  dx_summary_box "$(dx_mode_label developer)" "http://$(_dev_local_host):$PORT_UI" \
+    "http://localhost:$PORT_BACKEND" "$(dx_backend_health "$(_dev_project)")" "$(dx_session_end_text "$DEV_SESSION_EXP")"
   # A new backend container has an empty tmpfs: a new entry secret, and the page opens again.
   _dev_enter
 }
@@ -621,7 +661,7 @@ dev_session_stop() {
   fi
   # A failed `down` must not keep the session alive: the end of the session goes on.
   dev_session_dc down || warn "Developer session: docker compose down failed; the session of this machine is ended all the same"
-  rm -f "$DEV_SESSION_ACTIVE_FILE" "$DEV_SESSION_OVERLAY" "$DEV_SESSION_PORTS_FILE" "$DEV_SESSION_LOCAL_FILE"
+  rm -f "$DEV_SESSION_ACTIVE_FILE" "$DEV_SESSION_OVERLAY" "$DEV_SESSION_PORTS_FILE" "$DEV_SESSION_LOCAL_FILE" "$DX_SESSION_EXP_FILE"
   dev_session_key || warn "Developer session: this machine's key could not be read"
   others="$(_dev_backends 2>/dev/null || true)"
   if [ -n "$others" ]; then
@@ -642,14 +682,18 @@ dev_session_stop() {
 }
 
 dev_session_status() {
-  local pid
+  local pid rc=0
   _dev_no_trace || return 1
   _dev_resume || return 1
-  dev_session_dc ps
+  dev_session_ports || return 1
+  echo "Mode: $(dx_mode_label developer)"
+  dx_status_table "$(_dev_project)" || rc=$?
+  dx_status_sdk "$(_dev_project)"
   echo ""
   info "Developer mode: $DEV_SESSION_APP in $DEV_SESSION_ORG, through $DEV_SESSION_DOOR"
   echo "  Backend  →  http://localhost:$PORT_BACKEND"
   echo "  UI       →  http://$(_dev_local_host || echo "<not started>"):$PORT_UI"
+  echo "  Ends     →  $(dx_session_end_text "$(cat "$DX_SESSION_EXP_FILE" 2>/dev/null || true)")"
   pid="$(_dev_loop_pid || true)"
   if [ -n "$pid" ]; then
     echo "  Session  →  the refresher runs (process $pid)"
@@ -657,4 +701,5 @@ dev_session_status() {
     echo "  Session  →  the refresher does NOT run: ./dev.sh start --developer=$DEV_SESSION_DOOR"
     [ ! -s "$DEV_SESSION_LOG" ] || echo "  Last line of its log: $(awk 'END { print }' "$DEV_SESSION_LOG")"
   fi
+  return "$rc"
 }

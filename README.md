@@ -94,8 +94,11 @@ the org portal, never in the app. The contract: `docs/ROLES_MIGRATION.md` in ajn
 
 ```bash
 ./dev.sh setup               # first-time guided setup (.env files, SDK check)
-./dev.sh status              # running containers + ports
-./dev.sh logs [backend|ui]   # tail logs
+./dev.sh doctor [--developer]  # checks before a start: Docker, ghcr, arch, ports, opener, .env keys, SDK
+./dev.sh status              # mode, URLs, the health of each container, SDK (exit 1 when not healthy)
+./dev.sh logs [backend|ui|all] [-f] [--since 10m] [--tail N] [--errors]
+                             # one merged stream: the last 200 lines; -f follows;
+                             # --errors keeps error lines and whole tracebacks (paste them in a bug report)
 ./dev.sh restart backend     # rebuild + restart one service
 ./dev.sh stop                # stop everything
 ./dev.sh db-setup            # (re)create tables — idempotent

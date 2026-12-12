@@ -1303,8 +1303,11 @@ def test_every_shell_file_of_the_start_parses(name):
 
 # ── 3b. the first handover at start: wait for the backend, never skip silently ─────────────────
 
-_NO_BACKEND_STUB = ('_dev_backends() {{ local n; n=$(cat "{d}/tries" 2>/dev/null || echo 0); echo $((n + 1)) > "{d}/tries";'
+_NO_BACKEND_STUB = ('_dev_own_backends() {{ local n; n=$(cat "{d}/tries" 2>/dev/null || echo 0); echo $((n + 1)) > "{d}/tries";'
                     ' [ "$n" -ge {after} ] && echo cid1; return 0; }};'
+                    ' _dev_backends() {{ echo cid1; }};'
+                    ' docker() {{ [ "$1" = inspect ] && echo "running 0"; return 0; }};'
+                    ' DEV_SESSION_ANSWER=answer;'
                     ' _platform_put() {{ echo "PUT $1" >> "{d}/put.log"; }}')
 
 
@@ -1344,10 +1347,98 @@ def test_the_ui_is_started_alone_so_the_backend_with_the_session_is_never_recrea
     assert all(u.split("||")[0].rstrip().endswith((" backend", " ui", " backend \\")) for u in ups), ups
 
 
-def test_the_session_is_handed_over_again_after_the_ui_start():
+# What dev_session_start needs around it, for a behaviour test of its paths (docker and compose
+# are fakes that log; the door, the ports and the env checks are the real ones).
+def _start_stubs(d) -> str:
+    return "\n".join([
+        f'mkdir -p "{d}/repo/ui/.git" "{d}/repo/.local"', 'UI_DIR="$SCRIPT_DIR/ui"',
+        'check_docker() { :; }', 'ensure_ghcr_login() { :; }',
+        f'dev_session_dc() {{ echo "DC $*" >> "{d}/dc.log"; }}',
+        f'_platform_put() {{ echo "PUT $1" >> "{d}/put.log"; }}',
+        f'docker() {{ echo "DOCKER $*" >> "{d}/docker.log"; return 1; }}',
+    ])
+
+
+def test_the_ui_alone_never_hands_a_session_over(tmp_path):
+    """2026-12-12 review of #120: `start ui` handed over before any key or answer was loaded. It
+    said a false "could not list the backend containers", and with an answer still empty it would
+    have wiped the running backend's session. The ui alone never touches the backend."""
+    body = "\n".join([_start_stubs(tmp_path), f'printf "%s\\n" "{DOOR}" > "$DEV_SESSION_ACTIVE_FILE"',
+                      f'dev_session_start "{DOOR}" ui; echo "RC=$?"'])
+    out = harness(tmp_path, body)
+    assert "RC=0" in out.stdout, out.stdout + out.stderr
+    assert (tmp_path / "dc.log").read_text().strip() == "DC up -d --build --no-deps ui"
+    assert not (tmp_path / "put.log").exists()
+    assert "could not list" not in out.stderr and "could not be handed" not in out.stderr
+
+
+def test_a_handover_without_an_answer_is_refused_and_puts_nothing(tmp_path):
+    out = harness(tmp_path, "\n".join([f'_platform_put() {{ echo "PUT $1" >> "{tmp_path}/put.log"; }}',
+                                       '_dev_backends() { echo cid1; }', 'DEV_SESSION_ANSWER=""',
+                                       'dev_session_deliver; echo "RC=$?"']))
+    assert "RC=0" not in out.stdout and "DEV_SESSION_NO_ANSWER" in out.stderr
+    assert not (tmp_path / "put.log").exists()
+
+
+def test_the_full_start_hands_the_session_over_again_after_the_ui_start():
     body = _start_body()
     ui = body.index("--no-deps ui", body.index("dev_session_deliver_first"))
     assert "dev_session_deliver" in body[ui:]
+
+
+# ── 3c'. two checkouts: the start waits on ITS OWN backend ─────────────────────────────────────
+
+_TWO_CHECKOUTS = (
+    'docker() {{ echo "DOCKER $*" >> "{d}/docker.log"; case "$*" in'
+    ' *"label=com.docker.compose.project=$(_dev_project)"*) echo own1 ;;'
+    ' "ps "*) printf "other1 acme-dev-00000000\\nown1 %s\\n" "$(_dev_project)" ;;'
+    ' "inspect "*) echo "running healthy" ;;'
+    ' esac; return 0; }}')
+
+
+def test_with_two_checkouts_the_health_wait_inspects_this_checkouts_backend(tmp_path):
+    out = harness(tmp_path, "\n".join([
+        f'dev_session_door "{DOOR}"', "DEV_SESSION_FP=" + "a" * 64, "DEV_SESSION_HEALTH_POLL_S=1",
+        _TWO_CHECKOUTS.format(d=tmp_path), 'dev_session_wait_healthy; echo "RC=$?"']))
+    assert "RC=0" in out.stdout, out.stderr
+    inspects = [x for x in (tmp_path / "docker.log").read_text().splitlines() if x.startswith("DOCKER inspect")]
+    assert inspects and all(x.endswith(" own1") for x in inspects), inspects
+
+
+def test_the_own_backends_filter_by_this_checkouts_compose_project(tmp_path):
+    out = harness(tmp_path, "\n".join([
+        f'dev_session_door "{DOOR}"', "DEV_SESSION_FP=" + "a" * 64,
+        _TWO_CHECKOUTS.format(d=tmp_path), '_dev_own_backends']))
+    assert out.stdout.split() == ["own1"], out.stdout + out.stderr
+
+
+# ── 3c''. a backend that exits at start says its own error (DEV_SDK_TOO_OLD) ──────────────────
+
+_EXITING = (
+    'docker() {{ echo "DOCKER $*" >> "{d}/docker.log"; case "$1" in'
+    ' inspect) echo "{state}" ;;'
+    ' logs) echo "INFO: start"; echo "DEV_SDK_TOO_OLD: the image\x27s ajna-cloud SDK has no developer mode" >&2 ;;'
+    ' esac; return 0; }}')
+
+
+def test_the_first_handover_names_a_backend_that_keeps_exiting_with_its_last_error(tmp_path):
+    out = harness(tmp_path, "\n".join([
+        "DEV_SESSION_DELIVER_WAIT_S=4 DEV_SESSION_DELIVER_POLL_S=1", "DEV_SESSION_ANSWER=answer",
+        '_dev_own_backends() { echo cid1; }', '_dev_backends() { echo cid1; }',
+        f'_platform_put() {{ echo "PUT $1" >> "{tmp_path}/put.log"; }}',
+        _EXITING.format(d=tmp_path, state="restarting 3"), 'dev_session_deliver_first; echo "RC=$?"']))
+    assert "RC=0" not in out.stdout
+    assert "DEV_BACKEND_EXITING" in out.stderr and "DEV_SDK_TOO_OLD" in out.stderr, out.stderr
+    assert "INFO: start" not in out.stderr
+    assert not (tmp_path / "put.log").exists()
+
+
+def test_a_backend_that_stops_while_the_start_waits_shows_its_last_error(tmp_path):
+    out = harness(tmp_path, "\n".join([
+        "DEV_SESSION_HEALTH_WAIT_S=4 DEV_SESSION_HEALTH_POLL_S=1", '_dev_own_backends() { echo cid1; }',
+        _EXITING.format(d=tmp_path, state="restarting "), 'dev_session_wait_healthy; echo "RC=$?"']))
+    assert "RC=0" not in out.stdout
+    assert "DEV_BACKEND_NOT_RUNNING" in out.stderr and "DEV_SDK_TOO_OLD" in out.stderr, out.stderr
 
 
 # ── 3d. developer mode needs an SDK that has it ────────────────────────────────────────────────
@@ -1377,8 +1468,9 @@ def test_developer_mode_refuses_by_name_an_image_without_it():
 # ── 3e. the ui starts and the page opens only once the backend is healthy ──────────────────────
 
 # docker inspect answers "<State.Status> <Health.Status>", one line per call, from a list.
-_HEALTH_STUB = ('_dev_backends() {{ echo cid1; }};'
-                ' docker() {{ local n; n=$(cat "{d}/n" 2>/dev/null || echo 0); echo $((n + 1)) > "{d}/n";'
+_HEALTH_STUB = ('_dev_own_backends() {{ echo cid1; }};'
+                ' docker() {{ [ "$1" = inspect ] || return 0;'
+                ' local n; n=$(cat "{d}/n" 2>/dev/null || echo 0); echo $((n + 1)) > "{d}/n";'
                 ' sed -n "$((n + 1))p" "{d}/states" | grep . || tail -n 1 "{d}/states"; }}')
 
 
