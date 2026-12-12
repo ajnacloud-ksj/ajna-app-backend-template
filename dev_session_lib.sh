@@ -47,6 +47,7 @@ DEV_SESSION_F_EXPIRES_AT="expires_at"
 DEV_SESSION_F_SESSION_EXP="session_exp"
 DEV_SESSION_F_API_URL="data_api_url"
 DEV_SESSION_F_CELL="cell_id"
+DEV_SESSION_F_COCKPIT_URL="cockpit_api_url"
 DEV_SESSION_F_CODE="code"                  # a refusal's body is {"code": ..., "error": ...}
 DEV_SESSION_STATE_STARTED="started"
 # Refusal codes with their own line for the developer.
@@ -137,6 +138,7 @@ DEV_SESSION_LOG="$SCRIPT_DIR/.local/dev-session.log"
 DEV_SESSION_HOST=""; DEV_SESSION_DOOR=""; DEV_SESSION_BASE_URL=""; DEV_SESSION_ORG=""; DEV_SESSION_APP=""
 DEV_SESSION_ZONE=""; DEV_SESSION_SCOPE=""
 DEV_SESSION_FP=""; DEV_SESSION_ANSWER=""; DEV_SESSION_EXP=0; DEV_SESSION_API_URL=""; DEV_SESSION_CELL_ID=""
+DEV_SESSION_COCKPIT_URL=""
 DEV_SESSION_REFUSAL=""; DEV_HTTP_STATUS=""; DEV_HTTP_BODY=""; DEV_SESSION_WAIT_S=""
 DEV_SIG_TS=""; DEV_SIG_NONCE=""; DEV_SIG_B64=""
 DEV_SESSION_BLOB_FILE=""; DEV_SESSION_LOOP_LOCK=""; DEV_SESSION_CALL_LOCK=""
@@ -364,11 +366,11 @@ _dev_call_unlock() {
 # Take a token answer: check each field this file uses, store the new blob, and keep the answer
 # WITHOUT the blob for the backend (DEV_SESSION_ANSWER). On any doubt nothing is kept.
 _dev_take_answer() {
-  local body="$1" blob exp api cell tenant token kept name api_host scope expires
+  local body="$1" blob exp api cell cockpit tenant token kept name api_host scope expires cockpit_host
   # Each field this file checks is in the answer one time: the backend's JSON reader must see the
   # value that was checked here, never a second one.
   for name in "$DEV_SESSION_F_BLOB" "$DEV_SESSION_F_TOKEN" "$DEV_SESSION_F_TENANT" "$DEV_SESSION_F_API_URL" \
-              "$DEV_SESSION_F_CELL" "$DEV_SESSION_F_SESSION_EXP" "$DEV_SESSION_F_SCOPE" "$DEV_SESSION_F_EXPIRES_AT"; do
+              "$DEV_SESSION_F_CELL" "$DEV_SESSION_F_COCKPIT_URL" "$DEV_SESSION_F_SESSION_EXP" "$DEV_SESSION_F_SCOPE" "$DEV_SESSION_F_EXPIRES_AT"; do
     if [ "$(printf '%s\n' "$body" | _dev_json_count "$name")" != "1" ]; then
       error "DEV_ANSWER_MALFORMED: the relay's answer does not have each field one time; nothing kept"
       return 1
@@ -385,6 +387,7 @@ _dev_take_answer() {
   tenant="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_TENANT")"
   api="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_API_URL")"
   cell="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_CELL")"
+  cockpit="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_COCKPIT_URL")"
   exp="$(printf '%s' "$body" | _dev_json_num "$DEV_SESSION_F_SESSION_EXP")"
   scope="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_SCOPE")"
   expires="$(printf '%s' "$body" | _dev_json_num "$DEV_SESSION_F_EXPIRES_AT")"
@@ -392,7 +395,8 @@ _dev_take_answer() {
   if ! _dev_is_sealed "$blob" || [ -z "$token" ] || ! [[ "$exp" =~ ^[0-9]{9,11}$ ]] \
      || ! [[ "$expires" =~ ^[0-9]{9,11}$ ]] \
      || ! [[ "$tenant" =~ ^[A-Za-z0-9_-]{1,128}$ ]] || ! [[ "$cell" =~ ^[A-Za-z0-9:._-]{1,128}$ ]] \
-     || ! [[ "$api" =~ ^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{2,5})?(/[A-Za-z0-9._/-]*)?$ ]]; then
+     || ! [[ "$api" =~ ^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{2,5})?(/[A-Za-z0-9._/-]*)?$ ]] \
+     || ! [[ "$cockpit" =~ ^https://[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{2,5})?(/[A-Za-z0-9._/-]*)?$ ]]; then
     error "DEV_ANSWER_MALFORMED: the relay's answer is not a token answer this dev.sh can use; nothing kept"
     return 1
   fi
@@ -406,16 +410,42 @@ _dev_take_answer() {
     error "DEV_DATA_URL_REFUSED: the relay named a data service outside the door's zone ($DEV_SESSION_ZONE); nothing kept"
     return 1
   fi
+  # The cockpit address is the relay's, and only inside the same zone: the app's .env (the local
+  # kit's cockpit) is never a source of it, and there is no fallback.
+  cockpit_host="${cockpit#https://}"; cockpit_host="${cockpit_host%%/*}"; cockpit_host="${cockpit_host%%:*}"
+  if [ "${cockpit_host%".$DEV_SESSION_ZONE"}" = "$cockpit_host" ]; then
+    error "DEV_COCKPIT_URL_REFUSED: the relay named a cockpit outside the door's zone ($DEV_SESSION_ZONE); nothing kept"
+    return 1
+  fi
   case "$kept" in
     *"$blob"* | *"\"$DEV_SESSION_F_BLOB\""*)
       error "DEV_ANSWER_MALFORMED: could not take the sealed blob out of the answer; nothing goes to a container"
       return 1 ;;
   esac
   _dev_blob_write "$blob" || return 1
+  _dev_cockpit_changed "$cockpit"
   DEV_SESSION_ANSWER="$kept"
   DEV_SESSION_EXP="$exp"
   DEV_SESSION_API_URL="$api"
   DEV_SESSION_CELL_ID="$cell"
+  DEV_SESSION_COCKPIT_URL="$cockpit"
+}
+
+# The cockpit address in the overlay of this start (a renewal cannot change a running container's
+# environment). Nothing when there is no overlay yet.
+_dev_overlay_cockpit() {
+  [ -f "$DEV_SESSION_OVERLAY" ] || return 0
+  sed -n -E '/^[[:space:]]*COCKPIT_API_URL:/{s/^[^"]*"([^"]*)".*/\1/p;q;}' "$DEV_SESSION_OVERLAY"
+}
+
+# A renewal that names another cockpit than the running backend has: warn by name, and never
+# rewrite anything (the SDK refuses requests, DEV_COCKPIT_URL_MISMATCH, until the restart).
+_dev_cockpit_changed() {
+  local held; held="$(_dev_overlay_cockpit)"
+  if [ -n "$held" ] && [ "$held" != "$1" ]; then
+    warn "DEV_COCKPIT_URL_CHANGED: the relay now names another cockpit than this backend runs with; the backend refuses requests until you restart: ./dev.sh stop, then ./dev.sh start --developer=$DEV_SESSION_DOOR"
+  fi
+  return 0
 }
 
 # One token call with the stored blob. Returns 0 (new token and blob taken), 2 (the relay refused:
