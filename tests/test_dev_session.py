@@ -266,7 +266,7 @@ def test_pairing_ends_after_its_time_without_an_answer(tmp_path, relay):
 
 REFUSALS = [("grant_replayed", 401, "was used from another place"),
             ("session_expired", 401, "has ended"),
-            ("machine_not_approved", 403, "is not approved"),
+            ("machine_not_approved", 403, "was removed"),
             ("not_a_developer", 403, "is not a developer of acme")]
 
 
@@ -336,7 +336,7 @@ def test_start_pairs_again_when_the_held_session_has_ended_but_stops_for_an_unap
     r2 = relay({f"{RELAY}/token": [[403, {"code": "machine_not_approved", "error": "x"}]]})
     body[0] = use_stub(r2.port)
     out = harness(tmp_path, "\n".join(body))
-    assert "OBTAINED" not in out.stdout and "is not approved" in out.stderr
+    assert "OBTAINED" not in out.stdout and "was removed" in out.stderr
     assert not r2.requests(f"{RELAY}/pair/start")
 
 
@@ -972,9 +972,56 @@ def test_the_relays_own_refusals_have_one_line_each(tmp_path):
     assert "not_a_developer" in second and "is not a developer of acme in the organisation devs" in second
 
 
-def test_a_third_machine_is_told_to_ask_the_operator(tmp_path):
+def test_a_third_computer_is_told_to_remove_an_old_one_in_the_portal(tmp_path):
+    """D6 (owner 2026-12-12): the developer and the org admins remove a computer, never the operator."""
     out = harness(tmp_path, f'dev_session_door "{DOOR}"; DEV_HTTP_STATUS=409; _dev_refusal_line machine_limit')
-    assert "machine_limit" in out.stdout and "Ask the operator to remove an old machine" in out.stdout
+    (line,) = out.stdout.splitlines()
+    assert "machine_limit" in line and "maximum number of computers for acme" in line
+    assert "Remove an old computer in the portal (My account → Computers), or ask an admin" in line
+    assert "operator" not in line
+
+
+def test_a_removed_computer_is_told_that_signing_in_adds_it_again(tmp_path):
+    """machine_not_approved means this key has no approved row: the computer was removed
+    (cockpit dev_sessions_relay). A missing developer role is not_a_developer. D2: no operator
+    approves anything; the developer signs in again."""
+    out = harness(tmp_path, f'dev_session_door "{DOOR}"; DEV_HTTP_STATUS=403; _dev_refusal_line machine_not_approved')
+    (line,) = out.stdout.splitlines()
+    assert "this computer (key ..." in line and "was removed" in line
+    assert "./dev.sh start --developer=" in line and "adds it again" in line
+    assert "operator" not in line and "adds developers" not in line
+
+
+def test_no_developer_text_sends_the_developer_to_the_operator_for_people_or_computers():
+    text = session_text()
+    for retired in ("Ask a cockpit operator to approve", "Ask the operator to remove",
+                    "when the operator removes the machine", "for the operator's list", "; ask the operator"):
+        assert retired not in text, retired
+
+
+_PRINTED = re.compile(r'\b(?:info|warn|error|echo|_dx_check\s+\w+\s+\S+)\s+"((?:[^"\\]|\\.)*)"')
+
+
+def test_every_printed_developer_message_says_computer_not_machine():
+    """Vocabulary rule (owner 2026-12-12): the developer reads "computer". Code names
+    (machine_limit, machine.pem, variables) are not printed words and stay."""
+    found = []
+    for path in (SESSION_SH, SESSION_LIB, ROOT / "dev.sh", ROOT / "dev_dx.sh"):
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            if line.lstrip().startswith("#"):
+                continue
+            for text in _PRINTED.findall(line):
+                words = re.sub(r"\$\{[^}]*\}|\$[A-Za-z_][A-Za-z0-9_]*|machine[_.][a-z]+", "", text)
+                if re.search(r"\bmachines?\b", words, re.IGNORECASE):
+                    found.append(f"{path.name}:{number}: {text}")
+    assert not found, "\n".join(found)
+
+
+def test_the_readme_says_windows_means_wsl_2_only():
+    """D9 (owner 2026-12-12)."""
+    readme = (ROOT / "README.md").read_text()
+    assert "Windows: WSL 2 only" in readme
+    assert "an operator can remove an old one" not in readme
 
 
 # ── the SDK contract fa26f91: the cloud runtime names, in the .env and in the shell ────────────
@@ -1045,7 +1092,7 @@ def test_a_revoke_that_ended_nothing_gives_one_warning_line(tmp_path, relay):
     r = relay({f"{RELAY}/revoke": [[200, {"revoked": False}]]})
     out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'", "_dev_end_stored"]))
     lines = [x for x in out.stderr.splitlines() if "WARN" in x]
-    assert len(lines) == 1 and "ends at the session's end or when the operator removes the machine" in lines[0]
+    assert len(lines) == 1 and "ends at the session's end or when this computer is removed in the portal (My account → Computers)" in lines[0]
     assert not (key_file(tmp_path).parent / "acme.devs.blob").exists()
 
 
@@ -1057,7 +1104,7 @@ def test_a_confirmed_revoke_gives_no_warning(tmp_path, relay, answer):
 
 
 MORE_LINES = [("dev_door_refused", "is not a developer door of acme"),
-              ("dev_org_not_ready", "developer access is not enabled for the organisation devs; ask the operator"),
+              ("dev_org_not_ready", "local development is not on for the organisation devs. An owner of that organisation can ask the platform team to turn it on"),
               ("env_mismatch", "is not the dev environment"),
               ("dev_store_not_atomic", "Tell the platform operator"),
               ("dev_sessions_unavailable", "Tell the platform operator"),
@@ -1219,7 +1266,7 @@ def test_a_pairing_waits_five_minutes_and_says_so(tmp_path, relay):
 
 @pytest.mark.parametrize("code,words", [
     ("dev_notice_unavailable", "developer access is not ready: the operator must set up mail"),
-    ("dev_signature_invalid", "this machine is not registered or its key changed")])
+    ("dev_signature_invalid", "this computer is not registered or its key changed")])
 def test_the_review_refusals_have_their_own_lines(tmp_path, code, words):
     out = harness(tmp_path, f'dev_session_door "{DOOR}"; DEV_HTTP_STATUS=401; _dev_refusal_line {code}')
     (line,) = out.stdout.splitlines()

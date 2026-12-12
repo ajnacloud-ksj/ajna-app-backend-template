@@ -1118,7 +1118,7 @@ dc() {
   if [ "${PLATFORM_MODE:-0}" = "1" ]; then
     case "${AJNA_PLATFORM_TLS:-}" in
       acme) certs="$SCRIPT_DIR/.local/remote-platform-public-tls"; mkdir -p "$certs"; kit_ca=public-roots ;;
-      files) error "REMOTE_PLATFORM_CA_NOT_DELIVERED: the remote platform serves its kit's own CA (AJNA_PLATFORM_TLS=files), which dev.sh cannot deliver to this machine yet: refused"; return 1 ;;
+      files) error "REMOTE_PLATFORM_CA_NOT_DELIVERED: the remote platform serves its kit's own CA (AJNA_PLATFORM_TLS=files), which dev.sh cannot deliver to this computer yet: refused"; return 1 ;;
       "") error "AJNA_PLATFORM_TLS_MISSING: set AJNA_PLATFORM_TLS to the remote platform kit's AJNA_PROXY_TLS (acme or files): it has no default; refused"; return 1 ;;
       *) error "AJNA_PLATFORM_TLS=${AJNA_PLATFORM_TLS}: must be acme or files; refused"; return 1 ;;
     esac
@@ -1416,7 +1416,7 @@ cmd_start() {
   echo "  API docs →  http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND/docs"
   if [ "${PLATFORM_MODE:-0}" = "1" ]; then
     echo "  Platform →  https://cockpit.$PLATFORM_ZONE  (on $AJNA_PLATFORM_HOST)"
-    echo "  The platform's door for this app needs this machine as its upstream:"
+    echo "  The platform's door for this app needs this computer as its upstream:"
     echo "    backend $AJNA_BIND_ADDR:$PORT_BACKEND   ui $AJNA_BIND_ADDR:$PORT_UI"
   elif ibex_available; then
     echo "  IbexDB   →  $IBEX_DATA_URL  (the app's cell, through the kit's TLS door)"
@@ -1571,7 +1571,7 @@ wait_backend() {
 
 cmd_db_setup() {
   if [ -n "${AJNA_PLATFORM_HOST:-}" ]; then
-    error "Remote platform: the platform machine's runner deploys this app (./dev.sh deploy there); no deploy key comes to this machine"
+    error "Remote platform: the platform host's runner deploys this app (./dev.sh deploy there); no deploy key comes to this computer"
     return 1
   fi
   # The kit path: the runner owns db_setup. Refused by name, one line, nothing run.
@@ -1807,7 +1807,7 @@ case "$CMD" in
     echo "  --developer        The app's own developer door (.ajna/dev-door)."
     echo "  --developer=https://<devorg>.<app>.<zone>"
     echo "                     No kit, no AWS access. Each start shows a match number and opens the"
-    echo "                     sign-in page: type the number there. Your sign-in adds this machine."
+    echo "                     sign-in page: type the number there. Your sign-in adds this computer."
     echo "                     Not with --platform or --local. Loopback only. Ports: 8000 and 5173,"
     echo "                     or the next free ones (AJNA_DEV_PORT_BACKEND, AJNA_DEV_PORT_UI)."
     echo ""

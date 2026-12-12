@@ -283,7 +283,7 @@ _dx_doctor_docker() {
     arches="$(docker image inspect -f '{{.Architecture}}' "$img" 2>/dev/null)" || arches=""
   fi
   host="$(_dx_arch "$(uname -m)")"; ver="$(_dx_arch "${ver#* }")"
-  if [ "$host" != "$ver" ]; then _dx_check WARN arch "this machine is $host but Docker runs $ver: every container is emulated (slow)"
+  if [ "$host" != "$ver" ]; then _dx_check WARN arch "this computer is $host but Docker runs $ver: every container is emulated (slow)"
   elif [ -z "$arches" ]; then _dx_check WARN arch "the base image's platforms are unknown (no ghcr access, not pulled)"
   elif [[ " $arches " == *" $ver "* ]]; then _dx_check ok arch "$ver (the base image has a build for $ver)"
   else _dx_check WARN arch "the base image has no linux/$ver build (only: ${arches% }): it runs emulated, so the build and start are slow"

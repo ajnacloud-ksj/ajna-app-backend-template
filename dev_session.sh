@@ -126,7 +126,7 @@ dev_session_env_check() {
   local name bad=0
   for name in $DEV_SESSION_ENV_REFUSED; do
     if grep -E "^[[:space:]]*(export[[:space:]]+)?${name}[[:space:]]*=" "$BACKEND_ENV" >/dev/null 2>&1; then
-      error "DEV_ENV_HAS_APP_IDENTITY: $BACKEND_ENV sets $name: a developer machine holds no app identity and no edge secret; remove the line"
+      error "DEV_ENV_HAS_APP_IDENTITY: $BACKEND_ENV sets $name: a developer computer holds no app identity and no edge secret; remove the line"
       bad=1
     fi
   done
@@ -420,7 +420,7 @@ dev_session_deliver_first() {
     cids="$(_dev_own_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
     [ -n "$cids" ] && break
     if [ "$waited" -ge "$DEV_SESSION_DELIVER_WAIT_S" ]; then
-      error "DEV_BACKEND_NOT_FOUND: no running backend container of this machine after ${DEV_SESSION_DELIVER_WAIT_S}s, so the session was not handed over. Check: docker ps -a, then ./dev.sh logs backend; refused"
+      error "DEV_BACKEND_NOT_FOUND: no running backend container of this computer after ${DEV_SESSION_DELIVER_WAIT_S}s, so the session was not handed over. Check: docker ps -a, then ./dev.sh logs backend; refused"
       return 1
     fi
     sleep "$DEV_SESSION_DELIVER_POLL_S"
@@ -442,7 +442,7 @@ dev_session_wait_healthy() {
   local cids cid state status health waited=0
   cids="$(_dev_own_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
   cid="${cids%%$'\n'*}"
-  [ -n "$cid" ] || { error "DEV_BACKEND_NOT_FOUND: no running backend container of this machine. Check: docker ps -a, then ./dev.sh logs backend; refused"; return 1; }
+  [ -n "$cid" ] || { error "DEV_BACKEND_NOT_FOUND: no running backend container of this computer. Check: docker ps -a, then ./dev.sh logs backend; refused"; return 1; }
   info "Developer session: waiting for the backend to be healthy (up to ${DEV_SESSION_HEALTH_WAIT_S}s)"
   while :; do
     state="$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cid" 2>/dev/null)" || state=""
@@ -660,16 +660,16 @@ dev_session_stop() {
     return
   fi
   # A failed `down` must not keep the session alive: the end of the session goes on.
-  dev_session_dc down || warn "Developer session: docker compose down failed; the session of this machine is ended all the same"
+  dev_session_dc down || warn "Developer session: docker compose down failed; the session of this computer is ended all the same"
   rm -f "$DEV_SESSION_ACTIVE_FILE" "$DEV_SESSION_OVERLAY" "$DEV_SESSION_PORTS_FILE" "$DEV_SESSION_LOCAL_FILE" "$DX_SESSION_EXP_FILE"
-  dev_session_key || warn "Developer session: this machine's key could not be read"
+  dev_session_key || warn "Developer session: this computer's key could not be read"
   others="$(_dev_backends 2>/dev/null || true)"
   if [ -n "$others" ]; then
     info "Developer session: another checkout's backend still runs, so the session and its refresher stay"
     return 0
   fi
   # The call lock FIRST: a refresher is never stopped between its token call and the new blob.
-  _dev_call_lock || { error "Developer session: the session of this machine is NOT ended (run ./dev.sh stop again)"; return 1; }
+  _dev_call_lock || { error "Developer session: the session of this computer is NOT ended (run ./dev.sh stop again)"; return 1; }
   pid="$(_dev_loop_pid || true)"
   [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
   rm -f "$DEV_SESSION_LOOP_LOCK/pid" "$DEV_SESSION_LOOP_LOCK/pid.self" "$DEV_SESSION_LOOP_LOCK/pid.part" "$DEV_SESSION_PID_FILE"
@@ -678,7 +678,7 @@ dev_session_stop() {
   # End the grant at the cockpit too; the token on this machine ends in 5 minutes or less.
   [ -n "$DEV_SESSION_FP" ] || { _dev_blob_remove; return 0; }
   _dev_end_stored || return 1
-  info "Developer session: stopped; this machine's session is ended"
+  info "Developer session: stopped; this computer's session is ended"
 }
 
 dev_session_status() {
