@@ -266,7 +266,7 @@ def test_pairing_ends_after_its_time_without_an_answer(tmp_path, relay):
 
 REFUSALS = [("grant_replayed", 401, "was used from another place"),
             ("session_expired", 401, "has ended"),
-            ("machine_not_approved", 403, "is not approved"),
+            ("machine_not_approved", 403, "was removed"),
             ("not_a_developer", 403, "is not a developer of acme")]
 
 
@@ -336,7 +336,7 @@ def test_start_pairs_again_when_the_held_session_has_ended_but_stops_for_an_unap
     r2 = relay({f"{RELAY}/token": [[403, {"code": "machine_not_approved", "error": "x"}]]})
     body[0] = use_stub(r2.port)
     out = harness(tmp_path, "\n".join(body))
-    assert "OBTAINED" not in out.stdout and "is not approved" in out.stderr
+    assert "OBTAINED" not in out.stdout and "was removed" in out.stderr
     assert not r2.requests(f"{RELAY}/pair/start")
 
 
@@ -981,14 +981,15 @@ def test_a_third_computer_is_told_to_remove_an_old_one_in_the_portal(tmp_path):
     assert "operator" not in line
 
 
-def test_an_unapproved_computer_is_told_who_adds_developers(tmp_path):
-    """D2 (owner 2026-12-12): no operator approves a developer or a computer; an org owner or admin
-    adding the developer is the approval."""
+def test_a_removed_computer_is_told_that_signing_in_adds_it_again(tmp_path):
+    """machine_not_approved means this key has no approved row: the computer was removed
+    (cockpit dev_sessions_relay). A missing developer role is not_a_developer. D2: no operator
+    approves anything; the developer signs in again."""
     out = harness(tmp_path, f'dev_session_door "{DOOR}"; DEV_HTTP_STATUS=403; _dev_refusal_line machine_not_approved')
     (line,) = out.stdout.splitlines()
-    assert "this computer" in line and "is not approved" in line
-    assert "An owner or admin of the organisation devs adds developers in the portal (Developers page)" in line
-    assert "operator" not in line
+    assert "this computer (key ..." in line and "was removed" in line
+    assert "./dev.sh start --developer=" in line and "adds it again" in line
+    assert "operator" not in line and "adds developers" not in line
 
 
 def test_no_developer_text_sends_the_developer_to_the_operator_for_people_or_computers():

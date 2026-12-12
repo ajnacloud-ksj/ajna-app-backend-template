@@ -281,7 +281,7 @@ _dev_refusal_line() {
     "$DEV_SESSION_CODE_EXPIRED")
       echo "Developer session ($code): your sign-in has ended (the session maximum). $again and sign in." ;;
     "$DEV_SESSION_CODE_NOT_APPROVED")
-      echo "Developer session ($code): this computer (key ...${DEV_SESSION_FP: -8}) is not approved for $DEV_SESSION_APP. An owner or admin of the organisation $DEV_SESSION_ORG adds developers in the portal (Developers page). $again after that." ;;
+      echo "Developer session ($code): this computer (key ...${DEV_SESSION_FP: -8}) was removed from developer sessions for $DEV_SESSION_APP. $again and sign in: that adds it again." ;;
     "$DEV_SESSION_CODE_NOT_DEVELOPER")
       echo "Developer session ($code): your account is not a developer of $DEV_SESSION_APP in the organisation $DEV_SESSION_ORG. Ask an admin of that organisation for the developer role. $again after that." ;;
     "$DEV_SESSION_CODE_MACHINE_LIMIT")
