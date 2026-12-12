@@ -43,7 +43,9 @@ def _function(name: str) -> str:
 
 
 def _defined() -> set[str]:
-    return set(re.findall(r"^([a-z_][a-z0-9_]*)\(\) \{", _text(), re.MULTILINE))
+    """The functions of dev.sh and of dev_dx.sh (status, logs, doctor, the summary box), which it sources."""
+    text = _text() + (ROOT / "dev_dx.sh").read_text(encoding="utf-8")
+    return set(re.findall(r"^([a-z_][a-z0-9_]*)\(\) \{", text, re.MULTILINE))
 
 
 def _fakes(body: str, real: tuple[str, ...]) -> list[str]:
@@ -75,7 +77,7 @@ def _head(app: Path, tmp_path: Path) -> list[str]:
         # What the faked steps before the compose (kit_names, ...) would have set, and the colours.
         "PORT_BACKEND=8000", "NC=", "CYAN=", "IBEX_DATA_URL=https://ibexapi.kit.test",
         "KIT_APP_CELL_N=1", "KIT_PORT_CELL1_S3=9005", "KIT_PORT_CELL1_CONSOLE=9006",
-        "KIT_PORT_RUNNER=8700", "APP_REPOS=(fake)", f'AJNA_SDK_PATH="{tmp_path}/sdk"',
+        "KIT_PORT_RUNNER=8700", "KIT_APP_PROJECT=acme-main", "APP_REPOS=(fake)", f'AJNA_SDK_PATH="{tmp_path}/sdk"',
     ]
 
 

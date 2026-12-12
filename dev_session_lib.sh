@@ -193,8 +193,8 @@ dev_session_key() {
         && chmod 600 "$key.part.$$" && ln "$key.part.$$" "$key" ) 2>/dev/null || true
     # `ln` never replaces a key: when another start made one in between, that key stays and is used.
     rm -f "$key.part.$$"
-    [ -e "$key" ] || { error "DEV_KEY_NOT_MADE: could not make this machine's key in $dir (openssl)"; return 1; }
-    info "Developer session: this machine's key is in $dir (it never leaves this machine)"
+    [ -e "$key" ] || { error "DEV_KEY_NOT_MADE: could not make this computer's key in $dir (openssl)"; return 1; }
+    info "Developer session: this computer's key is in $dir (it never leaves this computer)"
   fi
   if ! _dev_perms_are "$dir" "drwx------" || ! _dev_perms_are "$key" "-rw-------" \
      || ! _dev_owned_by_me "$dir" || ! _dev_owned_by_me "$key"; then
@@ -283,25 +283,25 @@ _dev_refusal_line() {
     "$DEV_SESSION_CODE_EXPIRED")
       echo "Developer session ($code): your sign-in has ended (the session maximum). $again and sign in." ;;
     "$DEV_SESSION_CODE_NOT_APPROVED")
-      echo "Developer session ($code): this machine (key ...${DEV_SESSION_FP: -8}) is not approved. Ask a cockpit operator to approve it. $again after that." ;;
+      echo "Developer session ($code): this computer (key ...${DEV_SESSION_FP: -8}) was removed from developer sessions for $DEV_SESSION_APP. $again and sign in: that adds it again." ;;
     "$DEV_SESSION_CODE_NOT_DEVELOPER")
       echo "Developer session ($code): your account is not a developer of $DEV_SESSION_APP in the organisation $DEV_SESSION_ORG. Ask an admin of that organisation for the developer role. $again after that." ;;
     "$DEV_SESSION_CODE_MACHINE_LIMIT")
-      echo "Developer session ($code): you have the maximum number of machines for $DEV_SESSION_APP. Ask the operator to remove an old machine. $again after that." ;;
+      echo "Developer session ($code): you have the maximum number of computers for $DEV_SESSION_APP. Remove an old computer in the portal (My account → Computers), or ask an admin of the organisation $DEV_SESSION_ORG. $again after that." ;;
     "$DEV_SESSION_CODE_UNAVAILABLE")
       echo "Developer session ($code): the deployed dev app at $DEV_SESSION_DOOR cannot serve developers now (HTTP ${DEV_HTTP_STATUS:-none}). Tell the platform operator. $again later." ;;
     "$DEV_SESSION_CODE_DOOR")
       echo "Developer session ($code): $DEV_SESSION_DOOR is not a developer door of $DEV_SESSION_APP. Use https://<developer organisation>.$DEV_SESSION_APP.<zone>." ;;
     "$DEV_SESSION_CODE_ORG_NOT_READY")
-      echo "Developer session ($code): developer access is not enabled for the organisation $DEV_SESSION_ORG; ask the operator. $again after that." ;;
+      echo "Developer session ($code): local development is not on for the organisation $DEV_SESSION_ORG. An owner of that organisation can ask the platform team to turn it on. $again after that." ;;
     "$DEV_SESSION_CODE_ENV")
       echo "Developer session ($code): the app at $DEV_SESSION_DOOR is not the dev environment. The developer mode works with a dev door only." ;;
     "$DEV_SESSION_CODE_NO_MAIL")
       echo "Developer session ($code): developer access is not ready: the operator must set up mail. $again after that." ;;
     "$DEV_SESSION_CODE_KEY_UNKNOWN")
-      echo "Developer session ($code): this machine is not registered or its key changed. $again to pair." ;;
+      echo "Developer session ($code): this computer is not registered or its key changed. $again to pair." ;;
     "$DEV_SESSION_CODE_CLOCK")
-      echo "Developer session ($code): this machine's clock differs from the server's by more than 30 s. Set the clock. $again." ;;
+      echo "Developer session ($code): this computer's clock differs from the server's by more than 30 s. Set the clock. $again." ;;
     *)
       if _dev_in "$code" "$DEV_SESSION_CODES_PAIRING_ENDED"; then
         echo "Developer session ($code): this pairing has ended (a wrong number too many times, or its time is over). $again."
@@ -483,18 +483,15 @@ dev_session_token() {
 
 # ── Pairing (design 3.3) ───────────────────────────────────────────────────────────────────────
 # Open an address in the developer's browser. Returns 1 when this machine has no opener.
+# The opener is dev_dx.sh's dx_opener: open (macOS), wslview (WSL), xdg-open (Linux).
 _dev_open() {
-  if [ "$(uname -s)" = "Darwin" ] && command -v open >/dev/null 2>&1; then
-    open "$1" >/dev/null 2>&1
-  elif command -v xdg-open >/dev/null 2>&1; then
-    xdg-open "$1" >/dev/null 2>&1
-  else
-    return 1
-  fi
+  local opener
+  opener="$(dx_opener)" || return 1
+  "$opener" "$1" >/dev/null 2>&1
 }
 
-# This machine's name for the operator's list: hostname/os in the relay's character set (each
-# other byte is a "-"), cut to the relay's length.
+# This computer's name: hostname/os in the relay's character set (each other byte is a "-"), cut
+# to the relay's length.
 _dev_label() {
   local label
   label="$(hostname -s 2>/dev/null || hostname)/$(uname -s)"
@@ -527,11 +524,8 @@ dev_session_pair() {
     return 1
   fi
   info "Developer session: sign in on the page that opens now: $consent"
-  echo ""
-  echo "      ==========================="
-  echo "        Match number:  $match"
-  echo "      ==========================="
-  echo ""
+  # On the terminal even when stdout is a pipe (dev_dx.sh): a | tee hid it (2026-12-12).
+  dx_match_box "$match"
   info "Type this number in the browser page that opens. Never type a number someone sent you."
   info "You have $((DEV_SESSION_PAIR_WAIT_S / 60)) minutes."
   _dev_open "$consent" || info "Open the page above in your browser."
@@ -544,7 +538,7 @@ dev_session_pair() {
         sleep "$(_dev_wait_after_limit)"
       elif [ -n "$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_BLOB")" ]; then
         _dev_take_answer "$DEV_HTTP_BODY" || return 1
-        info "Developer session: this machine is signed in (key ...${DEV_SESSION_FP: -8})"
+        info "Developer session: this computer is signed in (key ...${DEV_SESSION_FP: -8})"
         return 0
       else
         state="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_STATE")"
@@ -570,7 +564,7 @@ _dev_end_stored() {
   if blob="$(_dev_blob_read)"; then
     if ! _dev_post "$DEV_SESSION_PATH_REVOKE" "{\"$DEV_SESSION_F_BLOB\":\"$blob\"}" || [ "$DEV_HTTP_STATUS" != "200" ] \
        || printf '%s' "$DEV_HTTP_BODY" | grep -E "\"$DEV_SESSION_F_REVOKED\"[[:space:]]*:[[:space:]]*false" >/dev/null; then
-      warn "Developer session: the cockpit did not confirm the end of this machine's session: its access ends at the session's end or when the operator removes the machine"
+      warn "Developer session: the cockpit did not confirm the end of this computer's session: its access ends at the session's end or when this computer is removed in the portal (My account → Computers)"
     fi
   fi
   _dev_blob_remove

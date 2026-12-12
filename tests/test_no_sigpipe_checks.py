@@ -19,7 +19,7 @@ import pytest
 pytestmark = pytest.mark.no_sdk
 
 ROOT = Path(__file__).resolve().parent.parent
-SCRIPTS = ("dev.sh", "dev_platform.sh", "dev_session.sh", "dev_session_lib.sh", "local_kit_key.sh", "local_dev_session.sh",
+SCRIPTS = ("dev.sh", "dev_platform.sh", "dev_session.sh", "dev_session_lib.sh", "dev_dx.sh", "local_kit_key.sh", "local_dev_session.sh",
            "local_start.sh", "ci/test.sh")
 BASH = shutil.which("bash") or ""
 needs_bash = pytest.mark.skipif(not BASH, reason="needs bash")

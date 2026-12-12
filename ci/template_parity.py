@@ -47,7 +47,7 @@ import tempfile
 from pathlib import Path
 
 TEMPLATE_URL = "https://github.com/ajnacloud-ksj/ajna-app-backend-template.git"
-PARITY_FILES = ("dev.sh", "dev_platform.sh", "dev_session.sh", "dev_session_lib.sh", "local_start.sh", "local_kit_key.sh",
+PARITY_FILES = ("dev.sh", "dev_platform.sh", "dev_session.sh", "dev_session_lib.sh", "dev_dx.sh", "local_start.sh", "local_kit_key.sh",
                 "local_dev_session.sh", "local_dev.py", "docker-compose.local.yml")
 HOOKS_FILE = "local_dev_hooks.py"
 PIN_FILE = Path(".ajna") / "template-ref"

@@ -98,11 +98,13 @@ def harness(tmp_path: Path, body: str, *, env: dict | None = None,
         "_env_val() { awk -v k=\"${1}=\" 'index($0, k) == 1 { print substr($0, length(k) + 1); exit }' \"$2\" 2>/dev/null || true; }",
         "_sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }",
         "kit_app() { echo acme; }", "ui_lock_hash() { echo missing; }",
-        f'. "{PLATFORM_SH}"', f'. "{SESSION_SH}"',
+        f'. "{ROOT / "dev_dx.sh"}"', f'. "{PLATFORM_SH}"', f'. "{SESSION_SH}"',
         body,
     ])
     full_env = {"PATH": os.environ["PATH"], "HOME": str(tmp_path / "home"),
-                "XDG_CONFIG_HOME": str(tmp_path / "cfg"), **(env or {})}
+                "XDG_CONFIG_HOME": str(tmp_path / "cfg"),
+                # dev_dx.sh's terminal line: a file, never the real terminal of the test run.
+                "DX_TTY": str(tmp_path / "tty"), **(env or {})}
     (tmp_path / "home").mkdir(exist_ok=True)
     return subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=timeout, env=full_env)
 

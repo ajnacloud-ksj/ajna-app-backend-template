@@ -94,8 +94,11 @@ the org portal, never in the app. The contract: `docs/ROLES_MIGRATION.md` in ajn
 
 ```bash
 ./dev.sh setup               # first-time guided setup (.env files, SDK check)
-./dev.sh status              # running containers + ports
-./dev.sh logs [backend|ui]   # tail logs
+./dev.sh doctor [--developer]  # checks before a start: Docker, ghcr, arch, ports, opener, .env keys, SDK
+./dev.sh status              # mode, URLs, the health of each container, SDK (exit 1 when not healthy)
+./dev.sh logs [backend|ui|all] [-f] [--since 10m] [--tail N] [--errors]
+                             # one merged stream: the last 200 lines; -f follows;
+                             # --errors keeps error lines and whole tracebacks (paste them in a bug report)
 ./dev.sh restart backend     # rebuild + restart one service
 ./dev.sh stop                # stop everything
 ./dev.sh db-setup            # (re)create tables — idempotent
@@ -220,9 +223,13 @@ platform checkout. `dev_session.sh` and `dev_session_lib.sh` have the details.
 - **The door.** `<devorg>` is the developer organisation and `<app>` is this app. Put the door
   of the app in `.ajna/dev-door` (one line, committed). The zone must be in
   `.ajna/dev-door-zones` (a committed file of the app). No setting changes that list.
-- **First start on a machine.** `dev.sh` makes a key for this machine
-  (`~/.config/ajna/dev-session/machine.pem`, owner-only). Your sign-in adds the machine. You can
-  have 2 machines for an app; an operator can remove an old one.
+- **First start on a computer.** `dev.sh` makes a key for this computer
+  (`~/.config/ajna/dev-session/machine.pem`, owner-only). Your sign-in adds the computer. You can
+  have 2 computers for an app. To remove an old one, use the portal (My account → Computers), or
+  ask an admin of the organisation. An owner or admin of the organisation adds developers in the
+  portal (Developers page): no other approval is necessary.
+- **Windows: WSL 2 only.** Run `dev.sh` in a WSL 2 shell. The scripts are bash, so native
+  Windows is not supported.
 - **Each start.** `dev.sh` shows a match number and opens the sign-in page. Type the number on the page; never type a number that someone sent you.
   Then `dev.sh` gets a data session token and gives it to the
   backend container. A background loop gets a new token every 4 minutes. The private key and the
