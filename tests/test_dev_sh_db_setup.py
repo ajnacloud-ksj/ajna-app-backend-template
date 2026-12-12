@@ -72,7 +72,11 @@ def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_NAME=acme
          healthy: bool = True, ibex_mode: str = "remote"):
     """Run cmd_db_setup. ``answer`` is the provision CLI's JSON line (a dict), or None for none."""
     env_file = tmp_path / ".env"
-    env_file.write_text(env_lines, encoding="utf-8")
+    # The app's id is the committed .ajna/app-name, never .env: split the APP_NAME line out.
+    app_name = re.search(r"^APP_NAME=(.*)$", env_lines, re.M).group(1)
+    env_file.write_text(re.sub(r"^APP_NAME=.*\n", "", env_lines, flags=re.M), encoding="utf-8")
+    app_file = tmp_path / "app-name"
+    app_file.write_text(f"# the registry id\n{app_name}\n", encoding="utf-8")
     marker = tmp_path / ".db_setup_done"
     calls = tmp_path / "dc.log"
     line = json.dumps(answer) if answer is not None else ""
@@ -87,7 +91,7 @@ def _run(tmp_path: Path, answer, env_lines: str = "TENANT_ID=acme\nAPP_NAME=acme
         "kit_deploy_env() { :; }",   # its own tests: test_dev_sh_local.py
         # The fake backend health check (curl): healthy or never healthy.
         f"curl() {{ return {0 if healthy else 7}; }}",
-        f'BACKEND_ENV="{env_file}"; SETUP_MARKER="{marker}"; KIT_KEYS_DIR="{local}"',
+        f'BACKEND_ENV="{env_file}"; APP_NAME_FILE="{app_file}"; SETUP_MARKER="{marker}"; KIT_KEYS_DIR="{local}"',
         f"IBEX_MODE={ibex_mode}" if ibex_mode else "unset IBEX_MODE",
         # The fake compose call logs its arguments and prints the provision CLI's answer.
         f"dc() {{ printf '%s\\n' \"$*\" >> \"{calls}\"; printf '%s\\n' '{line}'; return {cli_rc}; }}",
@@ -162,13 +166,15 @@ def test_a_cli_that_exits_1_is_reported_not_a_silent_exit(tmp_path):
 
 
 @pytest.mark.parametrize("env_lines, app", [
-    ("TENANT_ID=acme\nAPP_NAME=acmeapp\nAPP_PREFIX=acme-app\n", "acmeapp"),   # the registry id
-    ("TENANT_ID=acme\nAPP_NAME=acme-app\n", "acme-app"),   # APP_PREFIX is never read (test_dev_sh_local)
+    ("TENANT_ID=acme\nAPP_PREFIX=acme-app\n", "acmeapp"),   # APP_PREFIX is never the id
+    ("TENANT_ID=acme\n", "acmeapp"),
 ])
-def test_the_kit_app_is_the_registry_id(tmp_path, env_lines, app):
+def test_the_kit_app_is_the_registry_id_from_the_committed_file(tmp_path, env_lines, app):
     env_file = tmp_path / ".env"
     env_file.write_text(env_lines, encoding="utf-8")
-    script = "\n".join(["set -euo pipefail", f'BACKEND_ENV="{env_file}"',
+    app_file = tmp_path / "app-name"
+    app_file.write_text("acmeapp\n", encoding="utf-8")
+    script = "\n".join(["set -euo pipefail", f'BACKEND_ENV="{env_file}"', f'APP_NAME_FILE="{app_file}"',
                         _function("_env_val"), _function("kit_app"), "kit_app"])
     out = subprocess.run([str(BASH), "-c", script], capture_output=True, text=True, timeout=30,
                          env={"PATH": str(_bin(tmp_path)), "HOME": str(tmp_path)})

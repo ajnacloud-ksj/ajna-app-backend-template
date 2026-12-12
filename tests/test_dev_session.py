@@ -1299,3 +1299,117 @@ def test_every_shell_file_of_the_start_parses(name):
     one missing quote in the help text, and no test ran dev.sh itself)."""
     got = subprocess.run([BASH, "-n", str(ROOT / name)], capture_output=True, text=True, check=False)
     assert got.returncode == 0, got.stderr[:300]
+
+
+# ── 3b. the first handover at start: wait for the backend, never skip silently ─────────────────
+
+_NO_BACKEND_STUB = ('_dev_backends() {{ local n; n=$(cat "{d}/tries" 2>/dev/null || echo 0); echo $((n + 1)) > "{d}/tries";'
+                    ' [ "$n" -ge {after} ] && echo cid1; return 0; }};'
+                    ' _platform_put() {{ echo "PUT $1" >> "{d}/put.log"; }}')
+
+
+def test_the_first_handover_refuses_by_name_when_no_backend_container_appears(tmp_path):
+    out = harness(tmp_path, "\n".join(["DEV_SESSION_DELIVER_WAIT_S=2 DEV_SESSION_DELIVER_POLL_S=1",
+                                       _NO_BACKEND_STUB.format(d=tmp_path, after=99),
+                                       'dev_session_deliver_first; echo "RC=$?"']))
+    assert "RC=0" not in out.stdout and "DEV_BACKEND_NOT_FOUND" in out.stderr
+    assert "docker ps" in out.stderr and not (tmp_path / "put.log").exists()
+
+
+def test_the_first_handover_waits_for_a_slow_backend_then_hands_the_session_over(tmp_path):
+    out = harness(tmp_path, "\n".join(["DEV_SESSION_DELIVER_WAIT_S=10 DEV_SESSION_DELIVER_POLL_S=1",
+                                       _NO_BACKEND_STUB.format(d=tmp_path, after=2),
+                                       'dev_session_deliver_first; echo "RC=$?"']))
+    assert "RC=0" in out.stdout, out.stderr
+    assert (tmp_path / "put.log").read_text().strip() == "PUT cid1"
+
+
+# ── 3c. the ui start never recreates the backend that holds the session ────────────────────────
+
+def _start_body() -> str:
+    text = (ROOT / "dev_session.sh").read_text()
+    i = text.index("dev_session_start() {")
+    return text[i:text.index("\n}\n", i)]
+
+
+def test_the_ui_is_started_alone_so_the_backend_with_the_session_is_never_recreated():
+    # An emulated arm64 build on an amd64 machine (2026-12-12) is not byte-identical, so a plain
+    # `up -d --build` after the handover recreated the backend with an empty session folder.
+    body = _start_body()
+    ups = [line.strip() for line in body.splitlines() if "dev_session_dc up " in line]
+    assert ups, body
+    for line in ups:
+        assert "--no-deps" in line, line
+    assert sum("--no-deps backend" in u for u in ups) == 1
+    assert all(u.split("||")[0].rstrip().endswith((" backend", " ui", " backend \\")) for u in ups), ups
+
+
+def test_the_session_is_handed_over_again_after_the_ui_start():
+    body = _start_body()
+    ui = body.index("--no-deps ui", body.index("dev_session_deliver_first"))
+    assert "dev_session_deliver" in body[ui:]
+
+
+# ── 3d. developer mode needs an SDK that has it ────────────────────────────────────────────────
+
+DEVELOPER_SDK_FLOOR = (7, 2, 0)  # ajna-cloud 7.2.0 added developer mode (developer_bricks)
+
+
+def test_the_local_base_image_carries_an_sdk_with_developer_mode():
+    # 2026-12-12: the compose built on py312-7.0.0, whose SDK ignores AJNA_DEVELOPER_MODE, so the
+    # backend read the kit's AJNA_SECRETS_ADAPTER=env and crashed ("no 'secrets' adapter 'env'").
+    import re
+    text = (ROOT / "docker-compose.local.yml").read_text()
+    m = re.search(r"BASE_IMAGE: ghcr\.io/ajnacloud-ksj/ajna-lambda-base:py312-(\d+)\.(\d+)\.(\d+)", text)
+    assert m, "the compose names no released base image"
+    assert tuple(int(x) for x in m.groups()) >= DEVELOPER_SDK_FLOOR, m.group(0)
+
+
+def test_developer_mode_refuses_by_name_an_image_without_it():
+    text = (ROOT / "local_start.sh").read_text()
+    i = text.index('if [ "${AJNA_DEVELOPER_MODE:-}" = "on" ]; then')
+    block = text[i:text.index("\nfi\n", i)]
+    assert "import ajna_cloud.developer_bricks" in block
+    assert "DEV_SDK_TOO_OLD" in block
+    assert block.index("DEV_SDK_TOO_OLD") < block.index("dev_session_wait")
+
+
+# ── 3e. the ui starts and the page opens only once the backend is healthy ──────────────────────
+
+# docker inspect answers "<State.Status> <Health.Status>", one line per call, from a list.
+_HEALTH_STUB = ('_dev_backends() {{ echo cid1; }};'
+                ' docker() {{ local n; n=$(cat "{d}/n" 2>/dev/null || echo 0); echo $((n + 1)) > "{d}/n";'
+                ' sed -n "$((n + 1))p" "{d}/states" | grep . || tail -n 1 "{d}/states"; }}')
+
+
+def _health(tmp_path, states, wait=6):
+    (tmp_path / "states").write_text("\n".join(states) + "\n")
+    return harness(tmp_path, "\n".join([f"DEV_SESSION_HEALTH_WAIT_S={wait} DEV_SESSION_HEALTH_POLL_S=1",
+                                        _HEALTH_STUB.format(d=tmp_path),
+                                        'dev_session_wait_healthy; echo "RC=$?"']))
+
+
+def test_it_waits_for_a_slow_backend_to_become_healthy(tmp_path):
+    # 2026-12-12: an emulated backend was still starting when the page opened (ECONNREFUSED).
+    out = _health(tmp_path, ["running starting", "running starting", "running healthy"])
+    assert "RC=0" in out.stdout, out.stderr
+
+
+def test_it_stops_at_once_by_name_when_the_backend_is_not_running(tmp_path):
+    out = _health(tmp_path, ["restarting ", "restarting "], wait=30)
+    assert "RC=0" not in out.stdout and "DEV_BACKEND_NOT_RUNNING" in out.stderr
+    assert "./dev.sh logs backend" in out.stderr
+    assert int((tmp_path / "n").read_text()) == 1
+
+
+def test_it_refuses_by_name_when_the_backend_never_becomes_healthy(tmp_path):
+    out = _health(tmp_path, ["running starting"], wait=2)
+    assert "RC=0" not in out.stdout and "DEV_BACKEND_NOT_HEALTHY" in out.stderr
+    assert "./dev.sh logs backend" in out.stderr
+
+
+def test_the_start_waits_for_health_after_the_handover_and_before_the_ui():
+    body = _start_body()
+    handover = body.index("dev_session_deliver_first")
+    healthy = body.index("dev_session_wait_healthy")
+    assert handover < healthy < body.index("--no-deps ui", handover)

@@ -133,6 +133,17 @@ dev_session_env_check() {
   [ "$bad" -eq 0 ]
 }
 
+# The compose reads the backend .env (env_file), and a fresh checkout has none: make it from the
+# committed .env.example, as check_env does for the other start. It holds no app id (that is
+# .ajna/app-name). The ui's .env is not needed here: the compose sets the ui's API settings itself.
+dev_session_env_file() {
+  [ -f "$BACKEND_ENV" ] && return 0
+  [ -f "$BACKEND_ENV_EXAMPLE" ] \
+    || { error "DEV_ENV_EXAMPLE_MISSING: neither $BACKEND_ENV nor $BACKEND_ENV_EXAMPLE exists: restore .env.example from the repo (git checkout .env.example); refused"; return 1; }
+  info ".env not found: creating it from .env.example ..."
+  cp "$BACKEND_ENV_EXAMPLE" "$BACKEND_ENV" || { error "DEV_ENV_NOT_WRITTEN: could not write $BACKEND_ENV; refused"; return 1; }
+}
+
 # In a subshell that runs compose: take away each name of the refused list that this shell has, so
 # no cloud runtime name and no app identity of the developer's other work reaches a container. The
 # developer's own shell keeps its settings, and nothing is said.
@@ -314,6 +325,7 @@ dev_session_dc() {
   if [ -d "$lp" ]; then lp="$(cd "$lp" && pwd)"; else lp="./local-plugins"; fi
   (
   _dev_unset_refused
+  APP_NAME="$DEV_SESSION_APP" \
   APP_IMAGE="$project-backend" \
   AJNA_BIND_ADDR="$DEV_SESSION_BIND_ADDR" \
   AJNA_KIT_RUNTIME_ENV="$local_dir/no-kit-env" \
@@ -367,6 +379,53 @@ dev_session_deliver() {
       || { warn "Developer session: could not hand the session to container $cid"; failed=1; }
   done
   [ "$failed" -eq 0 ]
+}
+
+# The FIRST handover at start: the backend just started, and under emulation (an arm64 image on
+# an amd64 machine) it can take a while to show in `docker ps`. Wait for it, then hand over. Never
+# skip silently: no backend means the container would wait out its session time for nothing.
+DEV_SESSION_DELIVER_WAIT_S="${DEV_SESSION_DELIVER_WAIT_S:-120}"
+DEV_SESSION_DELIVER_POLL_S="${DEV_SESSION_DELIVER_POLL_S:-2}"
+dev_session_deliver_first() {
+  local cids="" waited=0
+  while :; do
+    cids="$(_dev_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
+    [ -n "$cids" ] && break
+    if [ "$waited" -ge "$DEV_SESSION_DELIVER_WAIT_S" ]; then
+      error "DEV_BACKEND_NOT_FOUND: no running backend container of this machine after ${DEV_SESSION_DELIVER_WAIT_S}s, so the session was not handed over. Check: docker ps -a, then ./dev.sh logs backend; refused"
+      return 1
+    fi
+    sleep "$DEV_SESSION_DELIVER_POLL_S"
+    waited=$((waited + DEV_SESSION_DELIVER_POLL_S))
+  done
+  dev_session_deliver
+}
+
+# Wait until the backend container reports healthy (its compose health check), before the ui
+# starts and the page opens. Docker's own status: no port or address of this mode is assumed. An
+# emulated backend (arm64 image on amd64) starts several times slower, hence the long default.
+DEV_SESSION_HEALTH_WAIT_S="${DEV_SESSION_HEALTH_WAIT_S:-300}"
+DEV_SESSION_HEALTH_POLL_S="${DEV_SESSION_HEALTH_POLL_S:-2}"
+dev_session_wait_healthy() {
+  local cids cid state status health waited=0
+  cids="$(_dev_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
+  cid="${cids%%$'\n'*}"
+  [ -n "$cid" ] || { error "DEV_BACKEND_NOT_FOUND: no running backend container of this machine. Check: docker ps -a, then ./dev.sh logs backend; refused"; return 1; }
+  info "Developer session: waiting for the backend to be healthy (up to ${DEV_SESSION_HEALTH_WAIT_S}s)"
+  while :; do
+    state="$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cid" 2>/dev/null)" || state=""
+    status="${state%% *}"; health="${state#* }"
+    if [ "$status" != "running" ]; then
+      error "DEV_BACKEND_NOT_RUNNING: the backend container is '${status:-gone}', not running. Check: ./dev.sh logs backend; refused"
+      return 1
+    fi
+    [ "$health" = "healthy" ] && return 0
+    if [ "$waited" -ge "$DEV_SESSION_HEALTH_WAIT_S" ]; then
+      error "DEV_BACKEND_NOT_HEALTHY: the backend is not healthy after ${DEV_SESSION_HEALTH_WAIT_S}s (health: ${health:-none}). Check: ./dev.sh logs backend; refused"
+      return 1
+    fi
+    sleep "$DEV_SESSION_HEALTH_POLL_S"; waited=$((waited + DEV_SESSION_HEALTH_POLL_S))
+  done
 }
 
 # Open the entry address with the one-use secret in NO process argument: the secret is in an
@@ -509,6 +568,7 @@ dev_session_start() {
   dev_session_door "$door" || return 1
   dev_session_ports || return 1
   dev_session_env_check || return 1
+  dev_session_env_file || return 1
   check_docker
   ensure_ghcr_login
   if [ "$svc" != "backend" ] && [ ! -e "$UI_DIR/.git" ]; then
@@ -517,7 +577,9 @@ dev_session_start() {
   fi
   if [ "$svc" = "ui" ]; then
     dev_session_active || { error "The developer mode's ui needs the backend first: ./dev.sh start --developer=$door"; return 1; }
-    dev_session_dc up -d --build ui
+    # The ui alone: never recreate the backend that holds the session (--no-deps).
+    dev_session_dc up -d --build --no-deps ui || return 1
+    dev_session_deliver || warn "Developer session: the session could not be handed over again (the refresher retries)"
     return
   fi
   dev_session_key || return 1
@@ -530,9 +592,14 @@ dev_session_start() {
   # a healthy backend (the same order as dev_platform.sh platform_up).
   dev_session_dc up -d --build --force-recreate --no-deps backend \
     || { error "Developer session: the backend did not start"; return 1; }
-  dev_session_deliver || return 1
+  dev_session_deliver_first || return 1
+  dev_session_wait_healthy || return 1
   if [ -z "$svc" ]; then
-    dev_session_dc up -d --build || { error "Developer session: the ui did not start (./dev.sh logs)"; return 1; }
+    # The ui ALONE (--no-deps): a plain `up --build` may recreate the backend (an emulated
+    # arm64 build on an amd64 machine is not byte-identical), and a new container has an empty
+    # session folder. Then hand the session over again, in case anything did recreate it.
+    dev_session_dc up -d --build --no-deps ui || { error "Developer session: the ui did not start (./dev.sh logs)"; return 1; }
+    dev_session_deliver || warn "Developer session: the session could not be handed over again (the refresher retries)"
   fi
   dev_session_spawn
   echo ""

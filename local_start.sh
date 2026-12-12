@@ -74,6 +74,12 @@ fi
 # Developer mode: wait for the first session file that dev.sh streams into the tmpfs on docker
 # exec stdin, BEFORE the app or any command starts.
 if [ "${AJNA_DEVELOPER_MODE:-}" = "on" ]; then
+  # The image's SDK must have developer mode (ajna-cloud >= 7.2.0). An older SDK ignores the
+  # setting and reads the kit's bricks from .env, so it would fail later with an unclear error.
+  if ! python -c "import ajna_cloud.developer_bricks" 2>/dev/null; then
+    echo "DEV_SDK_TOO_OLD: the image's ajna-cloud SDK has no developer mode (needs 7.2.0 or later); the compose's BASE_IMAGE is too old: refused" >&2
+    exit 1
+  fi
   . /var/task/local_dev_session.sh
   dev_session_wait || exit 1
 fi

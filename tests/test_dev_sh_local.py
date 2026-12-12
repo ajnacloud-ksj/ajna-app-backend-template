@@ -456,12 +456,14 @@ def test_kit_setup_registers_identities_and_never_installs():
 def _kit_setup_with(tmp_path, env_output: str):
     """Run the real kit_setup with a fake kit_local whose `env` prints ``env_output``."""
     env_file = tmp_path / ".env"
-    env_file.write_text("APP_NAME=acme\n", encoding="utf-8")
+    env_file.write_text("TENANT_ID=acme\n", encoding="utf-8")
+    app_file = tmp_path / "app-name"
+    app_file.write_text("acme\n", encoding="utf-8")
     fake = (f"kit_local() {{ case \"$1\" in identities) echo IDENTITIES;; "
             f"env) printf '{env_output}';; esac; }}")
     script = "\n".join([
         "set -euo pipefail", 'info() { :; }', 'warn() { echo "WARN $*" >&2; }',
-        'error() { echo "ERROR $*" >&2; }', f'BACKEND_ENV="{env_file}"',
+        'error() { echo "ERROR $*" >&2; }', f'BACKEND_ENV="{env_file}"', f'APP_NAME_FILE="{app_file}"',
         KIT_STUB, "kit_names", fake,
         _function("_env_val"), _function("_set_env_kv"), _function("_unset_env_kv"), _function("kit_app"),
         re.search(r"^KIT_ENV_NAMES=.*$", DEV_SH.read_text(encoding="utf-8"), re.M).group(0),
@@ -492,7 +494,7 @@ def test_kit_setup_refuses_a_key_whatever_kit_local_prints(tmp_path, key):
     as it was (kit_setup checks every name before it writes)."""
     out, env = _kit_setup_with(tmp_path, f"AJNA_WORKLOAD_PROOF=kit\\nIBEX_CELL_ID=c1\\n{key}=ibx_x1\\n")
     assert "RC=0" not in out.stdout and "never goes into .env" in out.stderr
-    assert env == "APP_NAME=acme\n", env              # unchanged: nothing half-written
+    assert env == "TENANT_ID=acme\n", env              # unchanged: nothing half-written
 
 
 TOKEN = "AJNA_RUNTIME_ASGI_SCHEDULER_TOKEN"
@@ -577,7 +579,9 @@ def _compose_config(tmp_path, runtime_env: Path, deploy_env: Path = None):
            "UI_LOCK_HASH": "0" * 64,
            # The kit's names, as dc() passes them (kit_instance.py, a cell-1 app in "main").
            "KIT_APP_PORT_BACKEND": "8000", "KIT_APP_PORT_UI": "5173", "KIT_DOOR_ZONE": "kit.test",
-           "KIT_APP_CELL_ID": "local:dev:local-1"}
+           "KIT_APP_CELL_ID": "local:dev:local-1",
+           # Set by dc() from kit_app (.ajna/app-name), never from .env.
+           "APP_NAME": "acme"}
     return subprocess.run([DOCKER, "compose", "-p", "acme-main", "--profile", "deploy", "-f",
                            str(project / "docker-compose.local.yml"), "--env-file", os.devnull,
                            "config", "--format", "json"], capture_output=True, text=True,
@@ -1348,28 +1352,7 @@ def test_every_branch_setting_has_its_pin():
                                 "PLUGINS", "SELF"}
 
 
-@needs_bash_git
-@pytest.mark.parametrize("env_text,want_app", [
-    ("APP_NAME=acme-app\nAPP_PREFIX=acme\n", "acme-app"),
-    ("APP_PREFIX=acme\n", None),   # APP_PREFIX is never the app name: no fallback
-    ("", None),
-])
-def test_kit_app_is_app_name_and_refuses_without_it(tmp_path, env_text, want_app):
-    env_file = tmp_path / ".env"
-    env_file.write_text(env_text)
-    script = "\n".join([
-        'error() { echo "ERR $*" >&2; }',
-        _function("_env_val"),
-        _function("kit_app"),
-        f'BACKEND_ENV="{env_file}"',
-        "kit_app",
-    ])
-    out = _bash(script)
-    if want_app:
-        assert out.returncode == 0 and out.stdout.strip() == want_app
-    else:
-        assert out.returncode == 1 and out.stdout == ""
-        assert "APP_NAME (the app's registry id) must be set" in out.stderr
+# kit_app reads .ajna/app-name only: tests/test_dev_app_name.py.
 
 
 # --- the app's kit provision runs at the end of its deploy (the kit seed's per-app part) ------
