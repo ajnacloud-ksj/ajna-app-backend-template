@@ -550,7 +550,9 @@ dev_session_start() {
   fi
   if [ "$svc" = "ui" ]; then
     dev_session_active || { error "The developer mode's ui needs the backend first: ./dev.sh start --developer=$door"; return 1; }
-    dev_session_dc up -d --build ui
+    # The ui alone: never recreate the backend that holds the session (--no-deps).
+    dev_session_dc up -d --build --no-deps ui || return 1
+    dev_session_deliver || warn "Developer session: the session could not be handed over again (the refresher retries)"
     return
   fi
   dev_session_key || return 1
@@ -565,7 +567,11 @@ dev_session_start() {
     || { error "Developer session: the backend did not start"; return 1; }
   dev_session_deliver_first || return 1
   if [ -z "$svc" ]; then
-    dev_session_dc up -d --build || { error "Developer session: the ui did not start (./dev.sh logs)"; return 1; }
+    # The ui ALONE (--no-deps): a plain `up --build` may recreate the backend (an emulated
+    # arm64 build on an amd64 machine is not byte-identical), and a new container has an empty
+    # session folder. Then hand the session over again, in case anything did recreate it.
+    dev_session_dc up -d --build --no-deps ui || { error "Developer session: the ui did not start (./dev.sh logs)"; return 1; }
+    dev_session_deliver || warn "Developer session: the session could not be handed over again (the refresher retries)"
   fi
   dev_session_spawn
   echo ""

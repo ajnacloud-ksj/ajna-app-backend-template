@@ -1322,3 +1322,29 @@ def test_the_first_handover_waits_for_a_slow_backend_then_hands_the_session_over
                                        'dev_session_deliver_first; echo "RC=$?"']))
     assert "RC=0" in out.stdout, out.stderr
     assert (tmp_path / "put.log").read_text().strip() == "PUT cid1"
+
+
+# ── 3c. the ui start never recreates the backend that holds the session ────────────────────────
+
+def _start_body() -> str:
+    text = (ROOT / "dev_session.sh").read_text()
+    i = text.index("dev_session_start() {")
+    return text[i:text.index("\n}\n", i)]
+
+
+def test_the_ui_is_started_alone_so_the_backend_with_the_session_is_never_recreated():
+    # An emulated arm64 build on an amd64 machine (2026-12-12) is not byte-identical, so a plain
+    # `up -d --build` after the handover recreated the backend with an empty session folder.
+    body = _start_body()
+    ups = [line.strip() for line in body.splitlines() if "dev_session_dc up " in line]
+    assert ups, body
+    for line in ups:
+        assert "--no-deps" in line, line
+    assert sum("--no-deps backend" in u for u in ups) == 1
+    assert all(u.split("||")[0].rstrip().endswith((" backend", " ui", " backend \\")) for u in ups), ups
+
+
+def test_the_session_is_handed_over_again_after_the_ui_start():
+    body = _start_body()
+    ui = body.index("--no-deps ui", body.index("dev_session_deliver_first"))
+    assert "dev_session_deliver" in body[ui:]
