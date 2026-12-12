@@ -972,9 +972,37 @@ def test_the_relays_own_refusals_have_one_line_each(tmp_path):
     assert "not_a_developer" in second and "is not a developer of acme in the organisation devs" in second
 
 
-def test_a_third_machine_is_told_to_ask_the_operator(tmp_path):
+def test_a_third_computer_is_told_to_remove_an_old_one_in_the_portal(tmp_path):
+    """D6 (owner 2026-12-12): the developer and the org admins remove a computer, never the operator."""
     out = harness(tmp_path, f'dev_session_door "{DOOR}"; DEV_HTTP_STATUS=409; _dev_refusal_line machine_limit')
-    assert "machine_limit" in out.stdout and "Ask the operator to remove an old machine" in out.stdout
+    (line,) = out.stdout.splitlines()
+    assert "machine_limit" in line and "maximum number of computers for acme" in line
+    assert "Remove an old computer in the portal (My account → Computers), or ask an admin" in line
+    assert "operator" not in line
+
+
+def test_an_unapproved_computer_is_told_who_adds_developers(tmp_path):
+    """D2 (owner 2026-12-12): no operator approves a developer or a computer; an org owner or admin
+    adding the developer is the approval."""
+    out = harness(tmp_path, f'dev_session_door "{DOOR}"; DEV_HTTP_STATUS=403; _dev_refusal_line machine_not_approved')
+    (line,) = out.stdout.splitlines()
+    assert "this computer" in line and "is not approved" in line
+    assert "An owner or admin of the organisation devs adds developers in the portal (Developers page)" in line
+    assert "operator" not in line
+
+
+def test_no_developer_text_sends_the_developer_to_the_operator_for_people_or_computers():
+    text = session_text()
+    for retired in ("Ask a cockpit operator to approve", "Ask the operator to remove",
+                    "when the operator removes the machine", "for the operator's list", "; ask the operator"):
+        assert retired not in text, retired
+
+
+def test_the_readme_says_windows_means_wsl_2_only():
+    """D9 (owner 2026-12-12)."""
+    readme = (ROOT / "README.md").read_text()
+    assert "Windows: WSL 2 only" in readme
+    assert "an operator can remove an old one" not in readme
 
 
 # ── the SDK contract fa26f91: the cloud runtime names, in the .env and in the shell ────────────
@@ -1045,7 +1073,7 @@ def test_a_revoke_that_ended_nothing_gives_one_warning_line(tmp_path, relay):
     r = relay({f"{RELAY}/revoke": [[200, {"revoked": False}]]})
     out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'", "_dev_end_stored"]))
     lines = [x for x in out.stderr.splitlines() if "WARN" in x]
-    assert len(lines) == 1 and "ends at the session's end or when the operator removes the machine" in lines[0]
+    assert len(lines) == 1 and "ends at the session's end or when this computer is removed in the portal (My account → Computers)" in lines[0]
     assert not (key_file(tmp_path).parent / "acme.devs.blob").exists()
 
 
@@ -1057,7 +1085,7 @@ def test_a_confirmed_revoke_gives_no_warning(tmp_path, relay, answer):
 
 
 MORE_LINES = [("dev_door_refused", "is not a developer door of acme"),
-              ("dev_org_not_ready", "developer access is not enabled for the organisation devs; ask the operator"),
+              ("dev_org_not_ready", "local development is not on for the organisation devs. An owner of that organisation can ask the platform team to turn it on"),
               ("env_mismatch", "is not the dev environment"),
               ("dev_store_not_atomic", "Tell the platform operator"),
               ("dev_sessions_unavailable", "Tell the platform operator"),
@@ -1219,7 +1247,7 @@ def test_a_pairing_waits_five_minutes_and_says_so(tmp_path, relay):
 
 @pytest.mark.parametrize("code,words", [
     ("dev_notice_unavailable", "developer access is not ready: the operator must set up mail"),
-    ("dev_signature_invalid", "this machine is not registered or its key changed")])
+    ("dev_signature_invalid", "this computer is not registered or its key changed")])
 def test_the_review_refusals_have_their_own_lines(tmp_path, code, words):
     out = harness(tmp_path, f'dev_session_door "{DOOR}"; DEV_HTTP_STATUS=401; _dev_refusal_line {code}')
     (line,) = out.stdout.splitlines()

@@ -281,25 +281,25 @@ _dev_refusal_line() {
     "$DEV_SESSION_CODE_EXPIRED")
       echo "Developer session ($code): your sign-in has ended (the session maximum). $again and sign in." ;;
     "$DEV_SESSION_CODE_NOT_APPROVED")
-      echo "Developer session ($code): this machine (key ...${DEV_SESSION_FP: -8}) is not approved. Ask a cockpit operator to approve it. $again after that." ;;
+      echo "Developer session ($code): this computer (key ...${DEV_SESSION_FP: -8}) is not approved for $DEV_SESSION_APP. An owner or admin of the organisation $DEV_SESSION_ORG adds developers in the portal (Developers page). $again after that." ;;
     "$DEV_SESSION_CODE_NOT_DEVELOPER")
       echo "Developer session ($code): your account is not a developer of $DEV_SESSION_APP in the organisation $DEV_SESSION_ORG. Ask an admin of that organisation for the developer role. $again after that." ;;
     "$DEV_SESSION_CODE_MACHINE_LIMIT")
-      echo "Developer session ($code): you have the maximum number of machines for $DEV_SESSION_APP. Ask the operator to remove an old machine. $again after that." ;;
+      echo "Developer session ($code): you have the maximum number of computers for $DEV_SESSION_APP. Remove an old computer in the portal (My account → Computers), or ask an admin of the organisation $DEV_SESSION_ORG. $again after that." ;;
     "$DEV_SESSION_CODE_UNAVAILABLE")
       echo "Developer session ($code): the deployed dev app at $DEV_SESSION_DOOR cannot serve developers now (HTTP ${DEV_HTTP_STATUS:-none}). Tell the platform operator. $again later." ;;
     "$DEV_SESSION_CODE_DOOR")
       echo "Developer session ($code): $DEV_SESSION_DOOR is not a developer door of $DEV_SESSION_APP. Use https://<developer organisation>.$DEV_SESSION_APP.<zone>." ;;
     "$DEV_SESSION_CODE_ORG_NOT_READY")
-      echo "Developer session ($code): developer access is not enabled for the organisation $DEV_SESSION_ORG; ask the operator. $again after that." ;;
+      echo "Developer session ($code): local development is not on for the organisation $DEV_SESSION_ORG. An owner of that organisation can ask the platform team to turn it on. $again after that." ;;
     "$DEV_SESSION_CODE_ENV")
       echo "Developer session ($code): the app at $DEV_SESSION_DOOR is not the dev environment. The developer mode works with a dev door only." ;;
     "$DEV_SESSION_CODE_NO_MAIL")
       echo "Developer session ($code): developer access is not ready: the operator must set up mail. $again after that." ;;
     "$DEV_SESSION_CODE_KEY_UNKNOWN")
-      echo "Developer session ($code): this machine is not registered or its key changed. $again to pair." ;;
+      echo "Developer session ($code): this computer is not registered or its key changed. $again to pair." ;;
     "$DEV_SESSION_CODE_CLOCK")
-      echo "Developer session ($code): this machine's clock differs from the server's by more than 30 s. Set the clock. $again." ;;
+      echo "Developer session ($code): this computer's clock differs from the server's by more than 30 s. Set the clock. $again." ;;
     *)
       if _dev_in "$code" "$DEV_SESSION_CODES_PAIRING_ENDED"; then
         echo "Developer session ($code): this pairing has ended (a wrong number too many times, or its time is over). $again."
@@ -460,8 +460,8 @@ _dev_open() {
   "$opener" "$1" >/dev/null 2>&1
 }
 
-# This machine's name for the operator's list: hostname/os in the relay's character set (each
-# other byte is a "-"), cut to the relay's length.
+# This computer's name: hostname/os in the relay's character set (each other byte is a "-"), cut
+# to the relay's length.
 _dev_label() {
   local label
   label="$(hostname -s 2>/dev/null || hostname)/$(uname -s)"
@@ -534,7 +534,7 @@ _dev_end_stored() {
   if blob="$(_dev_blob_read)"; then
     if ! _dev_post "$DEV_SESSION_PATH_REVOKE" "{\"$DEV_SESSION_F_BLOB\":\"$blob\"}" || [ "$DEV_HTTP_STATUS" != "200" ] \
        || printf '%s' "$DEV_HTTP_BODY" | grep -E "\"$DEV_SESSION_F_REVOKED\"[[:space:]]*:[[:space:]]*false" >/dev/null; then
-      warn "Developer session: the cockpit did not confirm the end of this machine's session: its access ends at the session's end or when the operator removes the machine"
+      warn "Developer session: the cockpit did not confirm the end of this machine's session: its access ends at the session's end or when this computer is removed in the portal (My account → Computers)"
     fi
   fi
   _dev_blob_remove
