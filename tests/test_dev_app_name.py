@@ -19,8 +19,16 @@ DEV_SH = ROOT / "dev.sh"
 BASH = shutil.which("bash") or ""
 pytestmark = pytest.mark.skipif(not BASH, reason="needs bash")
 
-SHELL_FILES = ("dev.sh", "dev_platform.sh", "dev_session.sh", "dev_session_lib.sh", "local_start.sh",
-               "local_kit_key.sh", "local_dev_session.sh")
+def _parity_files() -> tuple[str, ...]:
+    """The start-up files every app copies (ci/template_parity.py PARITY_FILES): one list, so a new
+    script (dev_dx.sh, 2026-12-12) is never missing from the fresh checkout below."""
+    text = (ROOT / "ci" / "template_parity.py").read_text(encoding="utf-8")
+    block = re.search(r"^PARITY_FILES = \((.*?)\)", text, re.S | re.M)
+    assert block, "PARITY_FILES not found in ci/template_parity.py"
+    return tuple(re.findall(r'"([^"]+)"', block.group(1)))
+
+
+SHELL_FILES = tuple(f for f in _parity_files() if f.endswith(".sh"))
 
 
 def _function(name: str) -> str:

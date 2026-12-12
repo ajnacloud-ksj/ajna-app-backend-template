@@ -6,8 +6,9 @@
 #   ./dev.sh start   [backend|ui]   — build & start (all services or one)
 #   ./dev.sh stop    [backend|ui]   — stop (all or one)
 #   ./dev.sh restart [backend|ui]   — stop + start
-#   ./dev.sh logs    [backend|ui]   — tail logs (all or one)
-#   ./dev.sh status                 — show running containers + ports
+#   ./dev.sh logs    [backend|ui|all] [-f] [--since 10m] [--tail N] [--errors]
+#   ./dev.sh status                 — mode, URLs, health of each service, SDK
+#   ./dev.sh doctor  [--developer]  — the checks before a start (Docker, ghcr, ports, .env, SDK)
 #   ./dev.sh build   [backend|ui]   — rebuild image(s) without starting
 
 set -euo pipefail
@@ -31,6 +32,9 @@ BACKEND_ENV="$SCRIPT_DIR/.env"
 BACKEND_ENV_EXAMPLE="$SCRIPT_DIR/.env.example"
 # The app's registry id: ONE committed file (never .env, which is untracked and goes stale).
 APP_NAME_FILE="$SCRIPT_DIR/.ajna/app-name"
+# status, logs, doctor and the summary box (dev_dx.sh): its own file, see there.
+# shellcheck source=dev_dx.sh
+. "$SCRIPT_DIR/dev_dx.sh"
 # The remote-platform mode (AJNA_PLATFORM_HOST): its own file, see there.
 # shellcheck source=dev_platform.sh
 . "$SCRIPT_DIR/dev_platform.sh"
@@ -1441,11 +1445,12 @@ cmd_start() {
     fi
   fi
 
-  info "Commands:"
-  echo "  Tail logs:   ./dev.sh logs [backend|ui]"
-  echo "  Stop all:    ./dev.sh stop"
+  info "More:"
   echo "  Rebuild:     ./dev.sh restart backend"
   echo "  DB setup:    ./dev.sh deploy on the kit (its runner); ./dev.sh db-setup only with IBEX_MODE=remote"
+  # The one box to read (dev_dx.sh): also on the terminal when stdout is a pipe.
+  dx_summary_box "$(dx_mode_label "$(dx_mode)")" "$(ui_local_url)" \
+    "http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND" "$(dx_backend_health "$KIT_APP_PROJECT")" ""
 }
 
 cmd_stop() {
@@ -1475,21 +1480,25 @@ cmd_restart() {
   cmd_start "$@"
 }
 
+# One merged, service-prefixed stream (dev_dx.sh dx_logs): the recent lines, or -f to follow.
 cmd_logs() {
-  local svc="${1:-}"
   check_docker
-  if [ -n "$svc" ]; then
-    dc logs -f "$svc"
-  else
-    dc logs -f
-  fi
+  dx_logs "$@"
+}
+
+# The checks before a start (dev_dx.sh dx_doctor); exit 1 on a FAIL line.
+cmd_doctor() {
+  dx_doctor "$@"
 }
 
 cmd_status() {
   check_docker
   if dev_session_active; then dev_session_status; return; fi
   kit_names || return 1
-  dc ps
+  local rc=0
+  echo "Mode: $(dx_mode_label "$(dx_mode)")"
+  dx_status_table "$KIT_APP_PROJECT" || rc=$?
+  dx_status_sdk "$KIT_APP_PROJECT"
   echo ""
   info "Ports (the kit's, $KIT_INSTANCE):"
   echo "  Backend  →  http://${AJNA_BIND_ADDR:-localhost}:$PORT_BACKEND"
@@ -1503,6 +1512,7 @@ cmd_status() {
     echo "  MinIO API       →  http://localhost:${!s3:?kit_instance.py sets $s3}"
     echo "  MinIO Console   →  http://localhost:${!console:?kit_instance.py sets $console}"
   fi
+  return "$rc"
 }
 
 cmd_build() {
@@ -1750,12 +1760,13 @@ case "$CMD" in
   start)    cmd_start    "$@" ;;
   stop)     cmd_stop     "${1:-}" ;;
   restart)  cmd_restart  "$@" ;;
-  logs)     cmd_logs     "${1:-}" ;;
+  logs)     cmd_logs     "$@" ;;
   status)   cmd_status ;;
   build)    cmd_build    "${1:-}" ;;
   db-setup) cmd_db_setup ;;
   deploy)   cmd_deploy ;;
   reset-db) cmd_reset_db "$@" ;;
+  doctor)   cmd_doctor   "$@" ;;
   help|*)
     echo ""
     echo "Usage: $0 <command> [service] [--local|--remote]"
@@ -1776,8 +1787,11 @@ case "$CMD" in
     echo "                     portal-backend and portal-ui (or PORTAL_BACKEND_PATH/PORTAL_UI_PATH)."
     echo "  stop   [svc]       Stop (all or one service)"
     echo "  restart [svc]      Stop + start"
-    echo "  logs   [svc]       Tail logs"
-    echo "  status             Show running containers and URLs"
+    echo "  logs [backend|ui|all] [-f] [--since 10m] [--tail N] [--errors]"
+    echo "                     One merged stream: the last 200 lines (-f follows); --errors keeps"
+    echo "                     the error lines and whole tracebacks (paste them in a bug report)"
+    echo "  status             Mode, URLs, the health of each container (docker inspect), SDK"
+    echo "  doctor [--developer]  Checks: Docker, compose, ghcr, arch, ports, opener, .env keys, SDK"
     echo "  build  [svc]       Rebuild image(s) without starting"
     echo "  db-setup           Database setup with IBEX_MODE=remote only (on the kit the runner runs it: ./dev.sh deploy)"
     echo "  deploy             Local deploy of the COMMITTED HEAD via the local runner and cockpit"
