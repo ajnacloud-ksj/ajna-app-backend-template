@@ -401,6 +401,33 @@ dev_session_deliver_first() {
   dev_session_deliver
 }
 
+# Wait until the backend container reports healthy (its compose health check), before the ui
+# starts and the page opens. Docker's own status: no port or address of this mode is assumed. An
+# emulated backend (arm64 image on amd64) starts several times slower, hence the long default.
+DEV_SESSION_HEALTH_WAIT_S="${DEV_SESSION_HEALTH_WAIT_S:-300}"
+DEV_SESSION_HEALTH_POLL_S="${DEV_SESSION_HEALTH_POLL_S:-2}"
+dev_session_wait_healthy() {
+  local cids cid state status health waited=0
+  cids="$(_dev_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
+  cid="${cids%%$'\n'*}"
+  [ -n "$cid" ] || { error "DEV_BACKEND_NOT_FOUND: no running backend container of this machine. Check: docker ps -a, then ./dev.sh logs backend; refused"; return 1; }
+  info "Developer session: waiting for the backend to be healthy (up to ${DEV_SESSION_HEALTH_WAIT_S}s)"
+  while :; do
+    state="$(docker inspect -f '{{.State.Status}} {{if .State.Health}}{{.State.Health.Status}}{{end}}' "$cid" 2>/dev/null)" || state=""
+    status="${state%% *}"; health="${state#* }"
+    if [ "$status" != "running" ]; then
+      error "DEV_BACKEND_NOT_RUNNING: the backend container is '${status:-gone}', not running. Check: ./dev.sh logs backend; refused"
+      return 1
+    fi
+    [ "$health" = "healthy" ] && return 0
+    if [ "$waited" -ge "$DEV_SESSION_HEALTH_WAIT_S" ]; then
+      error "DEV_BACKEND_NOT_HEALTHY: the backend is not healthy after ${DEV_SESSION_HEALTH_WAIT_S}s (health: ${health:-none}). Check: ./dev.sh logs backend; refused"
+      return 1
+    fi
+    sleep "$DEV_SESSION_HEALTH_POLL_S"; waited=$((waited + DEV_SESSION_HEALTH_POLL_S))
+  done
+}
+
 # Open the entry address with the one-use secret in NO process argument: the secret is in an
 # owner-only page file (in a new 0700 folder) that sends the browser on, and the opener gets the
 # file's name. The page and its folder are removed after DEV_SESSION_ENTER_PAGE_S, and when the
@@ -566,6 +593,7 @@ dev_session_start() {
   dev_session_dc up -d --build --force-recreate --no-deps backend \
     || { error "Developer session: the backend did not start"; return 1; }
   dev_session_deliver_first || return 1
+  dev_session_wait_healthy || return 1
   if [ -z "$svc" ]; then
     # The ui ALONE (--no-deps): a plain `up --build` may recreate the backend (an emulated
     # arm64 build on an amd64 machine is not byte-identical), and a new container has an empty

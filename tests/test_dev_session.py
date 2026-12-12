@@ -1372,3 +1372,44 @@ def test_developer_mode_refuses_by_name_an_image_without_it():
     assert "import ajna_cloud.developer_bricks" in block
     assert "DEV_SDK_TOO_OLD" in block
     assert block.index("DEV_SDK_TOO_OLD") < block.index("dev_session_wait")
+
+
+# ── 3e. the ui starts and the page opens only once the backend is healthy ──────────────────────
+
+# docker inspect answers "<State.Status> <Health.Status>", one line per call, from a list.
+_HEALTH_STUB = ('_dev_backends() {{ echo cid1; }};'
+                ' docker() {{ local n; n=$(cat "{d}/n" 2>/dev/null || echo 0); echo $((n + 1)) > "{d}/n";'
+                ' sed -n "$((n + 1))p" "{d}/states" | grep . || tail -n 1 "{d}/states"; }}')
+
+
+def _health(tmp_path, states, wait=6):
+    (tmp_path / "states").write_text("\n".join(states) + "\n")
+    return harness(tmp_path, "\n".join([f"DEV_SESSION_HEALTH_WAIT_S={wait} DEV_SESSION_HEALTH_POLL_S=1",
+                                        _HEALTH_STUB.format(d=tmp_path),
+                                        'dev_session_wait_healthy; echo "RC=$?"']))
+
+
+def test_it_waits_for_a_slow_backend_to_become_healthy(tmp_path):
+    # 2026-12-12: an emulated backend was still starting when the page opened (ECONNREFUSED).
+    out = _health(tmp_path, ["running starting", "running starting", "running healthy"])
+    assert "RC=0" in out.stdout, out.stderr
+
+
+def test_it_stops_at_once_by_name_when_the_backend_is_not_running(tmp_path):
+    out = _health(tmp_path, ["restarting ", "restarting "], wait=30)
+    assert "RC=0" not in out.stdout and "DEV_BACKEND_NOT_RUNNING" in out.stderr
+    assert "./dev.sh logs backend" in out.stderr
+    assert int((tmp_path / "n").read_text()) == 1
+
+
+def test_it_refuses_by_name_when_the_backend_never_becomes_healthy(tmp_path):
+    out = _health(tmp_path, ["running starting"], wait=2)
+    assert "RC=0" not in out.stdout and "DEV_BACKEND_NOT_HEALTHY" in out.stderr
+    assert "./dev.sh logs backend" in out.stderr
+
+
+def test_the_start_waits_for_health_after_the_handover_and_before_the_ui():
+    body = _start_body()
+    handover = body.index("dev_session_deliver_first")
+    healthy = body.index("dev_session_wait_healthy")
+    assert handover < healthy < body.index("--no-deps ui", handover)
