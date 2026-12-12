@@ -117,14 +117,18 @@ def _run(tmp_path: Path, body: str, values: dict | None = None, *, rc: int = 0, 
                       + f"exit {up_rc}\n")
         up.chmod(0o755)
     env_file = tmp_path / ".env"
-    env_file.write_text("APP_NAME=takshaai\nIBEX_CELL_ID=local:dev:local-1\n", encoding="utf-8")
+    # An older .env: it holds no APP_NAME. The app's id is the committed .ajna/app-name.
+    env_file.write_text("IBEX_CELL_ID=local:dev:local-1\n", encoding="utf-8")
+    app_file = tmp_path / ".ajna" / "app-name"
+    app_file.parent.mkdir(exist_ok=True)
+    app_file.write_text("# the registry id\ntakshaai\n", encoding="utf-8")
     compose = tmp_path / "docker-compose.local.yml"
     compose.write_text("    args:\n        BASE_IMAGE: ghcr.io/x/ajna-lambda-base:py312-6.0.0\n")
     calls = tmp_path / "docker.calls"
     text = _text()
     lines = [
         "set -euo pipefail", "info() { :; }", 'warn() { echo "WARN $*" >&2; }',
-        'error() { echo "ERROR $*" >&2; }', f'BACKEND_ENV="{env_file}"', f'COMPOSE_FILE="{compose}"',
+        'error() { echo "ERROR $*" >&2; }', f'BACKEND_ENV="{env_file}"', f'APP_NAME_FILE="{app_file}"', f'COMPOSE_FILE="{compose}"',
         f'AJNA_SDK_PATH="{tmp_path}/sdk"', 'PROJECT_NAME="takshaai"',
         f'IBEX_LAMBDA_PATH="{tmp_path}/idl"', f'IBEX_COMPOSE_FILE="{tmp_path}/idl/docker-compose.local.yml"',
         # docker is faked: kit_local's `docker run` is logged; its stdout is what kit_local prints.
@@ -494,7 +498,9 @@ def _guard(tmp_path: Path, env_lines: str, runtime_lines: str):
     (keys / "kit" / "takshaai" / "runtime.env").write_text(runtime_lines, encoding="utf-8")
     env_file = tmp_path / ".env"
     env_file.write_text("APP_NAME=takshaai\n" + env_lines, encoding="utf-8")
-    lines = ["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }', f'BACKEND_ENV="{env_file}"',
+    app_file = tmp_path / "app-name"
+    app_file.write_text("takshaai\n", encoding="utf-8")
+    lines = ["set -euo pipefail", 'error() { echo "ERROR $*" >&2; }', f'BACKEND_ENV="{env_file}"', f'APP_NAME_FILE="{app_file}"',
              f'KIT_KEYS_DIR="{keys}"', _function("_env_val"), _function("kit_app"),
              _function("kit_platform_url_check"), "kit_platform_url_check && echo OK"]
     return subprocess.run([BASH, "-c", "\n".join(lines)], capture_output=True, text=True,

@@ -133,6 +133,17 @@ dev_session_env_check() {
   [ "$bad" -eq 0 ]
 }
 
+# The compose reads the backend .env (env_file), and a fresh checkout has none: make it from the
+# committed .env.example, as check_env does for the other start. It holds no app id (that is
+# .ajna/app-name). The ui's .env is not needed here: the compose sets the ui's API settings itself.
+dev_session_env_file() {
+  [ -f "$BACKEND_ENV" ] && return 0
+  [ -f "$BACKEND_ENV_EXAMPLE" ] \
+    || { error "DEV_ENV_EXAMPLE_MISSING: neither $BACKEND_ENV nor $BACKEND_ENV_EXAMPLE exists: restore .env.example from the repo (git checkout .env.example); refused"; return 1; }
+  info ".env not found: creating it from .env.example ..."
+  cp "$BACKEND_ENV_EXAMPLE" "$BACKEND_ENV" || { error "DEV_ENV_NOT_WRITTEN: could not write $BACKEND_ENV; refused"; return 1; }
+}
+
 # In a subshell that runs compose: take away each name of the refused list that this shell has, so
 # no cloud runtime name and no app identity of the developer's other work reaches a container. The
 # developer's own shell keeps its settings, and nothing is said.
@@ -314,6 +325,7 @@ dev_session_dc() {
   if [ -d "$lp" ]; then lp="$(cd "$lp" && pwd)"; else lp="./local-plugins"; fi
   (
   _dev_unset_refused
+  APP_NAME="$DEV_SESSION_APP" \
   APP_IMAGE="$project-backend" \
   AJNA_BIND_ADDR="$DEV_SESSION_BIND_ADDR" \
   AJNA_KIT_RUNTIME_ENV="$local_dir/no-kit-env" \
@@ -509,6 +521,7 @@ dev_session_start() {
   dev_session_door "$door" || return 1
   dev_session_ports || return 1
   dev_session_env_check || return 1
+  dev_session_env_file || return 1
   check_docker
   ensure_ghcr_login
   if [ "$svc" != "backend" ] && [ ! -e "$UI_DIR/.git" ]; then

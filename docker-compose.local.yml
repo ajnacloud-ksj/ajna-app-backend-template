@@ -53,6 +53,8 @@ services:
         required: false
     environment:
       ENVIRONMENT: development
+      # The app's registry id: .ajna/app-name through dev.sh (kit_app), never .env.
+      APP_NAME: ${APP_NAME:?dev.sh sets APP_NAME}
       AJNA_SDK_VERSION: ${AJNA_SDK_VERSION:-0.0.0+local}
       AJNA_BRICKS_VERSION: ${AJNA_BRICKS_VERSION:-0.0.0+local}
       # No AWS on a developer machine (freelancers have GitHub only): nothing may fall back to
@@ -120,6 +122,8 @@ services:
         required: false
     environment:
       ENVIRONMENT: development
+      # The app's registry id: .ajna/app-name through dev.sh (kit_app), never .env.
+      APP_NAME: ${APP_NAME:?dev.sh sets APP_NAME}
       AJNA_SDK_VERSION: ${AJNA_SDK_VERSION:-0.0.0+local}
       AJNA_BRICKS_VERSION: ${AJNA_BRICKS_VERSION:-0.0.0+local}
       AWS_EC2_METADATA_DISABLED: "true"

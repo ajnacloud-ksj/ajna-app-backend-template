@@ -29,6 +29,8 @@ DB_SETUP_RUNNERS_LINE="DB_SETUP_IS_THE_RUNNERS: on the kit, the kit's runner run
 # .env lives alongside dev.sh inside {app}-backend/
 BACKEND_ENV="$SCRIPT_DIR/.env"
 BACKEND_ENV_EXAMPLE="$SCRIPT_DIR/.env.example"
+# The app's registry id: ONE committed file (never .env, which is untracked and goes stale).
+APP_NAME_FILE="$SCRIPT_DIR/.ajna/app-name"
 # The remote-platform mode (AJNA_PLATFORM_HOST): its own file, see there.
 # shellcheck source=dev_platform.sh
 . "$SCRIPT_DIR/dev_platform.sh"
@@ -672,14 +674,34 @@ kit_local() {
     "$img" -m ajna_cloud.kit_local --dir /ajna-local "$@"
 }
 
-# The app's REGISTRY id: APP_NAME, required (the SDK reads only APP_NAME; never APP_PREFIX). The
-# kit identity, the install, the data area and the kit's table (kit_names) all use it, as the
-# cockpit does in the cloud. APP_PREFIX names only the app's secrets prefix.
+# The app's REGISTRY id (the SDK reads only APP_NAME; never APP_PREFIX). ONE source: the committed
+# file .ajna/app-name (one value line; lines that start with # are comments). Not .env: that file
+# is untracked, so an older one never got a line a newer .env.example added. A missing file, a
+# value the template still holds, or an invalid id is refused by name (no fallback). A .env that
+# still holds an APP_NAME line must agree with the file. The kit identity, the install, the data
+# area and the kit's table (kit_names) all use it, as the cockpit does in the cloud. APP_PREFIX
+# names only the app's secrets prefix.
 kit_app() {
-  local app
-  app=$(_env_val APP_NAME "$BACKEND_ENV" | tr -d ' ')
-  [ -n "$app" ] || { error "APP_NAME (the app's registry id) must be set in .env"; return 1; }
-  printf '%s\n' "$app"
+  local line value="" count=0 env_app placeholder='{{''app-name}}' shown=".ajna/app-name"
+  [ -f "$APP_NAME_FILE" ] \
+    || { error "APP_NAME_FILE_MISSING: $shown is not there: it holds the app's registry id on one line (committed in the repo); refused"; return 1; }
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"; line="${line%"${line##*[![:space:]]}"}"
+    case "$line" in ""|"#"*) continue ;; esac
+    value="$line"; count=$((count + 1))
+  done < "$APP_NAME_FILE"
+  [ "$count" -eq 1 ] \
+    || { error "APP_NAME_FILE_INVALID: $shown must have exactly one value line (the app's registry id), it has $count; refused"; return 1; }
+  [ "$value" != "$placeholder" ] \
+    || { error "APP_NAME_NOT_SET: $shown still holds the template's placeholder: write the app's registry id there; refused"; return 1; }
+  [[ "$value" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] \
+    || { error "APP_NAME_INVALID: $shown must be the app's registry id (lower case letters, digits and -, at most 63; got '$value'); refused"; return 1; }
+  env_app="$(_env_val APP_NAME "$BACKEND_ENV" | tr -d ' ')"
+  if [ -n "$env_app" ] && [ "$env_app" != "$value" ]; then
+    error "APP_NAME_ENV_DIFFERS: $BACKEND_ENV sets APP_NAME=$env_app, but $shown says $value, and $shown wins (the id is the same for every developer): remove the APP_NAME line from $BACKEND_ENV; refused"
+    return 1
+  fi
+  printf '%s\n' "$value"
 }
 
 # Export the app's cell's admin key into THIS process only (the compose needs it; it is never
@@ -696,7 +718,7 @@ kit_admin_key() {
 # only the runtime key, the one-shot deploy service only the deploy key), the cell id comes from
 # the kit's table (the compose sets IBEX_CELL_ID), and no data-service key ever reaches .env,
 # whatever kit_local prints.
-KIT_ENV_NAMES="AJNA_WORKLOAD_PROOF APP_NAME"
+KIT_ENV_NAMES="AJNA_WORKLOAD_PROOF"
 # The kit's TLS door answers (its proxy is up), or the kit is started with its OWN entry, up.sh,
 # once, and the door must answer then. One ./dev.sh on a fresh machine: dev.sh boots the cell,
 # the kit makes its networks, certificates and proxy (dev.sh creates nothing the kit owns).
@@ -734,8 +756,7 @@ kit_running() {
 
 kit_setup() {
   local app line
-  app="$(kit_app)"
-  [ -n "$app" ] || { error "APP_NAME (the app's registry id) must be set in .env"; return 1; }
+  app="$(kit_app)" || return 1
   # ONLY the kit identities. Installing the app into a tenant is the COCKPIT's tenant provision
   # (app_install), as in the cloud: dev.sh never installs, so the cockpit stays the one installer.
   info "Kit tokens: registering $app's runtime and deploy identities in $KIT_APP_CELL_ID (the cockpit installs the app) ..."
@@ -775,6 +796,11 @@ kit_env_lines() {
   while IFS= read -r line; do
     name="${line%%=*}"
     case "$name" in ""|AJNA_KIT_KEY_FILE|AJNA_KIT_ROLE|IBEX_CELL_ID) continue ;; esac   # per service (compose)
+    # The app's id is .ajna/app-name (kit_app); the compose gets it from dc, never from .env.
+    if [ "$name" = "APP_NAME" ]; then
+      [ "${line#*=}" = "$app" ] || { error "kit_local printed APP_NAME=${line#*=}, but .ajna/app-name says $app: refused (.env unchanged)"; return 1; }
+      continue
+    fi
     case " $KIT_ENV_NAMES " in
       *" $name "*) printf '%s\n' "$line" ;;
       *) warn "kit_local printed $name, which is not a kit setting: not used" ;;
@@ -798,7 +824,7 @@ _sha256() {
 # before. Only the hash is printed or stored, never a key. An unreadable input is an error.
 backend_runtime_fingerprint() {
   local app data_id key env_file
-  app="$(kit_app)"
+  app="$(kit_app)" || return 1
   data_id="$(docker inspect -f '{{.Id}}' "${KIT_APP_CELL_CONTAINER_PREFIX}fastapi")" \
     || { error "Could not read the app's cell's data service container id (${KIT_APP_CELL_CONTAINER_PREFIX}fastapi)"; return 1; }
   [ -n "$data_id" ] || { error "The app's cell's data service (${KIT_APP_CELL_CONTAINER_PREFIX}fastapi) has no container id"; return 1; }
@@ -1107,7 +1133,7 @@ dc() {
   # then stops with a clear error): a bind mount of a missing path would make Docker create a
   # root-owned directory there, which breaks kit_local.
   local app runtime_key deploy_key
-  app="$(kit_app)"
+  app="$(kit_app)" || return 1
   runtime_key="$KIT_KEYS_DIR/kit/$app/runtime.pem"; deploy_key="$KIT_KEYS_DIR/kit/$app/deploy.pem"
   local runtime_env="$KIT_KEYS_DIR/kit/$app/runtime.env" files=(-f "$COMPOSE_FILE")
   if [ "${PLATFORM_MODE:-0}" = "1" ]; then
@@ -1122,6 +1148,7 @@ dc() {
     [ -n "$app" ] && [ -f "$runtime_key" ] || runtime_key="$SCRIPT_DIR/.local/no-kit-key"
     [ -n "$app" ] && [ -f "$deploy_key" ] || deploy_key="$SCRIPT_DIR/.local/no-kit-key"
   fi
+  APP_NAME="$app" \
   APP_IMAGE="$KIT_APP_PROJECT-backend" \
   AJNA_KIT_RUNTIME_ENV="$runtime_env" \
   AJNA_KIT_DEPLOY_ENV="$SCRIPT_DIR/.local/kit-deploy.env" \
@@ -1603,8 +1630,7 @@ cmd_deploy() {
   # The kit instance's runner (its port from the kit's table).
   local LOCAL_RUNNER_URL="http://127.0.0.1:${KIT_PORT_RUNNER:?kit_instance.py sets KIT_PORT_RUNNER}"
   local app dirty token_file answer code
-  app="$(kit_app)"
-  [[ "$app" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { error "APP_NAME must be the app's registry id (got '$app')"; return 1; }
+  app="$(kit_app)" || return 1
   dirty="$(git -C "$SCRIPT_DIR" status --porcelain 2>/dev/null)" || { error "$SCRIPT_DIR is not a git checkout"; return 1; }
   if [ -n "$dirty" ]; then
     error "Deploy runs COMMITTED code: commit your changes first (a local commit is enough). Uncommitted:"
@@ -1634,7 +1660,7 @@ cmd_deploy() {
 # provisions it. Already provisioned (0): nothing. Any other answer is the kit's named refusal.
 kit_first_deploy() {
   local app prov="$IBEX_BASE/ajna-cloud-bricks/local/provision.sh" st=0 rc=0 dirty
-  app="$(kit_app)"
+  app="$(kit_app)" || return 1
   [ -x "$prov" ] || { error "KIT_CHECKOUT_MISSING: $prov is not there (the kit checkout under IBEX_BASE); refused"; return 1; }
   KIT_INSTANCE="$KIT_INSTANCE" AJNA_LOCAL_ZONE="${AJNA_LOCAL_ZONE:-}" "$prov" --app "$app" --status || st=$?
   case "$st" in

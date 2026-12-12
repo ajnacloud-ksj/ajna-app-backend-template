@@ -277,7 +277,7 @@ python3 ci/template_parity.py --template <path|commit>    # report against a giv
 | `TENANT_ID` | The host's own tenant, for its shared system client only (a request's tenant is `X-Tenant-ID`) |
 | `DB_NAMESPACE` | IbexDB namespace (`default`); in per-app mode the SDK uses the app namespace instead |
 | `AJNA_DATA_AREA` | `per-app` — tenant data in `{tenant}_{app namespace}` (the default for new apps, same as the deployed app) |
-| `APP_NAME` | `{{app-name}}` — the cockpit app name; gives the per-app namespace |
+| `APP_NAME` | Not in `.env`. The app's registry id (the cockpit app name; gives the per-app namespace) is the one value line of `.ajna/app-name`; `dev.sh` passes it to the containers |
 | `AUTH_MODE` | `cognito` |
 | `COGNITO_USER_POOL_ID` / `COGNITO_CLIENT_ID` / `COGNITO_REGION` | Cognito pool (session token verification) |
 | `APP_PREFIX` | `{{app-name}}` — the app's name, from the cockpit's app record |
