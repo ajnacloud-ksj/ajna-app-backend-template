@@ -1348,3 +1348,27 @@ def test_the_session_is_handed_over_again_after_the_ui_start():
     body = _start_body()
     ui = body.index("--no-deps ui", body.index("dev_session_deliver_first"))
     assert "dev_session_deliver" in body[ui:]
+
+
+# ── 3d. developer mode needs an SDK that has it ────────────────────────────────────────────────
+
+DEVELOPER_SDK_FLOOR = (7, 2, 0)  # ajna-cloud 7.2.0 added developer mode (developer_bricks)
+
+
+def test_the_local_base_image_carries_an_sdk_with_developer_mode():
+    # 2026-12-12: the compose built on py312-7.0.0, whose SDK ignores AJNA_DEVELOPER_MODE, so the
+    # backend read the kit's AJNA_SECRETS_ADAPTER=env and crashed ("no 'secrets' adapter 'env'").
+    import re
+    text = (ROOT / "docker-compose.local.yml").read_text()
+    m = re.search(r"BASE_IMAGE: ghcr\.io/ajnacloud-ksj/ajna-lambda-base:py312-(\d+)\.(\d+)\.(\d+)", text)
+    assert m, "the compose names no released base image"
+    assert tuple(int(x) for x in m.groups()) >= DEVELOPER_SDK_FLOOR, m.group(0)
+
+
+def test_developer_mode_refuses_by_name_an_image_without_it():
+    text = (ROOT / "local_start.sh").read_text()
+    i = text.index('if [ "${AJNA_DEVELOPER_MODE:-}" = "on" ]; then')
+    block = text[i:text.index("\nfi\n", i)]
+    assert "import ajna_cloud.developer_bricks" in block
+    assert "DEV_SDK_TOO_OLD" in block
+    assert block.index("DEV_SDK_TOO_OLD") < block.index("dev_session_wait")
