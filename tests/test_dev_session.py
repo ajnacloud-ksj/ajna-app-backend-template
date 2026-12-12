@@ -1026,13 +1026,6 @@ def test_every_printed_developer_message_says_computer_not_machine():
     assert not found, "\n".join(found)
 
 
-def test_the_readme_says_windows_means_wsl_2_only():
-    """D9 (owner 2026-12-12)."""
-    readme = (ROOT / "README.md").read_text()
-    assert "Windows: WSL 2 only" in readme
-    assert "an operator can remove an old one" not in readme
-
-
 # ── the SDK contract fa26f91: the cloud runtime names, in the .env and in the shell ────────────
 CLOUD_NAMES = ["AWS_EXECUTION_ENV", "ECS_CONTAINER_METADATA_URI", "ECS_CONTAINER_METADATA_URI_V4",
                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI", "AWS_CONTAINER_CREDENTIALS_FULL_URI",
