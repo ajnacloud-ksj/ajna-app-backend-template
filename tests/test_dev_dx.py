@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import time
@@ -262,6 +263,7 @@ def test_logs_errors_keep_error_lines_and_whole_tracebacks_only(tmp_path):
 @pytest.mark.parametrize("args, code", [
     ("nope", "DEV_LOGS_ARG"), ("--since 'x;rm'", "DEV_LOGS_ARG"), ("--tail -3", "DEV_LOGS_ARG"),
     ("--since", "DEV_LOGS_ARG"), ("backend ui", "DEV_LOGS_ARG"),
+    ("--since 10", "DEV_LOGS_ARG"),   # no unit: docker reads it as unix time 10 = all history
 ])
 def test_logs_refuse_a_bad_argument_by_name(tmp_path, args, code):
     out = _logs(tmp_path, args)
@@ -359,6 +361,20 @@ def test_doctor_names_kit_values_and_overridden_keys_in_env_for_developer_mode(t
     assert "TENANT_ID" not in out.stdout
     assert "https://cockpit.localtest.me" not in out.stdout   # a value is never printed
     assert out.returncode == 1
+
+
+@needs_bash
+@pytest.mark.parametrize("mode", ["", "--developer"])
+def test_doctor_never_puts_an_env_value_in_a_shell_trace(tmp_path, mode):
+    secret = "v-" + secrets.token_hex(12)
+    env_text = (f"COCKPIT_APP_CREDENTIAL={secret}\nSOME_TOKEN={secret}\n"
+                "COCKPIT_API_URL=https://cockpit.localtest.me\n")
+    _good_machine(_setup(tmp_path, env_text=env_text))
+    body = f'uname() {{ if [ "${{1:-}}" = -m ]; then echo aarch64; else echo Linux; fi; }}\nset -x\ndx_doctor {mode}'
+    out = _run(tmp_path, body, path_extra=_opener(tmp_path))
+    assert secret not in out.stdout + out.stderr   # `bash -x ./dev.sh doctor` must not show values
+    if mode:
+        assert "COCKPIT_API_URL holds a kit address (localtest.me)" in out.stdout, out.stdout
 
 
 @needs_bash

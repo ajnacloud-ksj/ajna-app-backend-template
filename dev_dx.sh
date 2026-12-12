@@ -26,7 +26,6 @@ DX_DEV_MIN_SDK="7.2.0"
 # is not here.
 DX_DEV_OVERLAY_KEYS="AJNA_DEVELOPER_MODE AJNA_DEV_SESSION_FILE AJNA_DEV_ALLOWED_HOSTS AJNA_DEV_ALLOWED_ORIGINS APP_NAME IBEX_API_URL IBEX_CELL_ID"
 # Hosts that only the local kit serves: such a value in .env is wrong in the developer mode.
-DX_KIT_HOST_RE='(localtest\.me|\.localhost)'
 DX_INSPECT_FORMAT='{{index .Config.Labels "com.docker.compose.service"}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}|{{.State.ExitCode}}|{{.RestartCount}}|{{.State.StartedAt}}'
 DX_LOGS_TAIL_DEFAULT=200
 DX_LOGS_TAIL_FOLLOW=50
@@ -205,7 +204,7 @@ dx_logs() {
     esac
     shift
   done
-  if [ -n "$since" ] && ! [[ "$since" =~ ^[0-9]+[smhd]?$|^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9:]+Z?)?$ ]]; then
+  if [ -n "$since" ] && ! [[ "$since" =~ ^[0-9]+[smhd]$|^[0-9]{4}-[0-9]{2}-[0-9]{2}(T[0-9:]+Z?)?$ ]]; then
     _dx_logs_refuse "--since '$since' is not a duration (10m, 2h) or a date (2026-12-12T10:00:00Z)"; return 1
   fi
   if [ -n "$tail" ] && ! [[ "$tail" =~ ^[0-9]+$|^all$ ]]; then
@@ -317,21 +316,32 @@ _dx_refused_key() {
   return 1
 }
 
+# The kit host a .env key's value names (localtest.me or localhost), or 1. The value never enters a
+# shell variable, so `bash -x ./dev.sh doctor` cannot show it: grep matches it inside the file.
+_dx_kit_host_of() {
+  local key="$1" h re
+  local prefix="^[[:space:]]*(export[[:space:]]+)?${key}=.*"
+  for h in localtest.me localhost; do
+    if [ "$h" = localtest.me ]; then re="${prefix}localtest\.me"; else re="${prefix}\.localhost"; fi
+    if grep -q -E "$re" "$BACKEND_ENV" 2>/dev/null; then printf '%s\n' "$h"; return 0; fi
+  done
+  return 1
+}
+
 # The .env keys that this mode ignores (the compose or the overlay sets them), refuses, or that hold
 # a kit-only address in the developer mode. Keys and hosts are named; a value is never printed.
 _dx_doctor_env() {
-  local mode="$1" set_keys key value said=0
+  local mode="$1" set_keys key host said=0
   [ -f "$BACKEND_ENV" ] || { _dx_check ok .env "none yet (the start makes it from .env.example)"; return 0; }
   set_keys=" $(_dx_compose_backend_keys | tr '\n' ' ')"
   [ "$mode" != "developer" ] || set_keys="$set_keys $DX_DEV_OVERLAY_KEYS "
   while IFS= read -r key; do
-    value="$(_env_val "$key" "$BACKEND_ENV")"
     if [ "$mode" = "developer" ] && _dx_refused_key "$key"; then
       _dx_check FAIL .env "$key is refused in the developer mode (the start stops): remove the line"; said=1
     elif [[ "$set_keys" == *" $key "* ]]; then
       _dx_check WARN .env "$key is ignored: the $mode mode sets it itself (remove the line)"; said=1
-    elif [ "$mode" = "developer" ] && [[ "$value" =~ $DX_KIT_HOST_RE ]]; then
-      _dx_check WARN .env "$key holds a kit address (${BASH_REMATCH[1]#.}): it reaches the developer backend; remove the line or leave it empty"; said=1
+    elif [ "$mode" = "developer" ] && host="$(_dx_kit_host_of "$key")"; then
+      _dx_check WARN .env "$key holds a kit address ($host): it reaches the developer backend; remove the line or leave it empty"; said=1
     fi
   done < <(sed -n -E 's/^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=.*/\2/p' "$BACKEND_ENV")
   [ "$said" = "1" ] || _dx_check ok .env "no key that the $mode mode ignores or refuses"
