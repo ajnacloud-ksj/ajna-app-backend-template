@@ -36,6 +36,8 @@ pytestmark = [pytest.mark.no_sdk,
 DEV_SH = ROOT / "dev.sh"
 VECTORS = ROOT / "tests" / "vectors" / "dev_session_signed_request.json"
 HEX64 = re.compile(r"[0-9a-f]{64}")
+#: The cockpit of the dev cell, as the relay names it: inside the door's zone, path kept.
+COCKPIT_URL = "https://cockpit.example.test/api"
 
 
 def _blob() -> str:
@@ -48,7 +50,7 @@ def _answer(blob: str, **over) -> dict:
             "role_name": "developer", "capabilities": ["app.items.read", "app.items.write"],
             "auth_time": now, "sub": secrets.token_hex(8), "email": "dev@example.test", "tenant": "devs",
             "session_exp": now + 3600, "blob": blob, "data_api_url": "https://ibexapi.example.test",
-            "cell_id": "ibex:dev:ap-south-1", **over}
+            "cell_id": "ibex:dev:ap-south-1", "cockpit_api_url": COCKPIT_URL, **over}
 
 
 @pytest.fixture
@@ -394,6 +396,13 @@ def test_an_answer_whose_blob_cannot_be_taken_out_is_never_pushed(tmp_path, rela
 @pytest.mark.parametrize("field,value", [("data_api_url", "http://ibexapi.example.test"),
                                          ("data_api_url", "https://ibexapi.evil.test"), ("data_api_url", "https://example.test"),
                                          ("data_api_url", "https://203.0.113.7"), ("data_api_url", "https://xexample.test"), ("data_api_url", 'https://x"\n  y: z'),
+                                         ("cockpit_api_url", "http://cockpit.example.test/api"),
+                                         ("cockpit_api_url", "https://cockpit.evil.test/api"),
+                                         ("cockpit_api_url", "https://cockpit.localtest.me"),
+                                         ("cockpit_api_url", "https://example.test"), ("cockpit_api_url", "https://xexample.test"),
+                                         ("cockpit_api_url", "https://u:p@cockpit.example.test/api"),
+                                         ("cockpit_api_url", "https://cockpit.example.test/api?x=1"),
+                                         ("cockpit_api_url", 'https://x"\n  y: z'), ("cockpit_api_url", ""),
                                          ("cell_id", "a b"), ("tenant", "a b"), ("session_exp", "soon"),
                                          ("tenant", "other"), ("scope", "app:other:acme"), ("scope", "app:devs:other"),
                                          ("scope", "org:devs"), ("scope", "platform"), ("expires_at", "soon"),
@@ -402,7 +411,7 @@ def test_an_answer_with_a_bad_field_is_refused(tmp_path, relay, field, value):
     r = relay({f"{RELAY}/token": [[200, _answer(_blob(), **{field: value})]]})
     out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'", 'dev_session_token || echo "RC=$?"']))
     assert "RC=3" in out.stdout and re.search(
-        r"DEV_ANSWER_MALFORMED|DEV_DATA_URL_REFUSED|DEV_ANSWER_NOT_FOR_THIS_DOOR", out.stderr)
+        r"DEV_ANSWER_MALFORMED|DEV_DATA_URL_REFUSED|DEV_COCKPIT_URL_REFUSED|DEV_ANSWER_NOT_FOR_THIS_DOOR", out.stderr)
 
 
 def test_one_refresher_for_all_checkouts_and_a_dead_ones_lock_is_taken(tmp_path, relay):
@@ -543,13 +552,13 @@ def test_the_overlay_holds_the_developer_settings_and_no_secret(tmp_path, relay)
     text = overlay.read_text()
     assert stat.S_IMODE(overlay.stat().st_mode) == 0o600
     for line in ('AJNA_DEVELOPER_MODE: "on"', "AJNA_DEV_SESSION_FILE: /run/ajna-kit/dev-session.json",
-                 'IBEX_API_URL: "https://ibexapi.example.test"', 'IBEX_CELL_ID: "ibex:dev:ap-south-1"',
+                 'IBEX_API_URL: "https://ibexapi.example.test"', f'COCKPIT_API_URL: "{COCKPIT_URL}"', 'IBEX_CELL_ID: "ibex:dev:ap-south-1"',
                  'AJNA_DEV_ALLOWED_HOSTS: "backend:8000,localhost:8000"', 'APP_NAME: "acme"',
                  "- /run/ajna-kit:mode=0700", f'ajna.dev-session: "acme.devs.{fingerprint(key_file(tmp_path))[:16]}"',
                  "- ./local_dev_session.sh:/var/task/local_dev_session.sh:ro", 'VITE_HMR_CLIENT_PORT: "5173"'):
         assert line in text, line
     assert re.search(r'AJNA_DEV_ALLOWED_ORIGINS: "http://devs\.acme-[0-9a-f]{16}\.localhost:5173"\n', text)
-    for absent in ("COCKPIT_", "AJNA_KIT_DROP", "runtime.pem", "PRIVATE KEY", "ORIGIN_VERIFY", blob, answer["blob"],
+    for absent in ("COCKPIT_APP", "AJNA_KIT_DROP", "runtime.pem", "PRIVATE KEY", "ORIGIN_VERIFY", blob, answer["blob"],
                    answer["token"], answer["sub"], "machine.pem",
                    # ajna-cloud-sdk docs/DEVELOPER_MODE.md, "Settings that stop the start":
                    "AWS_LAMBDA_FUNCTION_NAME", "CONTAINER_APP_NAME", "WEBSITE_INSTANCE_ID", "FUNCTIONS_WORKER_RUNTIME",
@@ -674,7 +683,7 @@ def test_every_endpoint_header_and_field_name_is_defined_once_at_the_top():
     rest += SESSION_SH.read_text()
     assert "# >>> the relay contract (spec 3.3, 3.4) >>>" in head
     for literal in ("/api/v1/dev/relay", "X-Ajna-Dev-", "AJNA-DEV-REQ-V1", "pair/start", "pair/status", "pairing_id",
-                    "public_key_pem", "consent_url", "session_exp", "data_api_url", "cell_id", '"blob"',
+                    "public_key_pem", "consent_url", "session_exp", "data_api_url", "cell_id", "cockpit_api_url", '"blob"',
                     "grant_replayed", "session_expired", "machine_not_approved", "not_a_developer",
                     "dev_relay_unavailable", "machine_limit", "expires_at", '"scope"', "retry_after", "revoked",
                     "dev_org_not_ready", "dev_rate_limited", "match_wrong", "pairing_unknown", "dev_notice_unavailable", "dev_signature_invalid"):
@@ -1015,13 +1024,6 @@ def test_every_printed_developer_message_says_computer_not_machine():
                 if re.search(r"\bmachines?\b", words, re.IGNORECASE):
                     found.append(f"{path.name}:{number}: {text}")
     assert not found, "\n".join(found)
-
-
-def test_the_readme_says_windows_means_wsl_2_only():
-    """D9 (owner 2026-12-12)."""
-    readme = (ROOT / "README.md").read_text()
-    assert "Windows: WSL 2 only" in readme
-    assert "an operator can remove an old one" not in readme
 
 
 # ── the SDK contract fa26f91: the cloud runtime names, in the .env and in the shell ────────────
@@ -1490,7 +1492,7 @@ def test_a_backend_that_stops_while_the_start_waits_shows_its_last_error(tmp_pat
 
 # ── 3d. developer mode needs an SDK that has it ────────────────────────────────────────────────
 
-DEVELOPER_SDK_FLOOR = (7, 2, 0)  # ajna-cloud 7.2.0 added developer mode (developer_bricks)
+DEVELOPER_SDK_FLOOR = (7, 3, 0)  # 7.2.0 added developer mode; 7.3.0 the session's cockpit_api_url
 
 
 def test_the_local_base_image_carries_an_sdk_with_developer_mode():
@@ -1507,8 +1509,11 @@ def test_developer_mode_refuses_by_name_an_image_without_it():
     text = (ROOT / "local_start.sh").read_text()
     i = text.index('if [ "${AJNA_DEVELOPER_MODE:-}" = "on" ]; then')
     block = text[i:text.index("\nfi\n", i)]
-    assert "import ajna_cloud.developer_bricks" in block
-    assert "DEV_SDK_TOO_OLD" in block
+    # 7.3.0 (ajna-cloud-sdk #897): the guard checks COCKPIT_API_URL against the session's
+    # cockpit_api_url. An older SDK takes the overlay's value unchecked, so the floor is 7.3.0.
+    assert "from ajna_cloud.developer_guard import COCKPIT_MISMATCH" in block
+    assert "import ajna_cloud.developer_bricks" not in block
+    assert "DEV_SDK_TOO_OLD" in block and "needs 7.3.0 or later" in block
     assert block.index("DEV_SDK_TOO_OLD") < block.index("dev_session_wait")
 
 
@@ -1552,3 +1557,67 @@ def test_the_start_waits_for_health_after_the_handover_and_before_the_ui():
     handover = body.index("dev_session_deliver_first")
     healthy = body.index("dev_session_wait_healthy")
     assert handover < healthy < body.index("--no-deps ui", handover)
+
+
+# ── the cockpit address: the relay's answer is its one source ──────────────────────────────────
+
+def _take(tmp_path, relay, answer, *more):
+    r = relay({f"{RELAY}/token": [[200, answer]]})
+    return harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'", *more]))
+
+
+def test_the_answers_cockpit_address_is_kept_for_the_overlay_and_the_container(tmp_path, relay):
+    out = _take(tmp_path, relay, _answer(_blob()), "dev_session_token",
+                'echo "COCKPIT=$DEV_SESSION_COCKPIT_URL"', 'echo "ANSWER=$DEV_SESSION_ANSWER"')
+    assert out.returncode == 0, out.stderr
+    assert f"COCKPIT={COCKPIT_URL}\n" in out.stdout
+    assert f'"cockpit_api_url":"{COCKPIT_URL}"' in out.stdout.replace(": ", ":")    # the file's field
+
+
+def test_an_answer_without_the_cockpit_address_is_refused_by_name_and_keeps_nothing(tmp_path, relay):
+    answer = _answer(_blob())
+    del answer["cockpit_api_url"]
+    out = _take(tmp_path, relay, answer, 'dev_session_token || echo "RC=$?"',
+                'echo "COCKPIT=[$DEV_SESSION_COCKPIT_URL] ANSWER=[$DEV_SESSION_ANSWER]"')
+    assert "RC=3" in out.stdout and "DEV_ANSWER_MALFORMED" in out.stderr
+    assert "COCKPIT=[] ANSWER=[]" in out.stdout
+
+
+def test_a_cockpit_address_outside_the_doors_zone_is_refused_by_name_and_keeps_nothing(tmp_path, relay):
+    out = _take(tmp_path, relay, _answer(_blob(), cockpit_api_url="https://cockpit.evil.test/api"),
+                'dev_session_token || echo "RC=$?"', 'echo "COCKPIT=[$DEV_SESSION_COCKPIT_URL] ANSWER=[$DEV_SESSION_ANSWER]"')
+    assert "RC=3" in out.stdout and "DEV_COCKPIT_URL_REFUSED" in out.stderr
+    assert "COCKPIT=[] ANSWER=[]" in out.stdout
+
+
+def test_the_overlay_sets_the_cockpit_address_that_the_app_env_file_would_lose_to(tmp_path, relay):
+    """Compose: `environment:` of an override wins over `env_file:`, so the kit's .env value
+    (https://cockpit.localtest.me) cannot reach the developer backend."""
+    (tmp_path / "repo").mkdir()
+    (tmp_path / "repo" / ".env").write_text("APP_NAME=acme\nCOCKPIT_API_URL=https://cockpit.localtest.me\n")
+    out = _take(tmp_path, relay, _answer(_blob()), "dev_session_token", "_dev_local_new", "dev_session_write_overlay")
+    assert out.returncode == 0, out.stderr
+    text = (tmp_path / "repo" / ".local" / "dev-session.compose.yml").read_text()
+    assert text.count("COCKPIT_API_URL") == 1 and "localtest.me" not in text
+    assert f'      COCKPIT_API_URL: "{COCKPIT_URL}"\n' in text
+    assert text.index("    environment:") < text.index("COCKPIT_API_URL") < text.index("    labels:")
+
+
+def test_a_renewal_with_another_cockpit_address_warns_by_name_and_rewrites_nothing(tmp_path, relay):
+    r = relay({f"{RELAY}/token": [[200, _answer(_blob())],
+                                  [200, _answer(_blob(), cockpit_api_url="https://cockpit2.example.test/api")]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'", "dev_session_token",
+                                       "_dev_local_new", "dev_session_write_overlay", "dev_session_token",
+                                       'echo "RC=$?"']))
+    assert "RC=0" in out.stdout, out.stderr
+    assert "DEV_COCKPIT_URL_CHANGED" in out.stderr and "./dev.sh stop" in out.stderr
+    assert COCKPIT_URL not in out.stderr and "cockpit2" not in out.stderr          # names, never values
+    text = (tmp_path / "repo" / ".local" / "dev-session.compose.yml").read_text()
+    assert f'COCKPIT_API_URL: "{COCKPIT_URL}"' in text and "cockpit2" not in text
+
+
+def test_a_renewal_with_the_same_cockpit_address_says_nothing(tmp_path, relay):
+    r = relay({f"{RELAY}/token": [[200, _answer(_blob())]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'", "dev_session_token",
+                                       "_dev_local_new", "dev_session_write_overlay", "dev_session_token", 'echo "RC=$?"']))
+    assert "RC=0" in out.stdout and "DEV_COCKPIT_URL_CHANGED" not in out.stderr

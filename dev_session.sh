@@ -293,6 +293,10 @@ dev_session_write_overlay() {
       echo "      AJNA_DEV_ALLOWED_ORIGINS: \"http://$local_host:$PORT_UI\""
       echo "      APP_NAME: \"$DEV_SESSION_APP\""
       echo "      IBEX_API_URL: \"$DEV_SESSION_API_URL\""
+      # The relay's cockpit, the ONE source of this address (ajna-cloud-sdk DEV_COCKPIT_URL_MISMATCH).
+      # Compose: an override's environment: wins over env_file:, so the app's .env (the local
+      # kit's cockpit) loses.
+      echo "      COCKPIT_API_URL: \"$DEV_SESSION_COCKPIT_URL\""
       echo "      IBEX_CELL_ID: \"$DEV_SESSION_CELL_ID\""
       echo "    labels:"
       echo "      $DEV_SESSION_LABEL: \"$(_dev_label_value)\""
