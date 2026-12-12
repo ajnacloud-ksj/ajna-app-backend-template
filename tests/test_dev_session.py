@@ -1299,3 +1299,26 @@ def test_every_shell_file_of_the_start_parses(name):
     one missing quote in the help text, and no test ran dev.sh itself)."""
     got = subprocess.run([BASH, "-n", str(ROOT / name)], capture_output=True, text=True, check=False)
     assert got.returncode == 0, got.stderr[:300]
+
+
+# ── 3b. the first handover at start: wait for the backend, never skip silently ─────────────────
+
+_NO_BACKEND_STUB = ('_dev_backends() {{ local n; n=$(cat "{d}/tries" 2>/dev/null || echo 0); echo $((n + 1)) > "{d}/tries";'
+                    ' [ "$n" -ge {after} ] && echo cid1; return 0; }};'
+                    ' _platform_put() {{ echo "PUT $1" >> "{d}/put.log"; }}')
+
+
+def test_the_first_handover_refuses_by_name_when_no_backend_container_appears(tmp_path):
+    out = harness(tmp_path, "\n".join(["DEV_SESSION_DELIVER_WAIT_S=2 DEV_SESSION_DELIVER_POLL_S=1",
+                                       _NO_BACKEND_STUB.format(d=tmp_path, after=99),
+                                       'dev_session_deliver_first; echo "RC=$?"']))
+    assert "RC=0" not in out.stdout and "DEV_BACKEND_NOT_FOUND" in out.stderr
+    assert "docker ps" in out.stderr and not (tmp_path / "put.log").exists()
+
+
+def test_the_first_handover_waits_for_a_slow_backend_then_hands_the_session_over(tmp_path):
+    out = harness(tmp_path, "\n".join(["DEV_SESSION_DELIVER_WAIT_S=10 DEV_SESSION_DELIVER_POLL_S=1",
+                                       _NO_BACKEND_STUB.format(d=tmp_path, after=2),
+                                       'dev_session_deliver_first; echo "RC=$?"']))
+    assert "RC=0" in out.stdout, out.stderr
+    assert (tmp_path / "put.log").read_text().strip() == "PUT cid1"

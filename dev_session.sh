@@ -381,6 +381,26 @@ dev_session_deliver() {
   [ "$failed" -eq 0 ]
 }
 
+# The FIRST handover at start: the backend just started, and under emulation (an arm64 image on
+# an amd64 machine) it can take a while to show in `docker ps`. Wait for it, then hand over. Never
+# skip silently: no backend means the container would wait out its session time for nothing.
+DEV_SESSION_DELIVER_WAIT_S="${DEV_SESSION_DELIVER_WAIT_S:-120}"
+DEV_SESSION_DELIVER_POLL_S="${DEV_SESSION_DELIVER_POLL_S:-2}"
+dev_session_deliver_first() {
+  local cids="" waited=0
+  while :; do
+    cids="$(_dev_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
+    [ -n "$cids" ] && break
+    if [ "$waited" -ge "$DEV_SESSION_DELIVER_WAIT_S" ]; then
+      error "DEV_BACKEND_NOT_FOUND: no running backend container of this machine after ${DEV_SESSION_DELIVER_WAIT_S}s, so the session was not handed over. Check: docker ps -a, then ./dev.sh logs backend; refused"
+      return 1
+    fi
+    sleep "$DEV_SESSION_DELIVER_POLL_S"
+    waited=$((waited + DEV_SESSION_DELIVER_POLL_S))
+  done
+  dev_session_deliver
+}
+
 # Open the entry address with the one-use secret in NO process argument: the secret is in an
 # owner-only page file (in a new 0700 folder) that sends the browser on, and the opener gets the
 # file's name. The page and its folder are removed after DEV_SESSION_ENTER_PAGE_S, and when the
@@ -543,7 +563,7 @@ dev_session_start() {
   # a healthy backend (the same order as dev_platform.sh platform_up).
   dev_session_dc up -d --build --force-recreate --no-deps backend \
     || { error "Developer session: the backend did not start"; return 1; }
-  dev_session_deliver || return 1
+  dev_session_deliver_first || return 1
   if [ -z "$svc" ]; then
     dev_session_dc up -d --build || { error "Developer session: the ui did not start (./dev.sh logs)"; return 1; }
   fi
