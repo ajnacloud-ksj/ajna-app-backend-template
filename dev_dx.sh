@@ -19,12 +19,13 @@ DX_PROC_VERSION="${DX_PROC_VERSION:-/proc/version}"
 # The session end of the developer mode (a unix time, not a secret) for ./dev.sh status.
 # shellcheck disable=SC2034  # dev_session.sh writes and reads it
 DX_SESSION_EXP_FILE="$SCRIPT_DIR/.local/dev-session.exp"
-# The lowest SDK (base image) the developer mode works with: the relay pairing came in 7.2.0.
-DX_DEV_MIN_SDK="7.2.0"
+# The lowest SDK (base image) the developer mode works with: the relay pairing came in 7.2.0, the
+# session's cockpit_api_url (the guard's DEV_COCKPIT_URL_MISMATCH check) in 7.3.0.
+DX_DEV_MIN_SDK="7.3.0"
 # The keys the developer overlay (dev_session.sh dev_session_write_overlay) sets for the backend: a
 # .env line for one of them is ignored. tests/test_dev_dx.py fails when the overlay sets a key that
 # is not here.
-DX_DEV_OVERLAY_KEYS="AJNA_DEVELOPER_MODE AJNA_DEV_SESSION_FILE AJNA_DEV_ALLOWED_HOSTS AJNA_DEV_ALLOWED_ORIGINS APP_NAME IBEX_API_URL IBEX_CELL_ID"
+DX_DEV_OVERLAY_KEYS="AJNA_DEVELOPER_MODE AJNA_DEV_SESSION_FILE AJNA_DEV_ALLOWED_HOSTS AJNA_DEV_ALLOWED_ORIGINS APP_NAME IBEX_API_URL IBEX_CELL_ID COCKPIT_API_URL"
 # Hosts that only the local kit serves: such a value in .env is wrong in the developer mode.
 DX_INSPECT_FORMAT='{{index .Config.Labels "com.docker.compose.service"}}|{{.State.Status}}|{{if .State.Health}}{{.State.Health.Status}}{{else}}-{{end}}|{{.State.ExitCode}}|{{.RestartCount}}|{{.State.StartedAt}}'
 DX_LOGS_TAIL_DEFAULT=200

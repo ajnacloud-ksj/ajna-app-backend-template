@@ -48,7 +48,7 @@ def _sh(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
-def _setup(tmp_path: Path, *, compose_tag: str = "py312-7.2.0", env_text: str = "TENANT_ID=acme\n") -> Path:
+def _setup(tmp_path: Path, *, compose_tag: str = "py312-7.3.0", env_text: str = "TENANT_ID=acme\n") -> Path:
     fake = tmp_path / "fake"
     fake.mkdir(parents=True, exist_ok=True)
     bindir = tmp_path / "bin"
@@ -310,7 +310,7 @@ def test_doctor_on_a_good_machine_passes(tmp_path):
     assert "FAIL" not in out.stdout
     assert re.search(r"ok\s+docker\s+.*27\.3\.1", out.stdout), out.stdout
     assert re.search(r"ok\s+opener\s+xdg-open", out.stdout), out.stdout
-    assert re.search(r"ok\s+sdk\s+.*7\.2\.0", out.stdout), out.stdout
+    assert re.search(r"ok\s+sdk\s+.*7\.3\.0", out.stdout), out.stdout
 
 
 @needs_bash
@@ -342,20 +342,32 @@ def test_doctor_fails_when_docker_does_not_answer(tmp_path):
 
 
 @needs_bash
-def test_doctor_in_developer_mode_fails_an_sdk_below_7_2_0(tmp_path):
-    _good_machine(_setup(tmp_path, compose_tag="py312-7.1.0"))
+def test_doctor_in_developer_mode_fails_an_sdk_below_7_3_0(tmp_path):
+    # 7.2.0 has developer mode but not the session's cockpit_api_url (ajna-cloud-sdk #897, 7.3.0).
+    _good_machine(_setup(tmp_path, compose_tag="py312-7.2.0"))
     out = _doctor(tmp_path, "--developer")
     assert out.returncode == 1
-    assert re.search(r"FAIL\s+sdk\s+.*7\.1\.0.*7\.2\.0", out.stdout), out.stdout
+    assert re.search(r"FAIL\s+sdk\s+.*7\.2\.0.*7\.3\.0", out.stdout), out.stdout
+
+
+def test_one_developer_sdk_floor_in_doctor_start_check_and_compose():
+    floor = re.search(r'^DX_DEV_MIN_SDK="([0-9.]+)"', DX_SH.read_text(encoding="utf-8"), re.MULTILINE)
+    assert floor and floor.group(1) == "7.3.0", floor
+    start = (ROOT / "local_start.sh").read_text(encoding="utf-8")
+    assert "needs 7.3.0 or later" in start
+    compose = (ROOT / "docker-compose.local.yml").read_text(encoding="utf-8")
+    assert "ajna-lambda-base:py312-7.3.0" in compose
 
 
 @needs_bash
 def test_doctor_names_kit_values_and_overridden_keys_in_env_for_developer_mode(tmp_path):
     env_text = ("COCKPIT_API_URL=https://cockpit.localtest.me\nAPP_NAME=acme\nTENANT_ID=acme\n"
-                "AUTH_MODE=cognito\n")
+                "AUTH_MODE=cognito\nPORTAL_URL=https://portal.localtest.me\n")
     _good_machine(_setup(tmp_path, env_text=env_text))
     out = _doctor(tmp_path, "--developer")
-    assert re.search(r"WARN\s+\.env\s+COCKPIT_API_URL holds a kit address \(localtest\.me\)", out.stdout), out.stdout
+    # PR #121: the overlay sets COCKPIT_API_URL from the session, so the .env line is ignored.
+    assert re.search(r"WARN\s+\.env\s+COCKPIT_API_URL is ignored", out.stdout), out.stdout
+    assert re.search(r"WARN\s+\.env\s+PORTAL_URL holds a kit address \(localtest\.me\)", out.stdout), out.stdout
     assert re.search(r"WARN\s+\.env\s+APP_NAME is ignored", out.stdout), out.stdout
     assert re.search(r"FAIL\s+\.env\s+AUTH_MODE", out.stdout), out.stdout
     assert "TENANT_ID" not in out.stdout
@@ -368,13 +380,14 @@ def test_doctor_names_kit_values_and_overridden_keys_in_env_for_developer_mode(t
 def test_doctor_never_puts_an_env_value_in_a_shell_trace(tmp_path, mode):
     secret = "v-" + secrets.token_hex(12)
     env_text = (f"COCKPIT_APP_CREDENTIAL={secret}\nSOME_TOKEN={secret}\n"
-                "COCKPIT_API_URL=https://cockpit.localtest.me\n")
+                "PORTAL_URL=https://portal.localtest.me\n")
     _good_machine(_setup(tmp_path, env_text=env_text))
     body = f'uname() {{ if [ "${{1:-}}" = -m ]; then echo aarch64; else echo Linux; fi; }}\nset -x\ndx_doctor {mode}'
     out = _run(tmp_path, body, path_extra=_opener(tmp_path))
     assert secret not in out.stdout + out.stderr   # `bash -x ./dev.sh doctor` must not show values
     if mode:
-        assert "COCKPIT_API_URL holds a kit address (localtest.me)" in out.stdout, out.stdout
+        # The kit-address check reads a value (COCKPIT_API_URL is an overlay key since PR #121).
+        assert "PORTAL_URL holds a kit address (localtest.me)" in out.stdout, out.stdout
 
 
 @needs_bash
