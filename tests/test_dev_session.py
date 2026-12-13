@@ -289,32 +289,7 @@ _LIVE_LOOP = ('sleep 30 & loop=$!; mkdir -p "$DEV_SESSION_LOOP_LOCK"; '
               'echo "$loop|$(_dev_proc_start "$loop")" > "$DEV_SESSION_LOOP_LOCK/pid"')
 
 
-def test_a_start_with_a_stored_session_and_no_live_refresher_ends_it_and_pairs(tmp_path, relay):
-    """A copied key folder (key and blob side by side) gives nothing without the developer's sign-in."""
-    old, new_blob = _blob(), _blob()
-    r = relay({**_pair_plan(_answer(new_blob), "p" * 32, states=()), f"{RELAY}/revoke": [[200, {}]],
-               f"{RELAY}/token": [[200, _answer(_blob())]]})
-    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", '_dev_open() { echo OPENED; }',
-                                       f"_dev_blob_write '{old}'", "dev_session_obtain && echo OBTAINED"]))
-    assert "OBTAINED" in out.stdout and "OPENED" in out.stdout, out.stderr
-    assert not r.requests(f"{RELAY}/token"), "a stored session is never used without a live refresher"
-    (revoked,) = r.requests(f"{RELAY}/revoke")
-    assert json.loads(revoked["body"]) == {"blob": old}
-    paths = [q["path"] for q in r.requests()]
-    assert paths.index(f"{RELAY}/revoke") < paths.index(f"{RELAY}/pair/start")
-    assert (key_file(tmp_path).parent / "acme.devs.blob").read_text() == new_blob
-    assert old not in out.stdout + out.stderr
-
-
-def test_a_stored_session_is_discarded_and_paired_again_when_the_relay_does_not_confirm_its_end(tmp_path, relay):
-    r = relay({**_pair_plan(_answer(_blob()), "p" * 32, states=()),
-               f"{RELAY}/revoke": [[503, {"code": "dev_relay_unavailable", "error": "x"}]]})
-    out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }",
-                                       f"_dev_blob_write '{_blob()}'", "dev_session_obtain && echo OBTAINED"]))
-    assert "OBTAINED" in out.stdout and r.requests(f"{RELAY}/pair/start"), out.stderr
-
-
-def test_a_start_reuses_the_stored_session_only_while_this_hosts_refresher_holds_it(tmp_path, relay):
+def test_a_start_reuses_the_stored_session_while_this_hosts_refresher_holds_it(tmp_path, relay):
     """A container made again, or a second checkout in a session: no new sign-in."""
     old, new_blob = _blob(), _blob()
     r = relay({f"{RELAY}/token": [[200, _answer(new_blob)]]})
@@ -325,7 +300,7 @@ def test_a_start_reuses_the_stored_session_only_while_this_hosts_refresher_holds
     assert (key_file(tmp_path).parent / "acme.devs.blob").read_text() == new_blob
 
 
-def test_start_pairs_again_when_the_held_session_has_ended_but_stops_for_an_unapproved_machine(tmp_path, relay):
+def test_start_pairs_again_when_the_held_session_has_ended_or_the_machine_was_removed(tmp_path, relay):
     new_blob = _blob()
     plan = _pair_plan(_answer(new_blob), "p" * 32, states=())
     r = relay({**plan, f"{RELAY}/token": [[401, {"code": "session_expired", "error": "x"}]]})
@@ -335,11 +310,11 @@ def test_start_pairs_again_when_the_held_session_has_ended_but_stops_for_an_unap
     assert "OBTAINED" in out.stdout, out.stderr
     assert (key_file(tmp_path).parent / "acme.devs.blob").read_text() == new_blob
 
-    r2 = relay({f"{RELAY}/token": [[403, {"code": "machine_not_approved", "error": "x"}]]})
+    # A removed computer: the sign-in adds it again (owner 2026-12-13: a refused session pairs).
+    r2 = relay({**plan, f"{RELAY}/token": [[403, {"code": "machine_not_approved", "error": "x"}]]})
     body[0] = use_stub(r2.port)
     out = harness(tmp_path, "\n".join(body))
-    assert "OBTAINED" not in out.stdout and "was removed" in out.stderr
-    assert not r2.requests(f"{RELAY}/pair/start")
+    assert "OBTAINED" in out.stdout and r2.requests(f"{RELAY}/pair/start"), out.stderr
 
 
 # ── 3. the refresher: stdin only, no blob in a container ───────────────────────────────────────
@@ -429,27 +404,6 @@ def test_one_refresher_for_all_checkouts_and_a_dead_ones_lock_is_taken(tmp_path,
     assert len(r.requests(f"{RELAY}/token")) == 1                 # the new loop ran (and ended: refused)
     assert not lock.exists() and not (tmp_path / "repo" / ".local" / "dev-session.pid").exists()
     assert "session_expired" in (tmp_path / "repo" / ".local" / "dev-session.log").read_text()
-
-
-def test_stop_ends_the_refresher_revokes_the_grant_and_removes_the_blob(tmp_path, relay):
-    blob = _blob()
-    r = relay({f"{RELAY}/revoke": [[200, {}]]})
-    out = harness(tmp_path, "\n".join([
-        use_stub(r.port), f"_dev_blob_write '{blob}'", 'mkdir -p "$SCRIPT_DIR/.local"',
-        f'printf "%s\\n" "{DOOR}" > "$DEV_SESSION_ACTIVE_FILE"',
-        "sleep 1 & sleep 30 & loop=$!", 'echo "$loop" > "$DEV_SESSION_PID_FILE"',
-        'mkdir -p "$DEV_SESSION_LOOP_LOCK"; echo "$loop|$(_dev_proc_start "$loop")" > "$DEV_SESSION_LOOP_LOCK/pid"',
-        'dev_session_dc() { echo "DC $*"; return 1; }', "docker() { :; }",   # a failed down; no other backend runs
-        "dev_session_stop", 'kill -0 "$loop" 2>/dev/null && echo ALIVE || echo GONE']))
-    assert out.returncode == 0, out.stderr
-    assert "DC down" in out.stdout and "GONE" in out.stdout
-    (req,) = r.requests(f"{RELAY}/revoke")
-    assert json.loads(req["body"]) == {"blob": blob} and "x-ajna-dev-sig" in req["headers"]
-    d = key_file(tmp_path).parent
-    assert not (d / "acme.devs.blob").exists() and not (d / "acme.devs.loop.lock").exists()
-    assert key_file(tmp_path).exists(), "the machine key stays: it is the machine's identity"
-    assert not (tmp_path / "repo" / ".local" / "dev-session.active").exists()
-    assert blob not in out.stdout + out.stderr
 
 
 def test_stop_keeps_the_shared_refresher_while_another_checkouts_backend_runs(tmp_path, relay):
@@ -719,7 +673,8 @@ def test_a_lock_that_names_another_process_with_the_same_id_is_dead_and_that_pro
         'dev_session_dc() { :; }', "docker() { :; }", "dev_session_stop",
         'kill -0 "$other" 2>/dev/null && echo ALIVE || echo GONE; kill "$other"']))
     assert "LOCK_IS_DEAD" in out.stdout and "ALIVE" in out.stdout, out.stderr
-    assert len(r.requests(f"{RELAY}/revoke")) == 1
+    assert not r.requests(f"{RELAY}/revoke"), "stop keeps the session (./dev.sh signout ends it)"
+    assert not (key_file(tmp_path).parent / "acme.devs.loop.lock").exists()
 
 
 def test_a_lock_of_a_refresher_that_starts_now_is_not_taken(tmp_path, relay):
