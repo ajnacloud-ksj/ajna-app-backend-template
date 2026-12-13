@@ -1188,9 +1188,24 @@ def test_the_committed_door_passes_the_same_checks_as_a_typed_one(tmp_path, text
     assert "OK" not in out.stdout and re.search(r"DEV_DOOR_REFUSED|DEV_DOOR_ZONE_REFUSED", out.stderr)
 
 
-def test_the_template_ships_a_door_file_that_is_not_set():
-    lines = [x for x in (ROOT / ".ajna" / "dev-door").read_text().splitlines() if x and not x.startswith("#")]
-    assert lines == ["not-set"]
+def _ajna_lines(name):
+    return [x for x in (ROOT / ".ajna" / name).read_text().splitlines() if x and not x.startswith("#")]
+
+
+def test_the_door_file_is_not_set_in_the_template_and_one_real_door_in_an_app():
+    """The template ships `not-set` (refused by name). An app ships ONE door of its own app in a
+    listed zone, so `./dev.sh start --developer` needs no argument (owner, 2026-12-13)."""
+    door, app = _ajna_lines("dev-door"), _ajna_lines("app-name")
+    if app == ["{{app-name}}"]:
+        assert door == ["not-set"]
+        return
+    assert len(door) == 1 and door != ["not-set"], "an app must name its developer door"
+    found = re.fullmatch(r"https://([a-z0-9][a-z0-9-]*)\.([a-z0-9][a-z0-9-]*)\.([a-z0-9.-]+)", door[0])
+    assert found, f"not a door: {door[0]!r}"
+    assert found.group(2) == app[0], "the door must be this app's door"
+    zones = _ajna_lines("dev-door-zones")
+    assert any(found.group(3) == z or found.group(3).endswith("." + z) for z in zones), \
+        f"{found.group(3)} is not in .ajna/dev-door-zones"
 
 
 def test_dev_sh_takes_developer_with_and_without_a_door():
