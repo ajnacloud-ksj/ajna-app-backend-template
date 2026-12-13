@@ -53,6 +53,9 @@ DEV_SESSION_STATE_STARTED="started"
 # Refusal codes with their own line for the developer.
 DEV_SESSION_CODE_REPLAYED="grant_replayed"
 DEV_SESSION_CODE_EXPIRED="session_expired"
+# The browser sign-in is too old to start a 24-hour session (the cockpit asks for a sign-in within
+# the last hour): the consent page makes the developer sign in again.
+DEV_SESSION_CODE_SIGN_IN_AGAIN="dev_sign_in_again"
 DEV_SESSION_CODE_NOT_APPROVED="machine_not_approved"
 DEV_SESSION_CODE_CLOCK="dev_request_stale"
 DEV_SESSION_CODE_NOT_DEVELOPER="not_a_developer"
@@ -281,7 +284,9 @@ _dev_refusal_line() {
     "$DEV_SESSION_CODE_REPLAYED")
       echo "Developer session ($code): this session was used from another place, so the cockpit closed it. $again and sign in." ;;
     "$DEV_SESSION_CODE_EXPIRED")
-      echo "Developer session ($code): your sign-in has ended (the session maximum). $again and sign in." ;;
+      echo "Developer session ($code): your 24-hour developer session has ended. $again and sign in on the page that opens." ;;
+    "$DEV_SESSION_CODE_SIGN_IN_AGAIN")
+      echo "Developer session ($code): your browser sign-in is too old to start a developer session. $again. On the page that opens, sign in again when it asks, then type the number." ;;
     "$DEV_SESSION_CODE_NOT_APPROVED")
       echo "Developer session ($code): this computer (key ...${DEV_SESSION_FP: -8}) was removed from developer sessions for $DEV_SESSION_APP. $again and sign in: that adds it again." ;;
     "$DEV_SESSION_CODE_NOT_DEVELOPER")
