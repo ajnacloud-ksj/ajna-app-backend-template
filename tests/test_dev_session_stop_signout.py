@@ -87,7 +87,7 @@ def test_after_stop_the_next_start_reuses_the_session_with_no_sign_in(tmp_path, 
     assert "OBTAINED" in out.stdout, out.stderr
     assert "OPENED" not in out.stdout
     assert [q["path"] for q in r.requests()] == [f"{RELAY}/token"]
-    assert json.loads(r.requests(f"{RELAY}/token")[0]["body"]) == {"blob": old}
+    assert json.loads(r.requests(f"{RELAY}/token")[0]["body"]) == {"blob": old, "mode": "branch"}
     assert _blob_file(tmp_path).read_text() == new_blob
     assert "no sign-in" in out.stdout
 
@@ -149,7 +149,9 @@ def test_signout_after_stop_uses_the_apps_door_and_the_next_start_pairs(tmp_path
     assert "SIGNED_OUT" in out.stdout and "OBTAINED" in out.stdout, out.stderr
     paths = [q["path"] for q in r.requests()]
     assert paths[0] == f"{RELAY}/revoke" and f"{RELAY}/pair/start" in paths
-    assert f"{RELAY}/token" not in paths, "after signout no stored session is used"
+    # After signout no stored session is used: the one token call is the new sign-in's first
+    # (it names the data mode), after the pairing.
+    assert paths.count(f"{RELAY}/token") == 1 and paths.index(f"{RELAY}/token") > paths.index(f"{RELAY}/pair/status")
 
 
 def test_signout_with_no_session_on_this_computer_says_so_and_calls_nothing(tmp_path, relay):
@@ -181,7 +183,7 @@ def test_signout_refuses_a_shell_trace(tmp_path):
 def test_a_stored_session_that_is_over_or_refused_at_start_pairs_with_one_clear_line(tmp_path, relay, code, status):
     new_blob = _blob()
     r = relay({**_pair_plan(_answer(new_blob), "p" * 32, states=()),
-               f"{RELAY}/token": [[status, {"code": code, "error": "x"}]]})
+               f"{RELAY}/token": [[status, {"code": code, "error": "x"}], [200, _answer(new_blob)]]})
     out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }",
                                        f"_dev_blob_write '{_blob()}'", "dev_session_obtain && echo OBTAINED"]))
     assert "OBTAINED" in out.stdout, out.stderr

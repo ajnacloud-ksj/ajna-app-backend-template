@@ -112,7 +112,9 @@ def harness(tmp_path: Path, body: str, *, env: dict | None = None,
 def use_stub(port: int) -> str:
     """Shell lines: the door (its host is what the signature names), with the stub as the server."""
     return (f'dev_session_door "{DOOR}"\nDEV_SESSION_BASE_URL="http://127.0.0.1:{port}"\n'
-            'DEV_SESSION_CURL_PROTO="=http"\ndev_session_key')
+            'DEV_SESSION_CURL_PROTO="=http"\ndev_session_key\n'
+            # A start stores the data mode beside the session before anything asks for a token.
+            'dev_branch_store')
 
 
 _STUB = r"""

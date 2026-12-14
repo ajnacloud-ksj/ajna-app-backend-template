@@ -50,7 +50,15 @@ def _answer(blob: str, **over) -> dict:
             "role_name": "developer", "capabilities": ["app.items.read", "app.items.write"],
             "auth_time": now, "sub": secrets.token_hex(8), "email": "dev@example.test", "tenant": "devs",
             "session_exp": now + 3600, "blob": blob, "data_api_url": "https://ibexapi.example.test",
-            "cell_id": "ibex:dev:ap-south-1", "cockpit_api_url": COCKPIT_URL, **over}
+            "cell_id": "ibex:dev:ap-south-1", "cockpit_api_url": COCKPIT_URL,
+            # A token answer names the data mode it was asked for: the developer's branch (dev_branch.sh).
+            "mode": "branch", "area": "acme__dev_0a1b2c3d", "schema_hash": "", **over}
+
+
+def _paired(blob: str, **over) -> dict:
+    """The pairing's first answer: a session with NO data mode (the first token call names it)."""
+    answer = _answer(blob, **over)
+    return {k: v for k, v in answer.items() if k not in ("mode", "area", "schema_hash")}
 
 
 @pytest.fixture
@@ -186,7 +194,7 @@ def test_a_relay_request_carries_the_four_headers_and_never_shows_the_blob_or_ke
         'dev_session_token; echo "RC=$? STATUS=$DEV_HTTP_STATUS"']))
     assert "RC=0 STATUS=200" in out.stdout, out.stderr
     (req,) = r.requests(f"{RELAY}/token")
-    assert json.loads(req["body"]) == {"blob": blob}
+    assert json.loads(req["body"]) == {"blob": blob, "mode": "branch"}
     key = key_file(tmp_path)
     h = req["headers"]
     assert h["x-ajna-dev-key"] == fingerprint(key)
@@ -206,7 +214,10 @@ def _pair_plan(answer: dict, pairing: str, states=("started", "started"), consen
     return {
         f"{RELAY}/pair/start": [[200, {"pairing_id": pairing, "match": "123-456", "expires_in": 300,
                                        "consent_url": consent or f"{DOOR}{RELAY}/pair/consent?p={pairing}"}]],
-        f"{RELAY}/pair/status": [[200, {"state": s}] for s in states] + [[200, answer]],
+        # The pairing's first answer names no data mode; the first token call does (dev_branch.sh).
+        f"{RELAY}/pair/status": [[200, {"state": s}] for s in states]
+                                + [[200, {k: v for k, v in answer.items() if k not in ("mode", "area", "schema_hash")}]],
+        f"{RELAY}/token": [[200, answer]],
     }
 
 
@@ -238,7 +249,8 @@ def test_pairing_shows_the_match_number_opens_the_consent_page_and_polls_with_si
     assert stored.read_text() == blob and stat.S_IMODE(stored.stat().st_mode) == 0o600
     assert blob not in out.stdout + out.stderr
     kept = json.loads(out.stdout.split("ANSWER=", 1)[1].splitlines()[0])
-    assert kept == {k: v for k, v in answer.items() if k != "blob"}
+    # The pairing's own answer (no data mode yet; dev_session_obtain asks for a token next).
+    assert kept == {k: v for k, v in answer.items() if k not in ("blob", "mode", "area", "schema_hash")}
     assert f"EXP={answer['session_exp']}" in out.stdout
     assert not list(key.parent.glob("*.part*"))
 
@@ -303,7 +315,8 @@ def test_a_start_reuses_the_stored_session_while_this_hosts_refresher_holds_it(t
 def test_start_pairs_again_when_the_held_session_has_ended_or_the_machine_was_removed(tmp_path, relay):
     new_blob = _blob()
     plan = _pair_plan(_answer(new_blob), "p" * 32, states=())
-    r = relay({**plan, f"{RELAY}/token": [[401, {"code": "session_expired", "error": "x"}]]})
+    # The stored session is refused; after the new sign-in the first token call names the mode.
+    r = relay({**plan, f"{RELAY}/token": [[401, {"code": "session_expired", "error": "x"}], [200, _answer(new_blob)]]})
     body = [use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }", f"_dev_blob_write '{_blob()}'", _LIVE_LOOP,
             'dev_session_obtain && echo OBTAINED; kill "$loop"']
     out = harness(tmp_path, "\n".join(body))
@@ -311,7 +324,7 @@ def test_start_pairs_again_when_the_held_session_has_ended_or_the_machine_was_re
     assert (key_file(tmp_path).parent / "acme.devs.blob").read_text() == new_blob
 
     # A removed computer: the sign-in adds it again (owner 2026-12-13: a refused session pairs).
-    r2 = relay({**plan, f"{RELAY}/token": [[403, {"code": "machine_not_approved", "error": "x"}]]})
+    r2 = relay({**plan, f"{RELAY}/token": [[403, {"code": "machine_not_approved", "error": "x"}], [200, _answer(new_blob)]]})
     body[0] = use_stub(r2.port)
     out = harness(tmp_path, "\n".join(body))
     assert "OBTAINED" in out.stdout and r2.requests(f"{RELAY}/pair/start"), out.stderr
@@ -866,7 +879,7 @@ def test_an_answer_without_expires_at_is_refused(tmp_path, relay):
 
 def test_the_scope_names_the_apps_namespace(tmp_path, relay):
     """plant-manager is the namespace plant_manager (the data service's rule)."""
-    r = relay({f"{RELAY}/token": [[200, _answer(_blob(), scope="app:devs:plant_manager")]]})
+    r = relay({f"{RELAY}/token": [[200, _answer(_blob(), scope="app:devs:plant_manager", area="plant_manager__dev_0a1b2c3d")]]})
     out = harness(tmp_path, "\n".join([
         "kit_app() { echo plant-manager; }", 'dev_session_door "https://devs.plant-manager.example.test"',
         f'DEV_SESSION_BASE_URL="http://127.0.0.1:{r.port}"; DEV_SESSION_CURL_PROTO="=http"; dev_session_key',
@@ -1089,7 +1102,7 @@ def test_the_wait_after_a_rate_limit_is_the_relays_number_when_it_is_a_sane_one(
 def test_a_rate_limited_pairing_poll_waits_and_goes_on(tmp_path, relay):
     blob = _blob()
     plan = _pair_plan(_answer(blob), "p" * 32, states=())
-    r = relay({**plan, f"{RELAY}/pair/status": [[429, {"code": "dev_rate_limited", "retry_after": 1}], [200, _answer(blob)]]})
+    r = relay({**plan, f"{RELAY}/pair/status": [[429, {"code": "dev_rate_limited", "retry_after": 1}], [200, _paired(blob)]]})
     out = harness(tmp_path, "\n".join([use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }",
                                        "dev_session_pair && echo PAIRED"]))
     assert "PAIRED" in out.stdout, out.stderr
@@ -1247,7 +1260,7 @@ def test_the_review_refusals_have_their_own_lines(tmp_path, code, words):
 
 def test_a_key_the_cockpit_does_not_know_ends_the_stored_session_and_the_next_start_pairs(tmp_path, relay):
     r = relay({**_pair_plan(_answer(_blob()), "p" * 32, states=()),
-               f"{RELAY}/token": [[401, {"code": "dev_signature_invalid", "error": "x"}]]})
+               f"{RELAY}/token": [[401, {"code": "dev_signature_invalid", "error": "x"}], [200, _answer(_blob())]]})
     body = [use_stub(r.port), "DEV_SESSION_POLL_S=0", "_dev_open() { :; }", f"_dev_blob_write '{_blob()}'", _LIVE_LOOP,
             'dev_session_obtain && echo OBTAINED; kill "$loop"']
     out = harness(tmp_path, "\n".join(body))
@@ -1462,7 +1475,8 @@ def test_a_backend_that_stops_while_the_start_waits_shows_its_last_error(tmp_pat
 
 # ── 3d. developer mode needs an SDK that has it ────────────────────────────────────────────────
 
-DEVELOPER_SDK_FLOOR = (7, 3, 0)  # 7.2.0 added developer mode; 7.3.0 the session's cockpit_api_url
+# 7.2.0 added developer mode; 7.3.0 the session's cockpit_api_url; 8.1.0 the developer's data branch.
+DEVELOPER_SDK_FLOOR = (8, 1, 0)
 
 
 def test_the_local_base_image_carries_an_sdk_with_developer_mode():
@@ -1482,8 +1496,11 @@ def test_developer_mode_refuses_by_name_an_image_without_it():
     # 7.3.0 (ajna-cloud-sdk #897): the guard checks COCKPIT_API_URL against the session's
     # cockpit_api_url. An older SDK takes the overlay's value unchecked, so the floor is 7.3.0.
     assert "from ajna_cloud.developer_guard import COCKPIT_MISMATCH" in block
+    # 8.1.0: the data branch. Its tool module is the mark of an SDK whose data client keeps to the
+    # session's branch; an older SDK would send every call to the shared namespace.
+    assert "import ajna_cloud.dev_branch_files" in block
     assert "import ajna_cloud.developer_bricks" not in block
-    assert "DEV_SDK_TOO_OLD" in block and "needs 7.3.0 or later" in block
+    assert "DEV_SDK_TOO_OLD" in block and "needs 8.1.0 or later" in block
     assert block.index("DEV_SDK_TOO_OLD") < block.index("dev_session_wait")
 
 

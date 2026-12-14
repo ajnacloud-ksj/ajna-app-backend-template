@@ -20,8 +20,9 @@ DX_PROC_VERSION="${DX_PROC_VERSION:-/proc/version}"
 # shellcheck disable=SC2034  # dev_session.sh writes and reads it
 DX_SESSION_EXP_FILE="$SCRIPT_DIR/.local/dev-session.exp"
 # The lowest SDK (base image) the developer mode works with: the relay pairing came in 7.2.0, the
-# session's cockpit_api_url (the guard's DEV_COCKPIT_URL_MISMATCH check) in 7.3.0.
-DX_DEV_MIN_SDK="7.3.0"
+# session's cockpit_api_url (the guard's DEV_COCKPIT_URL_MISMATCH check) in 7.3.0, the developer's
+# data branch (the token's mode and area, the branch tools of dev_branch.sh) in 8.1.0.
+DX_DEV_MIN_SDK="8.1.0"
 # The keys the developer overlay (dev_session.sh dev_session_write_overlay) sets for the backend: a
 # .env line for one of them is ignored. tests/test_dev_dx.py fails when the overlay sets a key that
 # is not here.
@@ -389,6 +390,8 @@ dx_doctor() {
   fi
   _dx_doctor_tools "$mode"
   _dx_doctor_sdk "$mode"
+  # The SDK's developer branch tools in the backend image (dev_branch.sh).
+  if [ "$mode" = developer ]; then dev_branch_doctor; fi
   _dx_doctor_env "$mode"
   if [ "$DX_DOCTOR_FAILS" -gt 0 ]; then echo "Result: $DX_DOCTOR_FAILS FAIL line(s) above: fix them, then ./dev.sh doctor again"; return 1; fi
   echo "Result: ok"
