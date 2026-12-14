@@ -193,6 +193,10 @@ DEV_SESSION_LOCAL_FILE="$SCRIPT_DIR/.local/dev-session.local"
 DEV_SESSION_PORT_TRIES=100
 DEV_SESSION_OVERLAY="$SCRIPT_DIR/.local/dev-session.compose.yml"
 DEV_SESSION_ACTIVE_FILE="$SCRIPT_DIR/.local/dev-session.active"
+# The door of a session that `./dev.sh stop` stopped in this checkout (the sign-in is kept).
+# While it is there and no session runs, db-setup and reset-db are refused by name: without it
+# they took the KIT path after a stop. A start in either mode removes it.
+DEV_SESSION_STOPPED_FILE="$SCRIPT_DIR/.local/dev-session.stopped"
 DEV_SESSION_PID_FILE="$SCRIPT_DIR/.local/dev-session.pid"
 DEV_SESSION_LOG="$SCRIPT_DIR/.local/dev-session.log"
 

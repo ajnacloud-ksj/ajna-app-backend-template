@@ -656,6 +656,7 @@ dev_session_start() {
   _dev_local_new || return 1
   dev_session_write_overlay || return 1
   printf '%s\n' "$DEV_SESSION_DOOR" > "$DEV_SESSION_ACTIVE_FILE"
+  dev_session_forget_stopped   # the session runs again: db-setup and reset-db are the branch's
   # Branch mode: the cockpit applies the app's schema when its hash changed (dev_branch.sh). A
   # failure stops the start: the backend would run on tables that are not the code's.
   dev_branch_sync || return 1
@@ -700,6 +701,9 @@ dev_session_stop() {
   # session's life uses it again with no sign-in. `./dev.sh signout` ends it.
   exp="$(cat "$DX_SESSION_EXP_FILE" 2>/dev/null || true)"
   dev_session_dc down || warn "Developer session: docker compose down failed; the refresher stops all the same"
+  # The checkout stays a DEVELOPER checkout after the stop (written before the running
+  # session's marker goes): db-setup and reset-db must not take the kit path now.
+  printf '%s\n' "$DEV_SESSION_DOOR" > "$DEV_SESSION_STOPPED_FILE"
   rm -f "$DEV_SESSION_ACTIVE_FILE" "$DEV_SESSION_OVERLAY" "$DEV_SESSION_PORTS_FILE" "$DEV_SESSION_LOCAL_FILE" "$DX_SESSION_EXP_FILE"
   dev_session_key || warn "Developer session: this computer's key could not be read"
   others="$(_dev_backends 2>/dev/null || true)"

@@ -252,6 +252,9 @@ platform checkout. `dev_session.sh`, `dev_session_lib.sh` and `dev_branch.sh` ha
   table, and its rows in the branch are lost. `./dev.sh db-setup` sends the schema at once.
 - **Reset.** `./dev.sh reset-db` empties your own branch. Then the schema and the seed go in
   again. It asks first; `--yes` answers for a script. It never touches the shared dev data.
+- **After a stop.** `db-setup` and `reset-db` work on your branch only while the session runs.
+  After `./dev.sh stop` they do nothing and say `DEV_SESSION_STOPPED`. Start again first:
+  `./dev.sh start --developer` for your branch, or `./dev.sh start` for the local kit.
 - **Shared dev data.** `./dev.sh start --developer --shared` works on the shared dev data with
   the developer role. No schema is sent, and no seed runs.
 - **See the app as a role.** `./dev.sh roles` lists the roles of the app. `./dev.sh start

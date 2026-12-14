@@ -1330,6 +1330,8 @@ cmd_start() {
     error "DEV_SESSION_ACTIVE: this checkout runs in the developer mode: ./dev.sh stop first, or start again with --developer=<door>"
     return 1
   fi
+  # A kit start: the checkout is a kit checkout again (db-setup and reset-db are the kit's).
+  dev_session_forget_stopped
   check_docker
   require_ibex_base || exit 1
   ensure_ghcr_login   # auth to ghcr.io so the private base image is pullable for the build
@@ -1619,6 +1621,8 @@ wait_backend() {
 cmd_db_setup() {
   # Developer mode: the cockpit applies the schema to the developer's branch (dev_branch.sh).
   if dev_session_active; then dev_branch_db_setup; return; fi
+  # ... and after ./dev.sh stop it is refused by name: never the kit path below (dev_session.sh).
+  if dev_session_stopped; then dev_session_stopped_refusal db-setup; return; fi
   if [ -n "${AJNA_PLATFORM_HOST:-}" ]; then
     error "Remote platform: the platform host's runner deploys this app (./dev.sh deploy there); no deploy key comes to this computer"
     return 1
@@ -1751,6 +1755,9 @@ cmd_reset_db() {
   # Developer mode: no local database to wipe; the cockpit empties the developer's own branch,
   # then the schema and the seed go in again (dev_branch.sh).
   if dev_session_active; then dev_branch_reset "$@"; return; fi
+  # ... and after ./dev.sh stop it is refused by name: the kit path below DELETES the local
+  # data service's volumes, which is never what "reset my branch" means (dev_session.sh).
+  if dev_session_stopped; then dev_session_stopped_refusal reset-db; return; fi
   local data_only=0
   case "${1:-}" in
     "") ;;
