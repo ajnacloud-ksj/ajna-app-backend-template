@@ -230,12 +230,16 @@ platform checkout. `dev_session.sh` and `dev_session_lib.sh` have the details.
   portal (Developers page): no other approval is necessary.
 - **Windows: WSL 2 only.** Run `dev.sh` in a WSL 2 shell. The scripts are bash, so native
   Windows is not supported.
-- **Each start.** `dev.sh` shows a match number and opens the sign-in page. Type the number on the page; never type a number that someone sent you.
-  Then `dev.sh` gets a data session token and gives it to the
-  backend container. A background loop gets a new token every 4 minutes. The private key and the
-  sealed session stay on this machine, outside every container. A start in a session that is
-  active on this machine (a second checkout, a container made again) needs no new sign-in.
-- **Stop.** `./dev.sh stop` stops the containers and ends the session of this machine.
+- **The first start.** `dev.sh` shows a match number and opens the sign-in page. Type the number
+  on the page; never type a number that someone sent you. Then `dev.sh` gets a data session token
+  and gives it to the backend container. A background loop gets a new token every 4 minutes. The
+  private key and the sealed session stay on this machine, outside every container.
+- **Stop keeps your sign-in.** `./dev.sh stop` stops the containers and the token loop. The
+  sealed session stays on this machine. The next `./dev.sh start --developer` in the session's
+  life needs no sign-in. `./dev.sh restart` keeps the session too.
+- **Sign out.** `./dev.sh signout` ends the session at the cockpit and removes it from this
+  machine. The next start signs in again. If the stored session has ended or the cockpit refuses
+  it, the start prints one line and opens the sign-in page.
 - **The local page.** Its address is `http://<devorg>.<app>-<16 hex>.localhost:<port>`. The hex
   part is new at each start. `dev.sh` prints the address and opens it.
 - **Limits.** The mode publishes on `127.0.0.1` only. It does not go with `--platform` or

@@ -13,11 +13,13 @@
 #     (0600 in a 0700 folder), in ${XDG_CONFIG_HOME:-$HOME/.config}/ajna/dev-session. It signs
 #     each request to the relay of the deployed dev app. The private key never leaves this
 #     machine: openssl reads it by file name, so it is in no argument, no container and no log.
-#   * PAIRING. EACH start shows a match number and opens the door's consent page. The developer
-#     signs in there (MFA) and confirms only if the page shows the same number. dev.sh asks for the
-#     result with signed requests: no listener on this machine. The only start with no sign-in is
-#     one in a session that this host's refresher still holds (a container made again, a second
-#     checkout): a copied key folder gives nothing.
+#   * PAIRING. A start with no usable stored session shows a match number and opens the door's
+#     consent page. The developer signs in there (MFA) and confirms only if the page shows the same
+#     number. dev.sh asks for the result with signed requests: no listener on this machine.
+#   * STOP AND SIGNOUT (owner, 2026-12-13). `./dev.sh stop` stops the containers and the refresher
+#     and KEEPS the sealed session beside the key: the next start within the session's life uses it
+#     again with no sign-in (restart too). `./dev.sh signout` ends it at the cockpit and removes it.
+#     A stored session that is over or refused gives one line and a new pairing.
 #   * THE DOOR. Only https://<devorg>.<this app>.<zone>, with the zone in the committed list
 #     .ajna/dev-door-zones (no setting changes it). An answer for another organisation or another
 #     app's scope is refused as a whole.
@@ -648,7 +650,7 @@ dev_session_start() {
   echo ""
   info "Developer mode: $DEV_SESSION_APP in the developer organisation $DEV_SESSION_ORG (data: cloud dev, through $DEV_SESSION_DOOR)"
   # The one box to read (dev_dx.sh): also on the terminal when stdout is a pipe. The UI name is
-  # new at each start; ./dev.sh stop also ends the session of this machine.
+  # new at each start; ./dev.sh stop keeps the session, ./dev.sh signout ends it.
   dx_summary_box "$(dx_mode_label developer)" "http://$(_dev_local_host):$PORT_UI" \
     "http://localhost:$PORT_BACKEND" "$(dx_backend_health "$(_dev_project)")" "$(dx_session_end_text "$DEV_SESSION_EXP")"
   # A new backend container has an empty tmpfs: a new entry secret, and the page opens again.
@@ -656,15 +658,17 @@ dev_session_start() {
 }
 
 dev_session_stop() {
-  local svc="${1:-}" others pid
+  local svc="${1:-}" others exp
   _dev_no_trace || return 1
   _dev_resume || return 1
   if [ -n "$svc" ]; then
     dev_session_dc stop "$svc"
     return
   fi
-  # A failed `down` must not keep the session alive: the end of the session goes on.
-  dev_session_dc down || warn "Developer session: docker compose down failed; the session of this computer is ended all the same"
+  # stop KEEPS the sealed session on this computer (owner, 2026-12-13): the next start within the
+  # session's life uses it again with no sign-in. `./dev.sh signout` ends it.
+  exp="$(cat "$DX_SESSION_EXP_FILE" 2>/dev/null || true)"
+  dev_session_dc down || warn "Developer session: docker compose down failed; the refresher stops all the same"
   rm -f "$DEV_SESSION_ACTIVE_FILE" "$DEV_SESSION_OVERLAY" "$DEV_SESSION_PORTS_FILE" "$DEV_SESSION_LOCAL_FILE" "$DX_SESSION_EXP_FILE"
   dev_session_key || warn "Developer session: this computer's key could not be read"
   others="$(_dev_backends 2>/dev/null || true)"
@@ -672,17 +676,50 @@ dev_session_stop() {
     info "Developer session: another checkout's backend still runs, so the session and its refresher stay"
     return 0
   fi
-  # The call lock FIRST: a refresher is never stopped between its token call and the new blob.
-  _dev_call_lock || { error "Developer session: the session of this computer is NOT ended (run ./dev.sh stop again)"; return 1; }
+  _dev_stop_refresher || { error "Developer session: the refresher is NOT stopped (run ./dev.sh stop again)"; return 1; }
+  info "Developer session: stopped. Your sign-in stays on this computer (it ends $(dx_session_end_text "$exp")): the next ./dev.sh start --developer needs no sign-in. To end it now: ./dev.sh signout"
+}
+
+# Stop the refresher of this app and organisation. The call lock FIRST: a refresher is never
+# stopped between its token call and the new blob.
+_dev_stop_refresher() {
+  local pid
+  _dev_call_lock || return 1
   pid="$(_dev_loop_pid || true)"
   [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
   rm -f "$DEV_SESSION_LOOP_LOCK/pid" "$DEV_SESSION_LOOP_LOCK/pid.self" "$DEV_SESSION_LOOP_LOCK/pid.part" "$DEV_SESSION_PID_FILE"
   rmdir "$DEV_SESSION_LOOP_LOCK" 2>/dev/null || true
   _dev_call_unlock
-  # End the grant at the cockpit too; the token on this machine ends in 5 minutes or less.
-  [ -n "$DEV_SESSION_FP" ] || { _dev_blob_remove; return 0; }
+}
+
+# ./dev.sh signout [--developer=<door>]: end the session at the cockpit and remove it from this
+# computer. A running developer session of this checkout stops first. The door: the running
+# session's, else the one given, else the app's committed door. The computer's key stays.
+dev_session_signout() {
+  local door="${1:-}" others
+  _dev_no_trace || return 1
+  if dev_session_active; then
+    _dev_resume || return 1
+    if [ -n "$door" ] && [ "$door" != "$DEV_SESSION_DOOR" ]; then
+      error "DEV_SIGNOUT_DOOR_DIFFERS: this checkout runs a session of $DEV_SESSION_DOOR, not $door: ./dev.sh signout with no door ends it; refused, nothing changed"
+      return 1
+    fi
+    dev_session_stop || return 1
+  elif [ -z "$DEV_SESSION_HOST" ]; then
+    if [ -z "$door" ]; then door="$(_dev_default_door)" || return 1; fi
+    dev_session_door "$door" || return 1
+  fi
+  if [ ! -e "$DEV_SESSION_BLOB_FILE" ]; then
+    info "Developer session: no session of $DEV_SESSION_APP in $DEV_SESSION_ORG on this computer: nothing to end"
+    return 0
+  fi
+  dev_session_key || return 1
+  others="$(_dev_backends 2>/dev/null || true)"
+  [ -z "$others" ] || warn "Developer session: another checkout's backend of $DEV_SESSION_APP still runs; it loses its session in 5 minutes or less"
+  _dev_stop_refresher || { error "Developer session: the refresher is NOT stopped, so the session is NOT ended (run ./dev.sh signout again)"; return 1; }
+  # The token in a running container ends in 5 minutes or less.
   _dev_end_stored || return 1
-  info "Developer session: stopped; this computer's session is ended"
+  info "Developer session: signed out. The session is ended and removed from this computer; the next start signs in"
 }
 
 dev_session_status() {

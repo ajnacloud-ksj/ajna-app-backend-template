@@ -67,10 +67,12 @@ dx_mode_label() {
 # The box at the end of a start: title, UI URL, backend URL, backend health, session line (or "").
 dx_summary_box() {
   local lines=("" "$DX_RULE" "  $PROJECT_NAME: $1" "  UI       $2" "  Backend  $3  ($4)")
-  [ -z "${5:-}" ] || lines+=("  Session  $5")
+  local stop="./dev.sh stop"
+  # A developer session: stop keeps the sign-in, signout ends it.
+  [ -z "${5:-}" ] || { lines+=("  Session  $5"); stop="./dev.sh stop   (keeps your sign-in; end it: ./dev.sh signout)"; }
   lines+=("  Logs     ./dev.sh logs   (errors: ./dev.sh logs --errors; follow: ./dev.sh logs -f)"
           "  Status   ./dev.sh status   (checks: ./dev.sh doctor)"
-          "  Stop     ./dev.sh stop" "$DX_RULE")
+          "  Stop     $stop" "$DX_RULE")
   dx_tell "${lines[@]}"
 }
 

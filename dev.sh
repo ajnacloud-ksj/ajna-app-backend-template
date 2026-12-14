@@ -4,7 +4,8 @@
 # Run from inside {app}-backend/ (this repo):
 #   ./dev.sh setup                  — first-time setup (copy .env, check SDK + UI repo)
 #   ./dev.sh start   [backend|ui]   — build & start (all services or one)
-#   ./dev.sh stop    [backend|ui]   — stop (all or one)
+#   ./dev.sh stop    [backend|ui]   — stop (all or one); developer mode keeps your sign-in
+#   ./dev.sh signout [--developer=<door>] — developer mode: end the session (the next start signs in)
 #   ./dev.sh restart [backend|ui]   — stop + start
 #   ./dev.sh logs    [backend|ui|all] [-f] [--since 10m] [--tail N] [--errors]
 #   ./dev.sh status                 — mode, URLs, health of each service, SDK
@@ -1472,12 +1473,36 @@ cmd_stop() {
 cmd_restart() {
   # Extract the service (first non-flag arg) for stop; forward all args to start
   # so --local / --remote are honored.
-  local svc="" arg
+  local svc="" arg developer=""
   for arg in "$@"; do
-    case "$arg" in --local|--remote|--platform=*|--developer|--developer=*) ;; *) svc="$arg" ;; esac
+    case "$arg" in
+      --developer|--developer=*) developer="$arg" ;;
+      --local|--remote|--platform=*) ;;
+      *) svc="$arg" ;;
+    esac
   done
+  # Developer mode: stop keeps the session, and the start goes on with the running session's door
+  # (read BEFORE the stop removes its marker), so a restart needs no sign-in and no flag.
+  if [ -z "$developer" ] && dev_session_active; then
+    developer="--developer=$(cat "$DEV_SESSION_ACTIVE_FILE")"
+    set -- "$@" "$developer"
+  fi
   cmd_stop "$svc" || true
   cmd_start "$@"
+}
+
+# Developer mode: end the session at the cockpit and remove it from this computer.
+cmd_signout() {
+  local arg door=""
+  for arg in "$@"; do
+    case "$arg" in
+      --developer=*) door="${arg#--developer=}" ;;
+      --developer) ;;
+      *) error "signout takes only --developer=<door> (got '$arg')"; return 1 ;;
+    esac
+  done
+  if dev_session_active; then check_docker; fi
+  dev_session_signout "$door"
 }
 
 # One merged, service-prefixed stream (dev_dx.sh dx_logs): the recent lines, or -f to follow.
@@ -1759,6 +1784,7 @@ case "$CMD" in
   update)   cmd_update   "$@" ;;
   start)    cmd_start    "$@" ;;
   stop)     cmd_stop     "${1:-}" ;;
+  signout)  cmd_signout  "$@" ;;
   restart)  cmd_restart  "$@" ;;
   logs)     cmd_logs     "$@" ;;
   status)   cmd_status ;;
@@ -1785,8 +1811,9 @@ case "$CMD" in
     echo "                     ajna-cockpit-backend and ajna-cockpit-ui, ibex-scheduler,"
     echo "                     ajna-app-infra, ajna-cloud-bricks; and ~/ajna/apps/portal/"
     echo "                     portal-backend and portal-ui (or PORTAL_BACKEND_PATH/PORTAL_UI_PATH)."
-    echo "  stop   [svc]       Stop (all or one service)"
-    echo "  restart [svc]      Stop + start"
+    echo "  stop   [svc]       Stop (all or one service). Developer mode: keeps your sign-in"
+    echo "  signout            Developer mode: end your session (the next start signs in)"
+    echo "  restart [svc]      Stop + start (developer mode: keeps your sign-in and its door)"
     echo "  logs [backend|ui|all] [-f] [--since 10m] [--tail N] [--errors]"
     echo "                     One merged stream: the last 200 lines (-f follows); --errors keeps"
     echo "                     the error lines and whole tracebacks (paste them in a bug report)"
@@ -1806,8 +1833,10 @@ case "$CMD" in
     echo "Developer mode (start/restart): this app's backend and ui only, against cloud dev:"
     echo "  --developer        The app's own developer door (.ajna/dev-door)."
     echo "  --developer=https://<devorg>.<app>.<zone>"
-    echo "                     No kit, no AWS access. Each start shows a match number and opens the"
-    echo "                     sign-in page: type the number there. Your sign-in adds this computer."
+    echo "                     No kit, no AWS access. The first start shows a match number and opens"
+    echo "                     the sign-in page: type the number there. Your sign-in adds this computer."
+    echo "                     stop keeps your sign-in: the next start in the session needs none."
+    echo "                     signout ends it. A session that ended or was refused: a new sign-in."
     echo "                     Not with --platform or --local. Loopback only. Ports: 8000 and 5173,"
     echo "                     or the next free ones (AJNA_DEV_PORT_BACKEND, AJNA_DEV_PORT_UI)."
     echo ""

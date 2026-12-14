@@ -77,9 +77,8 @@ DEV_SESSION_F_RETRY_AFTER="retry_after"
 # revoke answers {} or {"revoked": true|false}; false = the cockpit ended nothing.
 DEV_SESSION_F_REVOKED="revoked"
 # Final refusals: the stored blob is of no more use, and the refresher stops.
+# After one of them at start, `start` pairs again at once (a new sign-in gives a new session).
 DEV_SESSION_CODES_FINAL="$DEV_SESSION_CODE_REPLAYED $DEV_SESSION_CODE_EXPIRED $DEV_SESSION_CODE_NOT_APPROVED grant_invalid $DEV_SESSION_CODE_NOT_DEVELOPER dev_blob_invalid machine_removed $DEV_SESSION_CODE_KEY_UNKNOWN"
-# Final refusals after which `start` pairs again at once (a new sign-in gives a new session).
-DEV_SESSION_CODES_PAIR_AGAIN="$DEV_SESSION_CODE_REPLAYED $DEV_SESSION_CODE_EXPIRED grant_invalid dev_blob_invalid $DEV_SESSION_CODE_KEY_UNKNOWN"
 # The container side (the SDK's developer mode: ajna-cloud-sdk docs/DEVELOPER_MODE.md): the tmpfs,
 # the session file, the one-use entry secret of the local page and its entry path.
 DEV_SESSION_DROP="/run/ajna-kit"
@@ -576,28 +575,32 @@ _dev_end_stored() {
   _dev_call_unlock
 }
 
-# A session for this start. EACH start pairs: the developer signs in and confirms the match
-# number. The one exception: a refresher of this host runs and holds the stored session (a
-# container made again, a second checkout in the session). A stored session with NO live refresher
-# is ended and removed first: a copied key folder (key and blob) gives nothing without a sign-in.
+# A session for this start. A session stored on this computer (by an earlier start: `./dev.sh stop`
+# keeps it; `./dev.sh signout` ends it) is used again within its life, with no sign-in. A stored
+# session that is over or refused gives one line, then a new pairing (sign-in and match number).
+# No answer at all keeps the stored session and stops the start: try again later.
 dev_session_obtain() {
   local rc=0
   if [ -e "$DEV_SESSION_BLOB_FILE" ]; then
-    if [ -n "$(_dev_loop_pid || true)" ]; then
-      dev_session_token || rc=$?
-      case "$rc" in
-        0) return 0 ;;
-        2) if ! _dev_in "$DEV_SESSION_REFUSAL" "$DEV_SESSION_CODES_PAIR_AGAIN"; then
-             error "$(_dev_refusal_line "$DEV_SESSION_REFUSAL")"
-             return 1
-           fi
-           info "Developer session: the session is over ($DEV_SESSION_REFUSAL): a new sign-in" ;;
-        *) error "Developer session: no usable answer from $DEV_SESSION_DOOR"; return 1 ;;
-      esac
-    else
-      info "Developer session: a session from an earlier start is ended; this start signs in again"
-      _dev_end_stored || return 1
-    fi
+    dev_session_token || rc=$?
+    case "$rc" in
+      0) info "Developer session: your session from an earlier start goes on (no sign-in; it ends $(dx_session_end_text "$DEV_SESSION_EXP"))"
+         return 0 ;;
+      2) info "$(_dev_stored_over_line "$DEV_SESSION_REFUSAL")" ;;
+      3) error "Developer session: the relay's answer for your stored session could not be used, so it is removed. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again to sign in"
+         return 1 ;;
+      *) error "Developer session: no usable answer from $DEV_SESSION_DOOR for your stored session; it stays on this computer. Try again later, or ./dev.sh signout and start again to sign in"
+         return 1 ;;
+    esac
   fi
   dev_session_pair
+}
+
+# The one line before a new pairing, when the stored session cannot be used any more.
+_dev_stored_over_line() {
+  if [ "$1" = "$DEV_SESSION_CODE_EXPIRED" ]; then
+    echo "Developer session ($1): your session from an earlier start has ended: a new sign-in now."
+  else
+    echo "Developer session ($1): the cockpit refused the session stored on this computer: a new sign-in now."
+  fi
 }
