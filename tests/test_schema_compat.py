@@ -261,3 +261,81 @@ def test_a_schema_file_that_is_not_readable_is_exit_2(tmp_path):
     new = _tree(tmp_path / "head", {"orders": ORDERS})
     (new / "broken.json").write_text("not json")
     assert _run("--base-dir", str(old), "--schemas-dir", str(new)).returncode == 2
+
+
+# ── tightening: required fields and keys ─────────────────────────────────────────────────────
+
+def test_a_new_required_field_with_no_default_on_an_old_table_is_refused(tmp_path):
+    (problem,) = _check(tmp_path, {"orders": ORDERS},
+                        {"orders": _changed(code={"type": "string", "required": True})})
+    assert (problem.table, problem.field, problem.kind) == ("app_orders", "code",
+                                                            "required_added")
+    assert "default" in problem.line()
+
+
+@pytest.mark.parametrize("spec", [{"type": "string"}, {"type": "string", "required": False},
+                                  {"type": "string", "required": True, "default": "x"},
+                                  {"type": "integer", "required": True, "default": 0},
+                                  {"type": "boolean", "required": True, "default": False}])
+def test_a_new_field_that_old_rows_can_satisfy_passes(tmp_path, spec):
+    assert _check(tmp_path, {"orders": ORDERS}, {"orders": _changed(code=spec)}) == []
+
+
+def test_a_required_field_of_a_new_table_passes(tmp_path):
+    assert _check(tmp_path, {"orders": ORDERS}, {"orders": ORDERS, "lots": LOTS}) == []
+
+
+def test_no_plan_covers_a_new_required_field(tmp_path):
+    plan = {"0011": _plan(change="tighten_field", field="code")}
+    problems = _check(tmp_path, {"orders": ORDERS},
+                      {"orders": _changed(code={"type": "string", "required": True})}, plan)
+    assert [p.kind for p in problems] == ["required_added"]
+
+
+def test_required_false_to_true_needs_a_tighten_plan(tmp_path):
+    head = {"orders": _changed(qty={"type": "integer", "required": True})}
+    (problem,) = _check(tmp_path / "a", {"orders": ORDERS}, head)
+    assert (problem.field, problem.kind) == ("qty", "required_tightened")
+    assert "tighten_field" in problem.line()
+    plan = {"0012": _plan(change="tighten_field")}
+    assert _check(tmp_path / "b", {"orders": ORDERS}, head, plan) == []
+    wrong = {"0012": _plan(change="tighten_field", field="tags")}
+    assert [p.kind for p in _check(tmp_path / "c", {"orders": ORDERS}, head, wrong)] == [
+        "required_tightened"]
+
+
+def test_required_true_to_false_and_a_tightened_field_with_a_default_pass(tmp_path):
+    looser = {"fields": {**ORDERS["fields"], "id": {"type": "string", "required": False}}}
+    assert _check(tmp_path / "a", {"orders": ORDERS}, {"orders": looser}) == []
+    with_default = _changed(qty={"type": "integer", "required": True, "default": 0})
+    assert _check(tmp_path / "b", {"orders": ORDERS}, {"orders": with_default}) == []
+
+
+def test_a_tighten_plan_does_not_cover_a_removal_and_the_reverse(tmp_path):
+    removal = _check(tmp_path / "a", {"orders": ORDERS}, {"orders": _without("qty")},
+                     {"0013": _plan(change="tighten_field")})
+    assert [p.kind for p in removal] == ["field_removed"]
+    tighten = _check(tmp_path / "b", {"orders": ORDERS},
+                     {"orders": _changed(qty={"type": "integer", "required": True})},
+                     {"0013": _plan()})
+    assert [p.kind for p in tighten] == ["required_tightened"]
+
+
+@pytest.mark.parametrize("key, old, new", [
+    ("primary_key", ["id"], ["id", "qty"]), ("primary_key", ["id"], None),
+    ("primary_key", None, ["id"]), ("url_key", "id", "qty"), ("url_key", None, "id"),
+    ("url_key", "id", None)])
+def test_a_changed_key_is_always_refused(tmp_path, key, old, new):
+    base = {**ORDERS, **({key: old} if old is not None else {})}
+    head = {**ORDERS, **({key: new} if new is not None else {})}
+    plan = {"0014": _plan(change="change_key")}
+    problems = _check(tmp_path, {"orders": base}, {"orders": head}, plan)
+    kinds = sorted(p.kind for p in problems)
+    assert kinds == ["key_changed", "plan_invalid"]
+    changed = next(p for p in problems if p.kind == "key_changed")
+    assert (changed.table, changed.field) == ("app_orders", key) and "new table" in changed.line()
+
+
+def test_the_same_key_in_another_spelling_of_nothing_passes(tmp_path):
+    assert _check(tmp_path, {"orders": {**ORDERS, "url_key": "id"}},
+                  {"orders": {**ORDERS, "url_key": "id", "write_roles": ["admin"]}}) == []

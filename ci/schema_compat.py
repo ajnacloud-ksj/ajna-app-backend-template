@@ -17,6 +17,13 @@ REFUSED:
 * ``type_changed``: a field's type differs (also inside a list, a map or a struct, and a
   field removed inside a struct). NO plan covers this: a type changes by a NEW field
   (expand), a backfill, and later the removal of the old field (contract).
+* ``required_added``: a NEW field of an existing table that is required and has no default
+  (old rows have no value for it). NO plan covers this: add it not required, or with a
+  default.
+* ``required_tightened``: an existing field became required with no default. A plan with
+  ``change: tighten_field`` covers it (the backfill gave every old row a value first).
+* ``key_changed``: ``primary_key`` or ``url_key`` of an existing table differs. NO plan covers
+  this: a table with another key is a new table.
 
 THE PLAN. A removal passes when a file ``src/schemas/migrations/<id>.json`` covers it::
 
@@ -26,7 +33,8 @@ THE PLAN. A removal passes when a file ``src/schemas/migrations/<id>.json`` cove
      "backfill": {"job": "backfill_orders_quantity"},
      "contract": {"release": "1.6.0"}}
 
-* ``change``: ``remove_field`` (with ``field``) or ``remove_table``.
+* ``change``: ``remove_field`` (with ``field``), ``remove_table``, or ``tighten_field``
+  (with ``field``; no ``replaced_by``).
 * ``replaced_by`` (optional): the field (or table) that took over. It must ALREADY exist on
   the base branch and still exist here: the expand step ships in an earlier change, and this
   change only contracts. That is how a rename is done in two steps.
@@ -64,9 +72,14 @@ from typing import Any, Dict, List, Optional, Tuple
 PLANS_DIR = "migrations"
 PLAN_KEYS = frozenset({"table", "change", "field", "replaced_by", "expand", "backfill",
                        "contract", "reason"})
-REMOVE_FIELD, REMOVE_TABLE = "remove_field", "remove_table"
+REMOVE_FIELD, REMOVE_TABLE, TIGHTEN_FIELD = "remove_field", "remove_table", "tighten_field"
+PLAN_CHANGES = (REMOVE_FIELD, REMOVE_TABLE, TIGHTEN_FIELD)
 FIELD_REMOVED, TABLE_REMOVED = "field_removed", "table_removed"
 TYPE_CHANGED, PLAN_INVALID = "type_changed", "plan_invalid"
+REQUIRED_ADDED, REQUIRED_TIGHTENED, KEY_CHANGED = ("required_added", "required_tightened",
+                                                   "key_changed")
+#: The keys of a table that say how its rows are found.
+TABLE_KEYS = ("primary_key", "url_key")
 _TABLE = re.compile(r"app_[a-z0-9_]{1,60}", re.ASCII)
 _FIELD = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,63}", re.ASCII)
 #: The keys of a field's spec that are its TYPE (the rest: required, default, auto, ...).
@@ -93,6 +106,14 @@ class Problem:
                             f"src/schemas/{PLANS_DIR}/<id>.json (see ci/schema_compat.py)."),
             TYPE_CHANGED: (f"{what}: the type changed. No plan covers a type change: add a "
                            "new field, backfill it, and remove the old field later."),
+            REQUIRED_ADDED: (f"{what}: a new required field with no default. Old rows have "
+                             "no value for it. No plan covers this: add it not required, or "
+                             "with a default."),
+            REQUIRED_TIGHTENED: (f"{what}: the field became required. Old rows may have no "
+                                 "value. Backfill it and add a plan with change "
+                                 f"tighten_field in src/schemas/{PLANS_DIR}/<id>.json."),
+            KEY_CHANGED: (f"{what}: the table's key changed. No plan covers a key change: "
+                          "make a new table, copy the rows, and remove the old table later."),
             PLAN_INVALID: f"{what}: the plan is not well formed.",
         }[self.kind]
         return f"schema gate: {text}" + (f" ({self.detail})" if self.detail else "")
@@ -139,6 +160,16 @@ def _same_type(old: Any, new: Any) -> bool:
     return True
 
 
+def _required(spec: Any) -> bool:
+    return isinstance(spec, dict) and spec.get("required") is True
+
+
+def _needs_value(spec: Any) -> bool:
+    """A field every row must hold and that has no default: an old row without it is not a
+    valid row any more."""
+    return _required(spec) and isinstance(spec, dict) and spec.get("default") is None
+
+
 def differences(base: Dict[str, Dict[str, Any]], head: Dict[str, Dict[str, Any]]
                 ) -> List[Problem]:
     out: List[Problem] = []
@@ -152,6 +183,14 @@ def differences(base: Dict[str, Dict[str, Any]], head: Dict[str, Dict[str, Any]]
                 out.append(Problem(table, field, FIELD_REMOVED))
             elif not _same_type(was[field], now[field]):
                 out.append(Problem(table, field, TYPE_CHANGED))
+            elif _needs_value(now[field]) and not _required(was[field]):
+                out.append(Problem(table, field, REQUIRED_TIGHTENED))
+        for field in sorted(set(now) - set(was)):
+            if _needs_value(now[field]):
+                out.append(Problem(table, field, REQUIRED_ADDED))
+        for key in TABLE_KEYS:
+            if base[table].get(key) != head[table].get(key):
+                out.append(Problem(table, key, KEY_CHANGED))
     return out
 
 
@@ -169,14 +208,18 @@ def plan_error(plan: Any) -> str:
     table, change = plan.get("table"), plan.get("change")
     if not isinstance(table, str) or not _TABLE.fullmatch(table):
         return "table is not a table name (app_<name>)"
-    if change not in (REMOVE_FIELD, REMOVE_TABLE):
-        return "change must be remove_field or remove_table (a type change has no plan)"
+    if change not in PLAN_CHANGES:
+        return ("change must be remove_field, remove_table or tighten_field (a type change, "
+                "a key change and a new required field have no plan)")
     field = plan.get("field")
-    if change == REMOVE_FIELD and not (isinstance(field, str) and _FIELD.fullmatch(field)):
-        return "remove_field needs field"
+    if change in (REMOVE_FIELD, TIGHTEN_FIELD) and not (isinstance(field, str)
+                                                        and _FIELD.fullmatch(field)):
+        return f"{change} needs field"
     if change == REMOVE_TABLE and field is not None:
         return "remove_table takes no field"
     replaced = plan.get("replaced_by")
+    if change == TIGHTEN_FIELD and replaced is not None:
+        return "tighten_field takes no replaced_by"
     shape = _FIELD if change == REMOVE_FIELD else _TABLE
     if replaced is not None and not (isinstance(replaced, str) and shape.fullmatch(replaced)):
         return "replaced_by is not a name"
@@ -234,6 +277,9 @@ def _covered(problem: Problem, plan: Dict[str, Any], base: Dict[str, Dict[str, A
                 return False, (f"{plan['_file']}: the replacement {replaced} must already "
                                "exist on the base branch (expand first, in an earlier change)")
         return True, ""
+    if problem.kind == REQUIRED_TIGHTENED:
+        return (plan["change"], plan["table"], plan.get("field")) == (
+            TIGHTEN_FIELD, problem.table, problem.field), ""
     if problem.kind == TABLE_REMOVED:
         if (plan["change"], plan["table"]) != (REMOVE_TABLE, problem.table):
             return False, ""
