@@ -222,6 +222,7 @@ README one level up for the full add-an-entity cycle.
 This mode starts only the backend and the UI of this app. The cockpit, the sign-in and the data
 service stay in cloud dev. You need Docker and a browser. You need no AWS access, no kit and no
 platform checkout. `dev_session.sh`, `dev_session_lib.sh` and `dev_branch.sh` have the details.
+For the full developer guide, read [docs/DEVELOPER_GUIDE.md](docs/DEVELOPER_GUIDE.md).
 
 - **The door.** `<devorg>` is the developer organisation and `<app>` is this app. Put the door
   of the app in `.ajna/dev-door` (one line, committed). The zone must be in
