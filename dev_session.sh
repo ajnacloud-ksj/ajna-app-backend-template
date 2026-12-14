@@ -562,7 +562,11 @@ dev_session_loop() {
          return 0 ;;
       3) _dev_tell "Developer session: the relay's answer could not be used. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again."
          return 0 ;;
-      *) wait="${DEV_SESSION_WAIT_S:-$DEV_SESSION_RETRY_S}"; failed_s=$((failed_s + wait))
+      *) if _dev_in "$DEV_SESSION_REFUSAL" "$DEV_SESSION_CODES_NO_RETRY"; then
+           _dev_tell "Developer session: the refresher ends: the refusal above does not change with another try. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again after it is solved."
+           return 0
+         fi
+         wait="${DEV_SESSION_WAIT_S:-$DEV_SESSION_RETRY_S}"; failed_s=$((failed_s + wait))
          if [ "$failed_s" -ge "$DEV_SESSION_GIVE_UP_S" ]; then
            _dev_tell "Developer session: no answer from $DEV_SESSION_DOOR for ${DEV_SESSION_GIVE_UP_S}s. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again."
            return 0
@@ -661,8 +665,6 @@ dev_session_start() {
     || { error "Developer session: the backend did not start"; return 1; }
   dev_session_deliver_first || return 1
   dev_session_wait_healthy || return 1
-  # A new branch gets the app's seed rows (dev_branch.sh), from the backend that now has the session.
-  dev_branch_seed || return 1
   if [ -z "$svc" ]; then
     # The ui ALONE (--no-deps): a plain `up --build` may recreate the backend (an emulated
     # arm64 build on an amd64 machine is not byte-identical), and a new container has an empty
@@ -671,6 +673,10 @@ dev_session_start() {
     dev_session_deliver || warn "Developer session: the session could not be handed over again (the refresher retries)"
   fi
   dev_session_spawn
+  # A new branch gets the app's seed rows (dev_branch.sh): after the refresher runs (a failed seed
+  # leaves a backend that keeps its session), and with a NEW token, because the build and the
+  # wait above can take longer than a token lives.
+  dev_branch_seed_at_start || return 1
   echo ""
   info "Developer mode: $DEV_SESSION_APP in the developer organisation $DEV_SESSION_ORG (data: cloud dev, through $DEV_SESSION_DOOR)"
   info "$(dev_branch_summary)"
@@ -735,6 +741,7 @@ dev_session_signout() {
     dev_session_door "$door" || return 1
   fi
   if [ ! -e "$DEV_SESSION_BLOB_FILE" ]; then
+    rm -f "$DEV_SESSION_MODE_FILE"
     info "Developer session: no session of $DEV_SESSION_APP in $DEV_SESSION_ORG on this computer: nothing to end"
     return 0
   fi

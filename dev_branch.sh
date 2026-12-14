@@ -97,16 +97,23 @@ dev_branch_load() {
 
 # One session and one refresher serve every checkout of this app: a start with another mode is
 # refused while another checkout's backend runs (its data would change under it).
-dev_branch_same_as_running() {
-  local stored all own cid others=""
-  [ -e "$DEV_SESSION_MODE_FILE" ] || return 0
-  stored="$(cat "$DEV_SESSION_MODE_FILE" 2>/dev/null || true)"
-  [ "$stored" != "$(_dev_branch_line)" ] || return 0
+# The running backends of this app, organisation and computer in OTHER checkouts (one line).
+_dev_branch_others() {
+  local all own cid others=""
   all="$(_dev_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
   own="$(_dev_own_backends)" || { error "Developer session: could not list the backend containers (docker ps)"; return 1; }
   for cid in $all; do
     _dev_in "$cid" "$(printf '%s' "$own" | tr '\n' ' ')" || others="$others $cid"
   done
+  printf '%s\n' "${others# }"
+}
+
+dev_branch_same_as_running() {
+  local stored others
+  [ -e "$DEV_SESSION_MODE_FILE" ] || return 0
+  stored="$(cat "$DEV_SESSION_MODE_FILE" 2>/dev/null || true)"
+  [ "$stored" != "$(_dev_branch_line)" ] || return 0
+  others="$(_dev_branch_others)" || return 1
   [ -n "$others" ] || return 0
   error "DEV_MODE_DIFFERS: another checkout of $DEV_SESSION_APP runs on this computer with the data mode '$stored', and one session serves both. Run ./dev.sh stop there first, or start here with the same mode; refused, nothing started"
   return 1
@@ -180,30 +187,36 @@ dev_branch_files() {
   esac
 }
 
+# A value of an answer, for the terminal: letters, digits, spaces and plain punctuation only. A
+# control byte of an answer (an escape sequence) never reaches the terminal.
+_dev_shown() {
+  LC_ALL=C tr -cd 'A-Za-z0-9 _.,:;/()<>=+@#%!?*\047-'
+}
+
 # The lines of an apply answer for the developer: each table change, the role menu's state, and
 # the columns the cockpit could not compare.
 _dev_branch_report() {
   local body="$1" list piece table action columns reason menu help
   list="$(printf '%s' "$body" | sed -n -E 's/.*"'"$DEV_SESSION_F_CHANGES"'"[[:space:]]*:[[:space:]]*\[([^]]*)\].*/\1/p')"
   while IFS= read -r piece; do
-    table="$(printf '%s' "$piece" | _dev_json_str "$DEV_SESSION_F_TABLE")"
+    table="$(printf '%s' "$piece" | _dev_json_str "$DEV_SESSION_F_TABLE" | _dev_shown)"
     [ -n "$table" ] || continue
-    action="$(printf '%s' "$piece" | _dev_json_str "$DEV_SESSION_F_ACTION")"
-    columns="$(printf '%s' "$piece" | _dev_json_str "$DEV_SESSION_F_COLUMNS")"
-    reason="$(printf '%s' "$piece" | _dev_json_str "$DEV_SESSION_F_REASON")"
+    action="$(printf '%s' "$piece" | _dev_json_str "$DEV_SESSION_F_ACTION" | _dev_shown)"
+    columns="$(printf '%s' "$piece" | _dev_json_str "$DEV_SESSION_F_COLUMNS" | _dev_shown)"
+    reason="$(printf '%s' "$piece" | _dev_json_str "$DEV_SESSION_F_REASON" | _dev_shown)"
     info "  $table: $action${columns:+ ($columns)}${reason:+ $reason}"
   done < <(printf '%s\n' "$list" | tr '}' '\n')
-  menu="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_MENU")"
+  menu="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_MENU" | _dev_shown)"
   [ -z "$menu" ] || info "  role menu: $menu"
   list="$(printf '%s' "$body" | sed -n -E 's/.*"'"$DEV_SESSION_F_UNCHECKED"'"[[:space:]]*:[[:space:]]*\[([^]]*)\].*/\1/p')"
   [ -n "${list//[[:space:]]/}" ] || return 0
   warn "DEV_SCHEMA_UNCHECKED_TYPES: the cockpit does not compare these columns (list, struct and decimal types), so a change of their type is not applied:"
   while IFS= read -r piece; do
-    table="$(printf '%s' "$piece" | _dev_json_str "$DEV_SESSION_F_TABLE")"
+    table="$(printf '%s' "$piece" | _dev_json_str "$DEV_SESSION_F_TABLE" | _dev_shown)"
     [ -n "$table" ] || continue
-    warn "  $table: $(printf '%s' "$piece" | _dev_json_str "$DEV_SESSION_F_COLUMNS")"
+    warn "  $table: $(printf '%s' "$piece" | _dev_json_str "$DEV_SESSION_F_COLUMNS" | _dev_shown)"
   done < <(printf '%s\n' "$list" | tr '}' '\n')
-  help="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_HELP")"
+  help="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_HELP" | _dev_shown)"
   [ -z "$help" ] || warn "  $help"
 }
 
@@ -263,7 +276,7 @@ dev_branch_apply() {
       return 1
     fi
     _dev_branch_report "$DEV_HTTP_BODY"
-    [ "$complete" = "true" ] || continue
+    if [ "$complete" != "true" ]; then sleep "$DEV_SESSION_RETRY_S"; continue; fi
     DEV_SESSION_SERVER_HASH="$hash"
     if [ "$hash" != "$DEV_BRANCH_LOCAL_HASH" ]; then
       warn "DEV_SCHEMA_HASH_DIFFERS: the cockpit's schema hash is not the hash of the SDK in this app's image, so each start sends the schema again. The app's base image and the cockpit must be of the same release: tell the platform operator"
@@ -285,7 +298,7 @@ dev_branch_apply() {
 # The schema step of a start (and, with `force`, of ./dev.sh db-setup): nothing in shared mode;
 # in branch mode the tool, then an apply only when the hash differs.
 dev_branch_sync() {
-  local force="${1:-}"
+  local force="${1:-}" others
   if [ "$DEV_SESSION_MODE" != "$DEV_SESSION_MODE_BRANCH" ]; then
     [ -z "$force" ] && return 0
     error "DEV_DB_SETUP_BRANCH_ONLY: this session works on the shared dev data, and its tables change only with a deploy. For your own branch: ./dev.sh restart, without --shared"
@@ -297,6 +310,15 @@ dev_branch_sync() {
   if [ -z "$force" ] && [ "$DEV_BRANCH_LOCAL_HASH" = "$DEV_SESSION_SERVER_HASH" ]; then
     info "Developer session: the schema of your branch is up to date"
     return 0
+  fi
+  # Every checkout of this app works in the SAME branch, and an apply drops and recreates tables:
+  # a start never changes the schema under another checkout's running backend. db-setup can.
+  if [ -z "$force" ]; then
+    others="$(_dev_branch_others)" || return 1
+    if [ -n "$others" ]; then
+      error "DEV_SCHEMA_OTHER_CHECKOUT: src/schemas of this checkout differ from your branch, and another checkout of $DEV_SESSION_APP runs on the same branch (an apply can drop its tables). Run ./dev.sh stop there first; or, to change the branch under it on purpose: ./dev.sh db-setup here after this start. Refused, nothing changed"
+      return 1
+    fi
   fi
   dev_branch_apply
 }
@@ -322,8 +344,10 @@ dev_branch_seed() {
       || info "Developer session: your branch is new and has no seed rows yet: start one time without --as (./dev.sh restart is not enough: ./dev.sh stop, then ./dev.sh start --developer)"
     return 0
   fi
-  mkdir -p "$SCRIPT_DIR/.local"
   errors="$SCRIPT_DIR/.local/dev-session.seed.err"
+  # Owner-only before the step writes to it: the step's error lines are the app's and the SDK's.
+  ( umask 077 && mkdir -p "$SCRIPT_DIR/.local" && rm -f "$errors" && : > "$errors" ) \
+    || { error "Developer session: could not make $errors"; return 1; }
   out="$(_dev_branch_seed_tool "$errors")" || rc=$?
   if [ "$rc" != "0" ]; then
     if grep -F "No module named" "$errors" 2>/dev/null | grep -F "$DEV_SESSION_SEED_MODULE" >/dev/null; then
@@ -332,7 +356,7 @@ dev_branch_seed() {
       return 0
     fi
     error "DEV_BRANCH_SEED_FAILED: the app's seed did not finish in your branch (exit $rc); its last lines:"
-    tail -n 20 "$errors" >&2 2>/dev/null || true
+    tail -n 20 "$errors" 2>/dev/null | LC_ALL=C tr -cd '[:print:]\n' >&2 || true
     rm -f "$errors"
     error "  Correct the seed (src/seed.py), then ./dev.sh restart: the next start runs it again. The backend runs, on a branch with no seed rows"
     return 1
@@ -345,6 +369,15 @@ dev_branch_seed() {
     *) error "DEV_BRANCH_SEED_FAILED: the SDK's seed step ($DEV_SESSION_SEED_MODULE) did not say what it did; the branch may have no seed rows"
        return 1 ;;
   esac
+}
+
+# The seed step of a start: a new token to the backend first (only when the seed will run).
+dev_branch_seed_at_start() {
+  if [ "$DEV_SESSION_MODE" = "$DEV_SESSION_MODE_BRANCH" ] && [ -z "$DEV_SESSION_AS_ROLE" ]; then
+    if dev_session_token; then dev_session_deliver || true
+    else warn "Developer session: no new token before the seed step; it runs with the start's token"; fi
+  fi
+  dev_branch_seed
 }
 
 # ./dev.sh db-setup in the developer mode: send the schema now, then hand a new token to the

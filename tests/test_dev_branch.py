@@ -568,8 +568,88 @@ def test_the_seed_step_runs_in_this_checkouts_running_backend(tmp_path):
 def test_a_start_seeds_after_the_backend_is_healthy():
     text = (ROOT / "dev_session.sh").read_text()
     start = text[text.index("\ndev_session_start() {"):text.index("\ndev_session_stop() {")]
-    assert start.index("dev_session_wait_healthy || return 1") < start.index("dev_branch_seed || return 1") \
-        < start.index("dev_session_spawn")
+    # After the refresher runs: a failed seed leaves a backend that keeps its session.
+    assert start.index("dev_session_wait_healthy || return 1") < start.index("dev_session_spawn") \
+        < start.index("dev_branch_seed_at_start || return 1")
+
+
+# ── from the code review of this change ─────────────────────────────────────────────────────────
+
+def test_a_control_byte_of_an_answer_never_reaches_the_terminal(tmp_path, relay):
+    h = _hash()
+    esc = "\x1b[31m"
+    r = relay({APPLY: [[200, _applied(h, changes=[{"table": f"app_t0{esc}", "action": "create\x07", "reason": f"{esc}x"}],
+                                      menu=f"stored{esc}",
+                                      unchecked_types=[{"table": "app_t1", "columns": f"tags{esc}"}], help=f"read{esc} this")]]})
+    blob = _blob()
+    body = "\n".join([use_stub(r.port), _stored(tmp_path, blob), _tool(tmp_path, _files_line(h)),
+                      'DEV_SESSION_SERVER_HASH=""', f'DEV_SESSION_AREA="{AREA}"', "_dev_backends() { :; }",
+                      "_dev_own_backends() { :; }", 'dev_branch_sync; echo "RC=$?"'])
+    # The stub sends real control bytes (ensure_ascii would escape them, and an escaped value is dropped).
+    plan = r.dir / "plan.json"
+    assert "\\u001b" in plan.read_text()
+    out = harness(tmp_path, body)
+    assert "\x1b" not in out.stdout + out.stderr and "\x07" not in out.stdout + out.stderr
+
+
+def test_a_raw_control_byte_in_a_shown_value_is_cut(tmp_path):
+    out = harness(tmp_path, "printf 'app_t0\\033[31m (qty)\\007\\n' | _dev_shown")
+    assert out.stdout == "app_t031m (qty)"      # the ESC, the [ and the BEL are cut
+
+
+def test_the_seeds_error_file_is_owner_only_and_its_lines_are_printable(tmp_path):
+    tool = (f'_dev_branch_seed_tool() {{ ls -l "$1" | cut -c1-10 > "{tmp_path}/perms"; '
+            'printf \'dev_branch_seed: SEED_FAILED: X\\033[2J\\n\' > "$1"; return 1; }')
+    out = harness(tmp_path, "\n".join([f'dev_session_door "{DOOR}"', "umask 022", tool, 'dev_branch_seed || echo "RC=$?"']))
+    assert "RC=1" in out.stdout and "SEED_FAILED: X" in out.stderr and "\x1b" not in out.stderr
+    assert (tmp_path / "perms").read_text().strip() == "-rw-------"
+
+
+def test_a_start_does_not_change_the_schema_under_another_checkouts_backend(tmp_path, relay):
+    h = _hash()
+    r = relay({APPLY: [[200, _applied(h)]]})
+    others = ("_dev_backends() { echo mine1; echo other1; }", "_dev_own_backends() { echo mine1; }")
+    _, out = _sync(tmp_path, r, _files_line(h), _hash(), extra=others)
+    assert "RC=1" in out.stdout and "DEV_SCHEMA_OTHER_CHECKOUT" in out.stderr and r.requests() == []
+    # db-setup is the explicit way; and with the same hash another checkout is no problem.
+    _, forced = _sync(tmp_path, r, _files_line(h), _hash(), force="force", extra=others)
+    assert "RC=0" in forced.stdout and len(r.requests(APPLY)) == 1, forced.stderr
+    _, same = _sync(tmp_path, r, _files_line(h), h, extra=others)
+    assert "RC=0" in same.stdout and len(r.requests(APPLY)) == 1
+
+
+def test_an_apply_that_is_not_complete_waits_before_it_is_sent_again(tmp_path, relay):
+    h = _hash()
+    r = relay({APPLY: [[200, _applied("", complete=False)], [200, _applied(h)]]})
+    _, out = _sync(tmp_path, r, _files_line(h), "", extra=('sleep() { echo "SLEPT $1"; }',))
+    assert "RC=0" in out.stdout and out.stdout.count("SLEPT 0") == 1, out.stdout
+
+
+def test_the_seed_of_a_start_runs_with_a_new_token(tmp_path, relay):
+    new = _blob()
+    r = relay({TOKEN: [[200, _answer(new)]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), _stored(tmp_path, _blob()), "_dev_backends() { echo cid1; }",
+                                        '_platform_put() { echo "PUT $1 $2"; }',
+                                        '_dev_branch_seed_tool() { echo SEED_RUNS >&2; : > "$1"; echo \'{"seed":"current"}\'; }',
+                                        'dev_branch_seed_at_start; echo "RC=$?"']))
+    assert "RC=0" in out.stdout and len(r.requests(TOKEN)) == 1, out.stderr
+    assert out.stdout.index("PUT cid1 dev-session.json") < out.stdout.index("RC=0")
+    # Under --as and --shared nothing is asked: the seed does not run there.
+    for mode in ("shared ''", "branch item_editor"):
+        r2 = relay({TOKEN: [[200, _answer(_blob())]]})
+        out = harness(tmp_path, "\n".join([use_stub(r2.port), _stored(tmp_path, _blob()), f"dev_branch_choose {mode}",
+                                            'dev_branch_seed_at_start; echo "RC=$?"']))
+        assert "RC=0" in out.stdout and r2.requests() == []
+
+
+def test_the_refresher_ends_on_a_branch_refusal_that_no_later_try_changes():
+    text = (ROOT / "dev_session.sh").read_text()
+    loop = text[text.index("\ndev_session_loop() {"):text.index("\ndev_session_spawn() {")]
+    assert '_dev_in "$DEV_SESSION_REFUSAL" "$DEV_SESSION_CODES_NO_RETRY"' in loop
+    lib = (ROOT / "dev_session_lib.sh").read_text()
+    line = next(ln for ln in lib.splitlines() if ln.startswith("DEV_SESSION_CODES_NO_RETRY="))
+    # The codes that a wait can change are not in it.
+    assert "DROPPING" not in line and "UNAVAILABLE" not in line and "AREA_LIMIT" in line
 
 
 # ── roles, reset, and what dev.sh routes ────────────────────────────────────────────────────────

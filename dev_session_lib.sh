@@ -122,6 +122,8 @@ DEV_SESSION_CODE_MALFORMED="dev_request_malformed"
 DEV_SESSION_CODE_SCHEMA_INVALID="dev_schema_invalid"
 DEV_SESSION_CODE_BRANCH_UNKNOWN="dev_branch_unknown"     # reset: the developer has no branch yet
 DEV_SESSION_CODE_AREA_DROPPED="DEV_AREA_DROPPED"
+# Token refusals that no later try changes: the refresher says the line one time and ends.
+DEV_SESSION_CODES_NO_RETRY="$DEV_SESSION_CODE_AREA_LIMIT $DEV_SESSION_CODE_AREA_DEV_ONLY $DEV_SESSION_CODE_AS_ROLE_UNKNOWN $DEV_SESSION_CODE_AS_ROLE_LOCAL $DEV_SESSION_CODE_AREA_NOT_OPEN $DEV_SESSION_CODE_AREA_APP $DEV_SESSION_CODE_AREA_NOT_YOURS $DEV_SESSION_CODE_AREA_NOT_DEVELOPER $DEV_SESSION_CODE_MALFORMED"
 # schema/apply refusals that can pass: wait, then send the same apply again.
 DEV_SESSION_CODES_APPLY_AGAIN="dev_apply_in_progress dev_schema_apply_failed"
 # A pairing that ended: the wrong number too many times, or its time is over.
@@ -757,8 +759,7 @@ dev_session_obtain() {
     0) return 0 ;;
     2) error "$(_dev_refusal_line "$DEV_SESSION_REFUSAL")" ;;
     3) error "Developer session: the relay's first token answer could not be used. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again to sign in" ;;
-    *) [ -z "$DEV_SESSION_REFUSAL" ] || error "$(_dev_refusal_line "$DEV_SESSION_REFUSAL")"
-       error "Developer session: no usable token answer from $DEV_SESSION_DOOR after the sign-in; the session stays on this computer. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again" ;;
+    *) error "Developer session: no usable token answer from $DEV_SESSION_DOOR after the sign-in; the session stays on this computer. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again" ;;
   esac
   return 1
 }
