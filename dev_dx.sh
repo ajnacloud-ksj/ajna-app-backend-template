@@ -396,3 +396,25 @@ dx_doctor() {
   if [ "$DX_DOCTOR_FAILS" -gt 0 ]; then echo "Result: $DX_DOCTOR_FAILS FAIL line(s) above: fix them, then ./dev.sh doctor again"; return 1; fi
   echo "Result: ok"
 }
+
+# ── a stopped developer session (dev_session.sh writes and clears the marker) ─────────────────
+# This checkout's developer session was stopped with `./dev.sh stop` and no start came since.
+dev_session_stopped() {
+  [ -f "$DEV_SESSION_STOPPED_FILE" ] && ! dev_session_active
+}
+
+# A start (the developer mode or the kit) ends the "stopped" state of the checkout.
+dev_session_forget_stopped() {
+  rm -f "$DEV_SESSION_STOPPED_FILE"
+}
+
+# db-setup and reset-db after a stop: REFUSED by name, one line, nothing run. They work on the
+# developer's branch only while the session runs (the new token goes to the running backend and
+# the seed runs in it), and they must never take the kit path in a developer checkout
+# (reset-db there deletes the local data service's volumes). $1: the command.
+dev_session_stopped_refusal() {
+  local door
+  door="$(cat "$DEV_SESSION_STOPPED_FILE" 2>/dev/null || true)"
+  error "DEV_SESSION_STOPPED: $1 did nothing: this checkout's developer session is stopped (your sign-in is kept). For your branch: ./dev.sh start --developer${door:+=$door}, then ./dev.sh $1. For the local kit instead: ./dev.sh start, then ./dev.sh $1"
+  return 1
+}
