@@ -1750,7 +1750,7 @@ kit_first_deploy() {
 cmd_reset_db() {
   # Developer mode: no local database to wipe; the cockpit empties the developer's own branch,
   # then the schema and the seed go in again (dev_branch.sh).
-  if dev_session_active; then dev_branch_reset; return; fi
+  if dev_session_active; then dev_branch_reset "$@"; return; fi
   local data_only=0
   case "${1:-}" in
     "") ;;
@@ -1854,6 +1854,7 @@ case "$CMD" in
     echo "  deploy             Local deploy of the COMMITTED HEAD via the local runner and cockpit"
     echo "  reset-db           Wipe local IbexDB data (volumes) + rebuild fresh — local only"
     echo "                     Developer mode: empty YOUR OWN branch, then its schema and seed again"
+    echo "                     (it asks first; --yes answers for a script)"
     echo "  reset-db --data-only  Wipe, then start ONLY the data service (the cockpit seeds next)"
     echo ""
     echo "IbexDB backend selection (start/restart/update):"

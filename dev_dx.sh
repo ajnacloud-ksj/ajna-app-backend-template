@@ -389,6 +389,8 @@ dx_doctor() {
   fi
   _dx_doctor_tools "$mode"
   _dx_doctor_sdk "$mode"
+  # The SDK's developer branch tools in the backend image (dev_branch.sh).
+  if [ "$mode" = developer ]; then dev_branch_doctor; fi
   _dx_doctor_env "$mode"
   if [ "$DX_DOCTOR_FAILS" -gt 0 ]; then echo "Result: $DX_DOCTOR_FAILS FAIL line(s) above: fix them, then ./dev.sh doctor again"; return 1; fi
   echo "Result: ok"

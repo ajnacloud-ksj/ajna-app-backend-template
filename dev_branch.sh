@@ -383,8 +383,14 @@ _dev_branch_call() {
 # ./dev.sh reset-db in the developer mode: empty the developer's OWN branch at the cockpit (its
 # tables, counters, files and seed marker), then the start's own steps again: a token, the
 # schema, the new session to the running backend, the seed. Never the shared dev data.
+# It asks first; --yes is the answer of a script. The default is No.
 dev_branch_reset() {
-  local tries=0 rc code complete area
+  local tries=0 rc code complete area yes=0 typed=""
+  case "${1:-}" in
+    "") ;;
+    --yes) yes=1 ;;
+    *) error "reset-db in the developer mode takes only --yes (got '$1'); nothing changed"; return 1 ;;
+  esac
   _dev_no_trace || return 1
   _dev_resume || return 1
   dev_session_key || return 1
@@ -393,7 +399,24 @@ dev_branch_reset() {
     error "DEV_RESET_BRANCH_ONLY: reset-db resets your own branch only, and this session works on the shared dev data (the organisation's owner resets that); refused, nothing changed"
     return 1
   fi
-  info "Developer session: your branch of $DEV_SESSION_APP is emptied now (its tables, files and seed rows)"
+  # The branch's name comes from the cockpit only: one token call gives it, for the question.
+  rc=0
+  dev_session_token || rc=$?
+  if [ "$rc" != "0" ]; then
+    [ -z "$DEV_SESSION_REFUSAL" ] || [ "$rc" != "2" ] || error "$(_dev_refusal_line "$DEV_SESSION_REFUSAL")"
+    error "Developer session: no token answer from $DEV_SESSION_DOOR, so nothing was changed"
+    return 1
+  fi
+  dev_session_deliver || warn "Developer session: the new token could not be handed over (the refresher retries)"
+  if [ "$yes" != "1" ]; then
+    printf 'Delete all data in your branch %s of %s? [y/N] ' "$DEV_SESSION_AREA" "$DEV_SESSION_APP"
+    IFS= read -r typed || typed=""
+    case "$typed" in
+      y | Y | yes) ;;
+      *) error "DEV_RESET_NOT_CONFIRMED: nothing was changed (the answer was not y). A script answers with: ./dev.sh reset-db --yes"; return 1 ;;
+    esac
+  fi
+  info "Developer session: your branch $DEV_SESSION_AREA is emptied now (its tables, files and seed rows)"
   while :; do
     if [ "$tries" -ge "$DEV_BRANCH_APPLY_TRIES" ]; then
       error "DEV_RESET_NOT_COMPLETE: the cockpit did not finish the reset of your branch in $DEV_BRANCH_APPLY_TRIES tries. Run ./dev.sh reset-db again; if it stays, tell the platform operator"
@@ -441,6 +464,25 @@ dev_branch_reset() {
   dev_session_deliver || warn "Developer session: the new session could not be handed over (the refresher retries)"
   dev_branch_seed || return 1
   info "Developer session: the reset is done. If the app keeps data in memory: ./dev.sh restart backend"
+}
+
+# ./dev.sh doctor --developer: the SDK in this checkout's backend image has the two branch tools.
+# A real import in the image, with no network. An image that is not built yet is a WARN (the
+# first start builds it, and the start itself names an SDK that is too old).
+dev_branch_doctor() {
+  local app image
+  app="$(kit_app 2>/dev/null)" && [ -n "$app" ] \
+    || { _dx_check WARN branch "the app's id is not set, so the backend image is not checked"; return 0; }
+  image="$app$DEV_SESSION_PROJECT_INFIX$(printf '%s' "$SCRIPT_DIR" | _sha256 | cut -c1-8)-backend"
+  if ! docker image inspect "$image" >/dev/null 2>&1; then
+    _dx_check WARN branch "the backend image is not built yet: the first ./dev.sh start --developer builds it and checks its SDK"
+    return 0
+  fi
+  if docker run --rm --network none --entrypoint python "$image" -c "import $DEV_SESSION_FILES_MODULE, $DEV_SESSION_SEED_MODULE" >/dev/null 2>&1; then
+    _dx_check ok branch "the SDK in the backend image has the developer branch tools"
+  else
+    _dx_check FAIL branch "the SDK in the backend image has no developer branch tools ($DEV_SESSION_FILES_MODULE, $DEV_SESSION_SEED_MODULE): update BASE_IMAGE in docker-compose.local.yml, then ./dev.sh build backend (the shared dev data works without them: --shared)"
+  fi
 }
 
 # ./dev.sh roles: the starter roles of the app's own capabilities file (the committed, generated

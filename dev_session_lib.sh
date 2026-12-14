@@ -402,7 +402,7 @@ _dev_refusal_line() {
       echo "Developer session ($code): the cockpit refused the schema files in src/schemas: only app_ tables, at most 64 tables and 200 fields a table, and each field inside the schema rules. Correct the files. ./dev.sh db-setup after that." ;;
     *)
       if _dev_in "$code" "$DEV_SESSION_CODES_AREA_DROPPING"; then
-        echo "Developer session ($code): your branch of $DEV_SESSION_APP is being removed now. Wait a minute. $again: a new, empty branch opens."
+        echo "Developer session ($code): your branch of $DEV_SESSION_APP is being removed, or its reset did not finish. Wait a minute, then run ./dev.sh reset-db again (with no running session: $again)."
       elif _dev_in "$code" "$DEV_SESSION_CODES_APPLY_AGAIN"; then
         echo "Developer session ($code): the cockpit could not finish the schema change now. Wait a minute, then ./dev.sh db-setup."
       elif _dev_in "$code" "$DEV_SESSION_CODES_PAIRING_ENDED"; then

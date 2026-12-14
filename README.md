@@ -251,7 +251,7 @@ platform checkout. `dev_session.sh`, `dev_session_lib.sh` and `dev_branch.sh` ha
   A table with no schema file is dropped. A removed column or a changed type recreates that
   table, and its rows in the branch are lost. `./dev.sh db-setup` sends the schema at once.
 - **Reset.** `./dev.sh reset-db` empties your own branch. Then the schema and the seed go in
-  again. It never touches the shared dev data.
+  again. It asks first; `--yes` answers for a script. It never touches the shared dev data.
 - **Shared dev data.** `./dev.sh start --developer --shared` works on the shared dev data with
   the developer role. No schema is sent, and no seed runs.
 - **See the app as a role.** `./dev.sh roles` lists the roles of the app. `./dev.sh start

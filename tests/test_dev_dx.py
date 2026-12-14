@@ -74,6 +74,7 @@ def _run(tmp_path: Path, body: str, *, env: dict | None = None, path_extra: str 
         'error() { echo "ERROR $*" >&2; }', 'info() { echo "INFO $*"; }', 'warn() { echo "WARN $*" >&2; }',
         # What dev.sh / dev_session.sh give dev_dx.sh: overridden per test when it matters.
         "dev_session_active() { [ -n \"${FAKE_DEV_ACTIVE:-}\" ]; }",
+        "dev_branch_doctor() { :; }",   # dev_branch.sh's check of the backend image (its own tests)
         "_dev_port_busy() { case \" ${FAKE_BUSY_PORTS:-} \" in *\" $1 \"*) return 0 ;; esac; return 1; }",
         'DEV_SESSION_ENV_REFUSED="COCKPIT_APP_CREDENTIAL AJNA_ORIGIN_VERIFY_SECRET AUTH_MODE"',
         "DEV_SESSION_DEFAULT_PORT_BACKEND=8000", "DEV_SESSION_DEFAULT_PORT_UI=5173",

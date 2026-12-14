@@ -196,7 +196,7 @@ def test_a_pairing_answer_that_names_a_mode_is_refused(tmp_path, relay):
     ("DEV_AREA_DEV_ONLY", 403, "dev environment"),
     ("AS_ROLE_NOT_DEFINED", 403, "./dev.sh roles"),
     ("AS_ROLE_LOCAL_ONLY", 403, "your own branch"),
-    ("DEV_AREA_DROPPING", 409, "being removed"),
+    ("DEV_AREA_DROPPING", 409, "run ./dev.sh reset-db again"),
     ("DEV_AREA_DROP_IN_PROGRESS", 409, "being removed"),
     ("DEV_AREA_NOT_OPEN", 409, "not open"),
     ("DEV_AREA_APP_NOT_ACTIVE", 409, "not active"),
@@ -611,58 +611,90 @@ def test_roles_with_no_file_or_no_role_says_so(tmp_path, content, code):
 RESET = f"{RELAY}/reset"
 
 
-def _reset(tmp_path, r, *, pre=(), line=None, new_hash=None):
+def _reset(tmp_path, r, *, pre=(), line=None, new_hash=None, args="--yes", stdin=""):
     """./dev.sh reset-db in a running developer session: the stub relay, a backend that takes the
     session, the files tool and the seed tool as shell functions."""
     blob = _blob()
     (tmp_path / "seed.out").write_text('{"seed":"ran","version":1}\n')
+    (tmp_path / "stdin").write_text(stdin)
     body = "\n".join([use_stub(r.port), _stored(tmp_path, blob), _tool(tmp_path, line or _files_line(new_hash or _hash())),
                       "DEV_SESSION_RETRY_S=0", "_dev_backends() { echo cid1; }",
                       f'_platform_put() {{ echo "PUT $1 $2" >> "{tmp_path}/puts"; }}',
                       f'_dev_branch_seed_tool() {{ echo CALLED >> "{tmp_path}/seed.calls"; : > "$1"; cat "{tmp_path}/seed.out"; }}',
-                      *pre, 'rc=0; dev_branch_reset || rc=$?; echo "RC=$rc"',
+                      *pre, f'rc=0; dev_branch_reset {args} < "{tmp_path}/stdin" || rc=$?; echo "RC=$rc"',
                       'echo "BLOB=$(cat "$DEV_SESSION_BLOB_FILE" 2>/dev/null || true)"'])
     return blob, harness(tmp_path, body)
 
 
+def _done(complete=True):
+    return [200, {"area": AREA, "complete": complete}]
+
+
 def test_reset_empties_the_branch_then_runs_the_start_steps_again(tmp_path, relay):
-    h, new = _hash(), _blob()
-    r = relay({RESET: [[200, {"area": AREA, "complete": False}], [200, {"area": AREA, "complete": True}]],
-               TOKEN: [[200, _answer(new, schema_hash="")]],
+    h, first, new = _hash(), _blob(), _blob()
+    r = relay({RESET: [_done(False), _done()],
+               TOKEN: [[200, _answer(first, schema_hash=_hash())], [200, _answer(new, schema_hash="")]],
                APPLY: [[200, _applied(h, changes=[{"table": "app_t0", "action": "create"}])]]})
     blob, out = _reset(tmp_path, r, new_hash=h)
     assert "RC=0" in out.stdout, out.stderr
-    paths = [q["path"] for q in r.requests()]
-    assert paths == [RESET, RESET, TOKEN, APPLY]
-    # The reset is signed, has the blob only, and does not rotate it; the token call after it does.
-    assert _bodies(r, RESET) == [{"blob": blob}, {"blob": blob}]
+    # A token first (the branch's name comes from the cockpit only), the reset until it is
+    # complete, then the start's own steps: token, schema.
+    assert [q["path"] for q in r.requests()] == [TOKEN, RESET, RESET, TOKEN, APPLY]
+    # The reset is signed, has the blob only, and does not rotate it; each token call does.
+    assert _bodies(r, RESET) == [{"blob": first}, {"blob": first}]
     assert "x-ajna-dev-sig" in r.requests(RESET)[0]["headers"]
-    assert _bodies(r, TOKEN) == [{"blob": blob, "mode": "branch"}]
+    assert _bodies(r, TOKEN) == [{"blob": blob, "mode": "branch"}, {"blob": first, "mode": "branch"}]
     assert f"BLOB={new}" in out.stdout
     assert "app_t0: create" in out.stdout and "is empty" in out.stdout and "seed rows now" in out.stdout
-    # The running backend gets the new session, and the seed runs one time.
-    assert (tmp_path / "puts").read_text().count("PUT cid1 dev-session.json") == 1
+    # The running backend gets each new token (the one before the question, the one after the
+    # reset), and the seed runs one time.
+    assert (tmp_path / "puts").read_text().count("PUT cid1 dev-session.json") == 2
     assert (tmp_path / "seed.calls").read_text().count("CALLED") == 1
 
 
+@pytest.mark.parametrize("typed", ["y\n", "Y\n", "yes\n"])
+def test_reset_asks_first_and_goes_on_with_a_yes(tmp_path, relay, typed):
+    h = _hash()
+    r = relay({RESET: [_done()], TOKEN: [[200, _answer(_blob())]], APPLY: [[200, _applied(h)]]})
+    _, out = _reset(tmp_path, r, new_hash=h, args="", stdin=typed)
+    assert "RC=0" in out.stdout, out.stderr
+    assert f"Delete all data in your branch {AREA} of acme? [y/N]" in out.stdout + out.stderr
+    assert len(r.requests(RESET)) == 1
+
+
+@pytest.mark.parametrize("typed", ["", "\n", "n\n", "no\n", "yy\n", " y\n", "maybe\n"])
+def test_reset_changes_nothing_without_a_yes(tmp_path, relay, typed):
+    """The default is No: an empty line, the end of the input (a script) and every other word."""
+    r = relay({RESET: [_done()], TOKEN: [[200, _answer(_blob())]]})
+    _, out = _reset(tmp_path, r, args="", stdin=typed)
+    assert "RC=1" in out.stdout and "DEV_RESET_NOT_CONFIRMED" in out.stderr and "--yes" in out.stderr
+    assert r.requests(RESET) == [] and not (tmp_path / "seed.calls").exists()
+
+
+def test_reset_takes_only_the_yes_flag(tmp_path, relay):
+    r = relay({RESET: [_done()], TOKEN: [[200, _answer(_blob())]]})
+    _, out = _reset(tmp_path, r, args="--force")
+    assert "RC=1" in out.stdout and "only --yes" in out.stderr and r.requests() == []
+
+
 def test_reset_is_for_your_own_branch_only(tmp_path, relay):
-    r = relay({RESET: [[200, {"area": AREA, "complete": True}]]})
+    r = relay({RESET: [_done()]})
     _, out = _reset(tmp_path, r, pre=("dev_branch_choose shared ''", "dev_branch_store"))
     assert "RC=1" in out.stdout and "DEV_RESET_BRANCH_ONLY" in out.stderr and "your own branch only" in out.stderr
     assert r.requests() == []
 
 
 def test_reset_with_no_branch_yet_says_so_and_ends_well(tmp_path, relay):
-    r = relay({RESET: [[404, {"code": "dev_branch_unknown", "error": "x"}]]})
+    r = relay({RESET: [[404, {"code": "dev_branch_unknown", "error": "x"}]], TOKEN: [[200, _answer(_blob())]]})
     _, out = _reset(tmp_path, r)
     assert "RC=0" in out.stdout and "no branch yet" in out.stdout
-    assert [q["path"] for q in r.requests()] == [RESET]
+    assert [q["path"] for q in r.requests()] == [TOKEN, RESET]
 
 
 @pytest.mark.parametrize("code,status", [("dev_apply_in_progress", 409), ("dev_rate_limited", 429)])
 def test_a_reset_refusal_that_can_pass_is_tried_again(tmp_path, relay, code, status):
     h = _hash()
-    r = relay({RESET: [[status, {"code": code, "error": "x", "retry_after": 1}], [200, {"area": AREA, "complete": True}]],
+    r = relay({RESET: [[status, {"code": code, "error": "x", "retry_after": 1}], _done()],
                TOKEN: [[200, _answer(_blob())]], APPLY: [[200, _applied(h)]]})
     _, out = _reset(tmp_path, r, new_hash=h)
     assert "RC=0" in out.stdout and len(r.requests(RESET)) == 2, out.stderr
@@ -673,35 +705,71 @@ def test_a_reset_refusal_that_can_pass_is_tried_again(tmp_path, relay, code, sta
                                                ("dev_branch_unavailable", 503, "Tell the platform operator"),
                                                ("dev_request_malformed", 400, "newer than the deployed dev app"),
                                                ("session_expired", 401, "sign in")])
-def test_a_final_reset_refusal_stops_with_its_line_and_changes_nothing_here(tmp_path, relay, code, status, words):
-    r = relay({RESET: [[status, {"code": code, "error": "x"}]]})
-    blob, out = _reset(tmp_path, r)
+def test_a_final_reset_refusal_stops_with_its_line(tmp_path, relay, code, status, words):
+    r = relay({RESET: [[status, {"code": code, "error": "x"}]], TOKEN: [[200, _answer(_blob())]]})
+    _, out = _reset(tmp_path, r)
     assert "RC=1" in out.stdout and f"({code})" in out.stderr and words in out.stderr, out.stderr
-    assert [q["path"] for q in r.requests()] == [RESET] and f"BLOB={blob}" in out.stdout
-    assert not (tmp_path / "seed.calls").exists()
+    assert [q["path"] for q in r.requests()] == [TOKEN, RESET]
+    assert not (tmp_path / "seed.calls").exists() and not (tmp_path / "tool.calls").exists()
 
 
 def test_a_reset_that_never_completes_stops_with_a_named_error(tmp_path, relay):
-    r = relay({RESET: [[200, {"area": AREA, "complete": False}]]})
+    r = relay({RESET: [_done(False)], TOKEN: [[200, _answer(_blob())]]})
     _, out = _reset(tmp_path, r, pre=("DEV_BRANCH_APPLY_TRIES=3",))
     assert "RC=1" in out.stdout and "DEV_RESET_NOT_COMPLETE" in out.stderr and len(r.requests(RESET)) == 3
-    assert r.requests(TOKEN) == []
+    assert len(r.requests(TOKEN)) == 1
 
 
 @pytest.mark.parametrize("answer", [{"area": "acme__dev_ffffffff", "complete": True}, {"area": AREA}, {"complete": True}])
 def test_a_reset_answer_that_is_not_for_this_branch_is_refused(tmp_path, relay, answer):
     r = relay({RESET: [[200, answer]], TOKEN: [[200, _answer(_blob())]]})
-    _, out = _reset(tmp_path, r, pre=(f'DEV_SESSION_AREA="{AREA}"',))
+    _, out = _reset(tmp_path, r)
     assert "RC=1" in out.stdout and "DEV_ANSWER_MALFORMED" in out.stderr
+    assert len(r.requests(TOKEN)) == 1 and not (tmp_path / "tool.calls").exists()
 
 
 def test_a_reset_under_view_as_does_not_seed_and_says_how_to(tmp_path, relay):
     h = _hash()
-    r = relay({RESET: [[200, {"area": AREA, "complete": True}]],
+    r = relay({RESET: [_done()],
                TOKEN: [[200, _answer(_blob(), as_role="item_editor")]], APPLY: [[200, _applied(h)]]})
     _, out = _reset(tmp_path, r, new_hash=h, pre=("dev_branch_choose branch item_editor", "dev_branch_store"))
     assert "RC=0" in out.stdout, out.stderr
     assert not (tmp_path / "seed.calls").exists() and "start one time without --as" in out.stdout
+
+
+# ── doctor --developer: the SDK in the backend image has the branch tools ───────────────────────
+
+def _doctor(tmp_path, docker: str):
+    return harness(tmp_path, "\n".join([
+        'DX_DOCTOR_FAILS=0', docker, 'dev_branch_doctor; echo "FAILS=$DX_DOCTOR_FAILS"']))
+
+
+def test_doctor_imports_both_sdk_modules_in_this_checkouts_backend_image(tmp_path):
+    out = _doctor(tmp_path, f'docker() {{ echo "DOCKER $*" >> "{tmp_path}/docker.calls"; }}')
+    assert "FAILS=0" in out.stdout and " ok " in out.stdout and "branch" in out.stdout, out.stderr
+    inspect, run = (tmp_path / "docker.calls").read_text().splitlines()
+    image = inspect.split()[-1]
+    assert inspect.startswith("DOCKER image inspect ") and image.startswith("acme-dev-") and image.endswith("-backend")
+    assert run == (f"DOCKER run --rm --network none --entrypoint python {image} -c "
+                   "import ajna_cloud.dev_branch_files, ajna_cloud.dev_branch_seed")
+
+
+def test_doctor_fails_by_name_when_the_image_has_an_older_sdk(tmp_path):
+    out = _doctor(tmp_path, 'docker() { [ "$1" = image ] && return 0; echo "No module named ajna_cloud.dev_branch_files" >&2; return 1; }')
+    assert "FAILS=1" in out.stdout and "FAIL" in out.stdout and "BASE_IMAGE" in out.stdout
+    assert "./dev.sh build backend" in out.stdout and "--shared" in out.stdout
+
+
+def test_doctor_only_warns_when_the_image_is_not_built_yet(tmp_path):
+    out = _doctor(tmp_path, f'docker() {{ echo "DOCKER $*" >> "{tmp_path}/docker.calls"; return 1; }}')
+    assert "FAILS=0" in out.stdout and "WARN" in out.stdout and "not built yet" in out.stdout
+    assert (tmp_path / "docker.calls").read_text().count("DOCKER") == 1       # no run of a missing image
+
+
+def test_dx_doctor_runs_the_branch_check_in_developer_mode_only():
+    text = (ROOT / "dev_dx.sh").read_text()
+    doctor = text[text.index("\ndx_doctor() {"):]
+    assert 'if [ "$mode" = developer ]; then dev_branch_doctor; fi' in doctor
 
 
 def _dev_sh_function(name: str) -> str:
