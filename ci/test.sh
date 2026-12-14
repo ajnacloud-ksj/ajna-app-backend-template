@@ -12,6 +12,8 @@
 #
 # Input: CA_INDEX_URL  the CodeArtifact pypi index with a read token (the workflow's first step,
 #                      or locally: see the workflow's "CodeArtifact index" step).
+#        SCHEMA_BASE_REF  the base of this change for the schema gate: a git ref (CI:
+#                      origin/<base branch>; locally for example origin/develop), or "none".
 set -euo pipefail
 cd "$(dirname "$0")/.."
 : "${CA_INDEX_URL:?CA_INDEX_URL (CodeArtifact pypi index) is required}"
@@ -87,6 +89,18 @@ ajna_cloud_guard
 # The capability menu (ajna-cloud-sdk docs/ROLES_MIGRATION.md §4): fails on a check with no label, a
 # label with no check, a name that is not a literal, or a stale capabilities.generated.json.
 python -m ajna_cloud.capability_gen src --table-prefix app_ --schemas src/schemas --out capabilities.generated.json --check
+
+# The schema gate (ci/schema_compat.py): a removed or renamed field, a removed table or a changed
+# type of an app table needs a declared expand/contract plan (src/schemas/migrations/). It
+# compares src/schemas with the base of this change. SCHEMA_BASE_REF has no default: a git ref
+# of the base (the workflow gives origin/<the pull request's base branch>), or the word "none"
+# for a run that has no base (a manual run). "none" is printed; it is never a silent pass.
+: "${SCHEMA_BASE_REF:?SCHEMA_BASE_REF (the base ref of this change, or the word none) is required}"
+if [ "$SCHEMA_BASE_REF" = "none" ]; then
+  echo "schema gate: NOT RUN (no base ref: this run is not a pull request)"
+else
+  python ci/schema_compat.py --base-ref "$SCHEMA_BASE_REF"
+fi
 
 REPORT="$WORK/pytest-report.xml"
 status=0
