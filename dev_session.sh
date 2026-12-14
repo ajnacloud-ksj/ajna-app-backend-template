@@ -41,6 +41,9 @@
 # The relay side (the contract, the key, the signed request, the answer checks, the pairing).
 # shellcheck source=dev_session_lib.sh
 . "${BASH_SOURCE[0]%/*}/dev_session_lib.sh"
+# The developer's data branch (the mode, the schema, the roles).
+# shellcheck source=dev_branch.sh
+. "${BASH_SOURCE[0]%/*}/dev_branch.sh"
 
 # ── The checks before anything starts ──────────────────────────────────────────────────────────
 # A shell trace would print the session: no command of this mode runs under one.
@@ -108,6 +111,7 @@ dev_session_door() {
   # The scope a token answer must name: the data service's rule for an app's namespace.
   DEV_SESSION_SCOPE="app:$DEV_SESSION_ORG:${app//[^a-zA-Z0-9_]/_}"
   DEV_SESSION_BLOB_FILE="$DEV_SESSION_DIR/$app.$DEV_SESSION_ORG.blob"
+  DEV_SESSION_MODE_FILE="$DEV_SESSION_DIR/$app.$DEV_SESSION_ORG.mode"
   DEV_SESSION_LOOP_LOCK="$DEV_SESSION_DIR/$app.$DEV_SESSION_ORG.loop.lock"
   DEV_SESSION_CALL_LOCK="$DEV_SESSION_DIR/$app.$DEV_SESSION_ORG.call.lock"
 }
@@ -545,6 +549,11 @@ dev_session_loop() {
       return 0
     fi
     rc=0
+    # The mode is read at each round: a later start of this app can have chosen another one.
+    if ! dev_branch_load; then
+      _dev_tell "Developer session: the stored data mode of this session is gone, so no new token is asked. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again."
+      return 0
+    fi
     dev_session_token || rc=$?
     case "$rc" in
       0) failed_s=0; wait="$DEV_SESSION_REFRESH_S"
@@ -599,7 +608,13 @@ dev_session_spawn() {
 
 # ── start, stop, status ────────────────────────────────────────────────────────────────────────
 dev_session_start() {
-  local door="$1" svc="${2:-}"
+  # $3: empty for the developer's own branch (the default), or --shared; $4: the --as role.
+  local door="$1" svc="${2:-}" mode="$DEV_SESSION_MODE_BRANCH" as_role="${4:-}"
+  case "${3:-}" in
+    "") ;;
+    --shared) mode="$DEV_SESSION_MODE_SHARED" ;;
+    *) error "DEV_MODE_REFUSED: the developer mode takes --shared or no data flag (got '${3:-}')"; return 1 ;;
+  esac
   case "$svc" in
     "" | backend | ui) ;;
     *) error "The developer mode starts backend and ui only (got '$svc')"; return 1 ;;
@@ -608,6 +623,7 @@ dev_session_start() {
   dev_session_bind_check || return 1
   if [ -z "$door" ]; then door="$(_dev_default_door)" || return 1; fi
   dev_session_door "$door" || return 1
+  dev_branch_choose "$mode" "$as_role" || return 1
   dev_session_ports || return 1
   dev_session_env_check || return 1
   dev_session_env_file || return 1
@@ -625,20 +641,28 @@ dev_session_start() {
     return
   fi
   dev_session_key || return 1
+  dev_branch_same_as_running || return 1
   _dev_pick_ports || return 1
   dev_session_obtain || return 1
+  # The refresher and each later command read the mode beside the session.
+  dev_branch_store || return 1
   # The session end (a unix time, no secret) for ./dev.sh status (dev_dx.sh).
   mkdir -p "$SCRIPT_DIR/.local"
   printf '%s\n' "$DEV_SESSION_EXP" > "$DX_SESSION_EXP_FILE"
   _dev_local_new || return 1
   dev_session_write_overlay || return 1
   printf '%s\n' "$DEV_SESSION_DOOR" > "$DEV_SESSION_ACTIVE_FILE"
+  # Branch mode: the cockpit applies the app's schema when its hash changed (dev_branch.sh). A
+  # failure stops the start: the backend would run on tables that are not the code's.
+  dev_branch_sync || return 1
   # The backend starts ALONE first: its start waits for the session file, and the UI waits for
   # a healthy backend (the same order as dev_platform.sh platform_up).
   dev_session_dc up -d --build --force-recreate --no-deps backend \
     || { error "Developer session: the backend did not start"; return 1; }
   dev_session_deliver_first || return 1
   dev_session_wait_healthy || return 1
+  # A new branch gets the app's seed rows (dev_branch.sh), from the backend that now has the session.
+  dev_branch_seed || return 1
   if [ -z "$svc" ]; then
     # The ui ALONE (--no-deps): a plain `up --build` may recreate the backend (an emulated
     # arm64 build on an amd64 machine is not byte-identical), and a new container has an empty
@@ -649,6 +673,7 @@ dev_session_start() {
   dev_session_spawn
   echo ""
   info "Developer mode: $DEV_SESSION_APP in the developer organisation $DEV_SESSION_ORG (data: cloud dev, through $DEV_SESSION_DOOR)"
+  info "$(dev_branch_summary)"
   # The one box to read (dev_dx.sh): also on the terminal when stdout is a pipe. The UI name is
   # new at each start; ./dev.sh stop keeps the session, ./dev.sh signout ends it.
   dx_summary_box "$(dx_mode_label developer)" "http://$(_dev_local_host):$PORT_UI" \
@@ -719,6 +744,8 @@ dev_session_signout() {
   _dev_stop_refresher || { error "Developer session: the refresher is NOT stopped, so the session is NOT ended (run ./dev.sh signout again)"; return 1; }
   # The token in a running container ends in 5 minutes or less.
   _dev_end_stored || return 1
+  # The data mode belongs to the session that is over (the branch itself stays at the cockpit).
+  rm -f "$DEV_SESSION_MODE_FILE"
   info "Developer session: signed out. The session is ended and removed from this computer; the next start signs in"
 }
 
@@ -735,6 +762,10 @@ dev_session_status() {
   echo "  Backend  →  http://localhost:$PORT_BACKEND"
   echo "  UI       →  http://$(_dev_local_host || echo "<not started>"):$PORT_UI"
   echo "  Ends     →  $(dx_session_end_text "$(cat "$DX_SESSION_EXP_FILE" 2>/dev/null || true)")"
+  if dev_branch_load 2>/dev/null; then
+    if [ "$DEV_SESSION_MODE" = "$DEV_SESSION_MODE_SHARED" ]; then echo "  Data     →  the shared dev data (--shared)"
+    else echo "  Data     →  your own branch${DEV_SESSION_AS_ROLE:+, seen as the role $DEV_SESSION_AS_ROLE}"; fi
+  fi
   pid="$(_dev_loop_pid || true)"
   if [ -n "$pid" ]; then
     echo "  Session  →  the refresher runs (process $pid)"

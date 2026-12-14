@@ -15,6 +15,46 @@ DEV_SESSION_PATH_PAIR_CONSENT="$DEV_SESSION_RELAY_PREFIX/pair/consent"
 DEV_SESSION_PATH_PAIR_STATUS="$DEV_SESSION_RELAY_PREFIX/pair/status"
 DEV_SESSION_PATH_TOKEN="$DEV_SESSION_RELAY_PREFIX/token"
 DEV_SESSION_PATH_REVOKE="$DEV_SESSION_RELAY_PREFIX/revoke"
+# The developer's data branch (ajna-cloud-sdk S1, cockpit C1; the commands are in dev_branch.sh).
+# The token route takes {blob, mode} or {blob, mode, as_role}; the relay has no default mode.
+DEV_SESSION_PATH_SCHEMA_APPLY="$DEV_SESSION_RELAY_PREFIX/schema/apply"
+DEV_SESSION_F_MODE="mode"
+DEV_SESSION_MODE_BRANCH="branch"           # the developer's own branch: the default of dev.sh
+DEV_SESSION_MODE_SHARED="shared"           # the shared dev data (--shared)
+DEV_SESSION_F_AS_ROLE="as_role"            # view as a role: branch mode only
+DEV_SESSION_AS_ROLE_RE='^[a-z0-9][a-z0-9_-]{0,63}$'
+DEV_SESSION_F_AREA="area"                  # the branch: <the app's namespace>__dev_<8 hex>
+DEV_SESSION_AREA_INFIX="__dev_"
+DEV_SESSION_F_SCHEMA_HASH="schema_hash"    # 64 hex, or "" when nothing was applied
+# schema/apply: body {blob, schemas, capabilities?}, up to DEV_SESSION_SCHEMA_BODY_MAX bytes. The
+# blob is NOT rotated. Answer: {area, complete, changes, menu, schema_hash, swap_again,
+# unchecked_types, help?}. Not complete: send the same apply again. swap_again: a new token.
+DEV_SESSION_F_SCHEMAS="schemas"
+DEV_SESSION_F_CAPABILITIES="capabilities"
+DEV_SESSION_F_COMPLETE="complete"
+DEV_SESSION_F_CHANGES="changes"
+DEV_SESSION_F_MENU="menu"                  # a state word: stored | unchanged | none
+DEV_SESSION_F_SWAP_AGAIN="swap_again"
+DEV_SESSION_F_UNCHECKED="unchecked_types"
+DEV_SESSION_F_HELP="help"
+DEV_SESSION_F_TABLE="table"; DEV_SESSION_F_ACTION="action"; DEV_SESSION_F_COLUMNS="columns"; DEV_SESSION_F_REASON="reason"
+DEV_SESSION_SCHEMA_BODY_MAX=1048576
+# The reset of the developer's OWN branch: body {blob}; the blob is NOT rotated. Answer {area,
+# complete}; not complete: send the same call again. After it the branch is empty (tables,
+# counters, files, the seed marker), and the next token answer has an empty schema hash.
+DEV_SESSION_PATH_RESET="$DEV_SESSION_RELAY_PREFIX/reset"
+# The SDK's tool (in the backend container): the app's table set and its hash, as ONE JSON line
+# {"schemas": {...}, "capabilities": {...} | null, "schema_hash": "<64 hex>"}. The cockpit computes
+# the hash with the same rule, so dev.sh never hashes a schema.
+DEV_SESSION_FILES_MODULE="ajna_cloud.dev_branch_files"
+# The SDK's seed step for a branch (in the RUNNING backend container, with its branch session):
+# it reads the seed marker, runs the app's own seed when the branch has none, and records it.
+# ONE JSON line {"seed": "ran" | "current" | "none", ...}; exit 0. An SDK without the module is
+# named to the developer (the branch is then not seeded), never worked around.
+DEV_SESSION_SEED_MODULE="ajna_cloud.dev_branch_seed"
+DEV_SESSION_SEED_HANDLER="src.app:lambda_handler"
+DEV_SESSION_F_SEED="seed"
+DEV_SESSION_SEED_RAN="ran"; DEV_SESSION_SEED_CURRENT="current"; DEV_SESSION_SEED_NONE="none"
 # The signed request (spec 3.4): a detached DER ECDSA P-256 SHA-256 signature of the canonical
 # string, in base64. The canonical string is these 8 fields joined by a newline, no last newline:
 #   format, method, host (lower case), viewer path, ts, nonce, fp, hex sha256 of the body bytes.
@@ -67,6 +107,23 @@ DEV_SESSION_CODE_ENV="env_mismatch"
 DEV_SESSION_CODE_NO_MAIL="dev_notice_unavailable"
 # A bad signature and, on token and revoke, a key that the cockpit does not know.
 DEV_SESSION_CODE_KEY_UNKNOWN="dev_signature_invalid"
+# The branch (token and schema/apply). The data service's codes are UPPER case on the wire.
+DEV_SESSION_CODE_AREA_LIMIT="DEV_AREA_LIMIT"
+DEV_SESSION_CODE_AREA_DEV_ONLY="DEV_AREA_DEV_ONLY"
+DEV_SESSION_CODE_AS_ROLE_UNKNOWN="AS_ROLE_NOT_DEFINED"
+DEV_SESSION_CODE_AS_ROLE_LOCAL="AS_ROLE_LOCAL_ONLY"
+DEV_SESSION_CODES_AREA_DROPPING="DEV_AREA_DROPPING DEV_AREA_DROP_IN_PROGRESS"
+DEV_SESSION_CODE_AREA_NOT_OPEN="DEV_AREA_NOT_OPEN"
+DEV_SESSION_CODE_AREA_APP="DEV_AREA_APP_NOT_ACTIVE"
+DEV_SESSION_CODE_AREA_NOT_YOURS="DEV_AREA_NOT_YOURS"
+DEV_SESSION_CODE_AREA_NOT_DEVELOPER="DEV_AREA_NOT_A_DEVELOPER"
+DEV_SESSION_CODE_BRANCH_UNAVAILABLE="dev_branch_unavailable"
+DEV_SESSION_CODE_MALFORMED="dev_request_malformed"
+DEV_SESSION_CODE_SCHEMA_INVALID="dev_schema_invalid"
+DEV_SESSION_CODE_BRANCH_UNKNOWN="dev_branch_unknown"     # reset: the developer has no branch yet
+DEV_SESSION_CODE_AREA_DROPPED="DEV_AREA_DROPPED"
+# schema/apply refusals that can pass: wait, then send the same apply again.
+DEV_SESSION_CODES_APPLY_AGAIN="dev_apply_in_progress dev_schema_apply_failed"
 # A pairing that ended: the wrong number too many times, or its time is over.
 DEV_SESSION_CODES_PAIRING_ENDED="match_wrong pairing_unknown"
 # The platform cannot serve developers: only an operator can act.
@@ -141,6 +198,10 @@ DEV_SESSION_HOST=""; DEV_SESSION_DOOR=""; DEV_SESSION_BASE_URL=""; DEV_SESSION_O
 DEV_SESSION_ZONE=""; DEV_SESSION_SCOPE=""
 DEV_SESSION_FP=""; DEV_SESSION_ANSWER=""; DEV_SESSION_EXP=0; DEV_SESSION_API_URL=""; DEV_SESSION_CELL_ID=""
 DEV_SESSION_COCKPIT_URL=""
+# The data mode of this computer's session for the app and organisation (dev_branch.sh), and what
+# the last token answer said of the branch.
+DEV_SESSION_MODE="$DEV_SESSION_MODE_BRANCH"; DEV_SESSION_AS_ROLE=""; DEV_SESSION_MODE_FILE=""
+DEV_SESSION_AREA=""; DEV_SESSION_SERVER_HASH=""
 DEV_SESSION_REFUSAL=""; DEV_HTTP_STATUS=""; DEV_HTTP_BODY=""; DEV_SESSION_WAIT_S=""
 DEV_SIG_TS=""; DEV_SIG_NONCE=""; DEV_SIG_B64=""
 DEV_SESSION_BLOB_FILE=""; DEV_SESSION_LOOP_LOCK=""; DEV_SESSION_CALL_LOCK=""
@@ -155,6 +216,11 @@ _dev_json_str() {
 # One whole-number field.
 _dev_json_num() {
   sed -n -E 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*([0-9]+)[[:space:]]*[,}].*/\1/p'
+}
+
+# One true/false field: prints true or false, else nothing.
+_dev_json_bool() {
+  sed -n -E 's/.*"'"$1"'"[[:space:]]*:[[:space:]]*(true|false)[[:space:]]*[,}].*/\1/p'
 }
 
 # How many times a field name is in the JSON on stdin.
@@ -233,12 +299,13 @@ dev_session_sign() {
 }
 
 # One signed POST. The body (it can hold the blob) goes on curl's STDIN, never in an argument.
-# Sets DEV_HTTP_STATUS and DEV_HTTP_BODY (one line). Returns 1 when no answer came.
+# Sets DEV_HTTP_STATUS and DEV_HTTP_BODY (one line). Returns 1 when no answer came. $3: the
+# route's own body limit (the schema route), else the relay's usual one.
 _dev_post() {
-  local path="$1" body="$2" out
+  local path="$1" body="$2" max="${3:-$DEV_SESSION_BODY_MAX}" out
   DEV_HTTP_STATUS=""; DEV_HTTP_BODY=""
-  if [ "${#body}" -gt "$DEV_SESSION_BODY_MAX" ]; then
-    error "DEV_REQUEST_TOO_LARGE: a request of ${#body} bytes is over the relay's limit ($DEV_SESSION_BODY_MAX); not sent"
+  if [ "$(printf '%s' "$body" | wc -c | tr -d ' ')" -gt "$max" ]; then
+    error "DEV_REQUEST_TOO_LARGE: a request of ${#body} characters is over the relay's limit for this route ($max bytes); not sent"
     return 1
   fi
   dev_session_sign "$path" "$body" || return 1
@@ -254,11 +321,12 @@ _dev_post() {
   DEV_HTTP_BODY="${DEV_HTTP_BODY//$'\r'/}"
 }
 
-# The refusal code of the last answer (lower case letters and _ only), else "unknown".
+# The refusal code of the last answer (letters and _ only: the data service's codes are UPPER
+# case), else "unknown".
 _dev_code() {
   local code
   code="$(printf '%s' "$DEV_HTTP_BODY" | _dev_json_str "$DEV_SESSION_F_CODE")"
-  [[ "$code" =~ ^[a-z_]{1,64}$ ]] || code="unknown"
+  [[ "$code" =~ ^[A-Za-z_]{1,64}$ ]] || code="unknown"
   printf '%s\n' "$code"
 }
 
@@ -306,8 +374,38 @@ _dev_refusal_line() {
       echo "Developer session ($code): this computer is not registered or its key changed. $again to pair." ;;
     "$DEV_SESSION_CODE_CLOCK")
       echo "Developer session ($code): this computer's clock differs from the server's by more than 30 s. Set the clock. $again." ;;
+    "$DEV_SESSION_CODE_AREA_LIMIT")
+      echo "Developer session ($code): the organisation $DEV_SESSION_ORG has the maximum number of developer branches. Ask an admin of that organisation to remove an unused one, or work on the shared dev data: ./dev.sh start --developer --shared." ;;
+    "$DEV_SESSION_CODE_AREA_DEV_ONLY")
+      echo "Developer session ($code): a developer branch exists only in the dev environment, and $DEV_SESSION_DOOR is not in it." ;;
+    "$DEV_SESSION_CODE_AS_ROLE_UNKNOWN")
+      echo "Developer session ($code): the role '$DEV_SESSION_AS_ROLE' is not in your branch's role menu. List the roles: ./dev.sh roles (a new role in the code reaches the branch with ./dev.sh db-setup)." ;;
+    "$DEV_SESSION_CODE_AS_ROLE_LOCAL")
+      echo "Developer session ($code): --as=<role> works in your own branch only, never on the shared dev data." ;;
+    "$DEV_SESSION_CODE_AREA_NOT_OPEN")
+      echo "Developer session ($code): your branch of $DEV_SESSION_APP is not open. $again; if it stays, tell the platform operator." ;;
+    "$DEV_SESSION_CODE_AREA_APP")
+      echo "Developer session ($code): the app $DEV_SESSION_APP is not active in the organisation $DEV_SESSION_ORG, so it has no developer branches. Ask an admin of that organisation." ;;
+    "$DEV_SESSION_CODE_AREA_NOT_YOURS")
+      echo "Developer session ($code): the branch the cockpit named is not yours, so nothing was done. Tell the platform operator." ;;
+    "$DEV_SESSION_CODE_AREA_NOT_DEVELOPER")
+      echo "Developer session ($code): your account does not have the developer role of $DEV_SESSION_APP in the organisation $DEV_SESSION_ORG. Ask an admin of that organisation. $again after that." ;;
+    "$DEV_SESSION_CODE_BRANCH_UNAVAILABLE")
+      echo "Developer session ($code): the platform cannot serve developer branches now (HTTP ${DEV_HTTP_STATUS:-none}). Tell the platform operator. $again later." ;;
+    "$DEV_SESSION_CODE_MALFORMED")
+      echo "Developer session ($code): the deployed dev app at $DEV_SESSION_DOOR did not take this request: this dev.sh is newer than the deployed dev app (it needs the SDK with developer branches), or the reverse. Tell the platform operator." ;;
+    "$DEV_SESSION_CODE_AREA_DROPPED")
+      echo "Developer session ($code): your branch of $DEV_SESSION_APP was removed. ./dev.sh restart opens a new one (empty, with the app's seed)." ;;
+    "$DEV_SESSION_CODE_BRANCH_UNKNOWN")
+      echo "Developer session ($code): you have no branch of $DEV_SESSION_APP yet. ./dev.sh start --developer opens it." ;;
+    "$DEV_SESSION_CODE_SCHEMA_INVALID")
+      echo "Developer session ($code): the cockpit refused the schema files in src/schemas: only app_ tables, at most 64 tables and 200 fields a table, and each field inside the schema rules. Correct the files. ./dev.sh db-setup after that." ;;
     *)
-      if _dev_in "$code" "$DEV_SESSION_CODES_PAIRING_ENDED"; then
+      if _dev_in "$code" "$DEV_SESSION_CODES_AREA_DROPPING"; then
+        echo "Developer session ($code): your branch of $DEV_SESSION_APP is being removed now. Wait a minute. $again: a new, empty branch opens."
+      elif _dev_in "$code" "$DEV_SESSION_CODES_APPLY_AGAIN"; then
+        echo "Developer session ($code): the cockpit could not finish the schema change now. Wait a minute, then ./dev.sh db-setup."
+      elif _dev_in "$code" "$DEV_SESSION_CODES_PAIRING_ENDED"; then
         echo "Developer session ($code): this pairing has ended (a wrong number too many times, or its time is over). $again."
       elif _dev_in "$code" "$DEV_SESSION_CODES_PLATFORM"; then
         echo "Developer session ($code): the platform cannot serve developers now. Tell the platform operator. $again later."
@@ -369,8 +467,9 @@ _dev_call_unlock() {
 
 # Take a token answer: check each field this file uses, store the new blob, and keep the answer
 # WITHOUT the blob for the backend (DEV_SESSION_ANSWER). On any doubt nothing is kept.
+# $2: the data mode the request asked for; empty for the pairing's first answer, which names none.
 _dev_take_answer() {
-  local body="$1" blob exp api cell cockpit tenant token kept name api_host scope expires cockpit_host
+  local body="$1" asked="${2:-}" blob exp api cell cockpit tenant token kept name api_host scope expires cockpit_host
   # Each field this file checks is in the answer one time: the backend's JSON reader must see the
   # value that was checked here, never a second one.
   for name in "$DEV_SESSION_F_BLOB" "$DEV_SESSION_F_TOKEN" "$DEV_SESSION_F_TENANT" "$DEV_SESSION_F_API_URL" \
@@ -409,6 +508,7 @@ _dev_take_answer() {
     error "DEV_ANSWER_NOT_FOR_THIS_DOOR: the relay's answer is not for the organisation $DEV_SESSION_ORG and the scope $DEV_SESSION_SCOPE; nothing kept"
     return 1
   fi
+  _dev_answer_mode "$body" "$asked" || return 1
   api_host="${api#https://}"; api_host="${api_host%%/*}"; api_host="${api_host%%:*}"
   if [ "${api_host%".$DEV_SESSION_ZONE"}" = "$api_host" ]; then
     error "DEV_DATA_URL_REFUSED: the relay named a data service outside the door's zone ($DEV_SESSION_ZONE); nothing kept"
@@ -435,6 +535,54 @@ _dev_take_answer() {
   DEV_SESSION_COCKPIT_URL="$cockpit"
 }
 
+# The branch part of a token answer, against the mode that was asked ($2). The pairing's first
+# answer names no mode. A branch answer names THIS app's branch, its schema hash, and the view-as
+# role only when one was asked. A shared answer names none of them. Sets DEV_SESSION_AREA and
+# DEV_SESSION_SERVER_HASH. On any difference the whole answer is refused.
+_dev_answer_mode() {
+  local body="$1" asked="$2" mode area hash as n_mode n_area n_hash n_as ns
+  n_mode="$(printf '%s\n' "$body" | _dev_json_count "$DEV_SESSION_F_MODE")"
+  n_area="$(printf '%s\n' "$body" | _dev_json_count "$DEV_SESSION_F_AREA")"
+  n_hash="$(printf '%s\n' "$body" | _dev_json_count "$DEV_SESSION_F_SCHEMA_HASH")"
+  n_as="$(printf '%s\n' "$body" | _dev_json_count "$DEV_SESSION_F_AS_ROLE")"
+  if [ -z "$asked" ]; then
+    if [ "$n_mode$n_area$n_hash$n_as" != "0000" ]; then
+      error "DEV_ANSWER_MALFORMED: the relay's pairing answer names a data mode, which only a token answer does; nothing kept"
+      return 1
+    fi
+    DEV_SESSION_AREA=""; DEV_SESSION_SERVER_HASH=""
+    return 0
+  fi
+  mode="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_MODE")"
+  area="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_AREA")"
+  hash="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_SCHEMA_HASH")"
+  as="$(printf '%s' "$body" | _dev_json_str "$DEV_SESSION_F_AS_ROLE")"
+  ns="${DEV_SESSION_SCOPE##*:}"
+  if [ "$n_mode" != "1" ] || [ "$mode" != "$asked" ]; then
+    error "DEV_ANSWER_NOT_FOR_THIS_MODE: the relay's answer is not for the data mode '$asked'; nothing kept"
+    return 1
+  fi
+  if [ "$asked" = "$DEV_SESSION_MODE_SHARED" ]; then
+    if [ "$n_area$n_hash$n_as" != "000" ]; then
+      error "DEV_ANSWER_NOT_FOR_THIS_MODE: the relay's answer for the shared dev data names a branch; nothing kept"
+      return 1
+    fi
+    DEV_SESSION_AREA=""; DEV_SESSION_SERVER_HASH=""
+    return 0
+  fi
+  if [ "$n_area" != "1" ] || [ "$n_hash" != "1" ] || ! [[ "$area" =~ ^"$ns$DEV_SESSION_AREA_INFIX"[0-9a-f]{8}$ ]] \
+     || ! [[ "$hash" =~ ^([0-9a-f]{64})?$ ]]; then
+    error "DEV_ANSWER_NOT_FOR_THIS_MODE: the relay's answer does not name a branch of $DEV_SESSION_APP ($ns$DEV_SESSION_AREA_INFIX<8 hex>) and its schema hash; nothing kept"
+    return 1
+  fi
+  if { [ -z "$DEV_SESSION_AS_ROLE" ] && [ "$n_as" != "0" ]; } \
+     || { [ -n "$DEV_SESSION_AS_ROLE" ] && { [ "$n_as" != "1" ] || [ "$as" != "$DEV_SESSION_AS_ROLE" ]; }; }; then
+    error "DEV_ANSWER_NOT_FOR_THIS_MODE: the relay's answer is not for the view-as role that was asked ('${DEV_SESSION_AS_ROLE:-none}'); nothing kept"
+    return 1
+  fi
+  DEV_SESSION_AREA="$area"; DEV_SESSION_SERVER_HASH="$hash"
+}
+
 # The cockpit address in the overlay of this start (a renewal cannot change a running container's
 # environment). Nothing when there is no overlay yet.
 _dev_overlay_cockpit() {
@@ -452,6 +600,13 @@ _dev_cockpit_changed() {
   return 0
 }
 
+# The token request: the stored blob, the data mode, and the view-as role when one was asked.
+_dev_token_body() {
+  local as=""
+  [ -z "$DEV_SESSION_AS_ROLE" ] || as=",\"$DEV_SESSION_F_AS_ROLE\":\"$DEV_SESSION_AS_ROLE\""
+  printf '{"%s":"%s","%s":"%s"%s}' "$DEV_SESSION_F_BLOB" "$1" "$DEV_SESSION_F_MODE" "$DEV_SESSION_MODE" "$as"
+}
+
 # One token call with the stored blob. Returns 0 (new token and blob taken), 2 (the relay refused:
 # DEV_SESSION_REFUSAL has the code; a final refusal removed the blob), 3 (an answer that cannot be
 # used), 1 (no answer, or a refusal that can pass: try again).
@@ -464,10 +619,10 @@ dev_session_token() {
     DEV_SESSION_REFUSAL="$DEV_SESSION_CODE_EXPIRED"
     return 2
   fi
-  if ! _dev_post "$DEV_SESSION_PATH_TOKEN" "{\"$DEV_SESSION_F_BLOB\":\"$blob\"}"; then
+  if ! _dev_post "$DEV_SESSION_PATH_TOKEN" "$(_dev_token_body "$blob")"; then
     rc=1
   elif [ "$DEV_HTTP_STATUS" = "200" ]; then
-    _dev_take_answer "$DEV_HTTP_BODY" || { _dev_blob_remove; rc=3; }
+    _dev_take_answer "$DEV_HTTP_BODY" "$DEV_SESSION_MODE" || { _dev_blob_remove; rc=3; }
   else
     DEV_SESSION_REFUSAL="$(_dev_code)"
     if _dev_in "$DEV_SESSION_REFUSAL" "$DEV_SESSION_CODES_FINAL"; then
@@ -593,7 +748,19 @@ dev_session_obtain() {
          return 1 ;;
     esac
   fi
-  dev_session_pair
+  dev_session_pair || return 1
+  # The pairing's answer names no data mode: the first token call does, and only its answer is
+  # used (a backend never gets the pairing's answer).
+  rc=0
+  dev_session_token || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    2) error "$(_dev_refusal_line "$DEV_SESSION_REFUSAL")" ;;
+    3) error "Developer session: the relay's first token answer could not be used. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again to sign in" ;;
+    *) [ -z "$DEV_SESSION_REFUSAL" ] || error "$(_dev_refusal_line "$DEV_SESSION_REFUSAL")"
+       error "Developer session: no usable token answer from $DEV_SESSION_DOOR after the sign-in; the session stays on this computer. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again" ;;
+  esac
+  return 1
 }
 
 # The one line before a new pairing, when the stored session cannot be used any more.

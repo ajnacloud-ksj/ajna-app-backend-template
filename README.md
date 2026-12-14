@@ -214,11 +214,14 @@ README one level up for the full add-an-entity cycle.
 ```bash
 ./dev.sh start --developer                                  # the door in .ajna/dev-door
 ./dev.sh start --developer=https://<devorg>.<app>.<zone>    # or a door that you name
+./dev.sh start --developer --shared                         # the shared dev data, not your branch
+./dev.sh start --developer --as=<role>                      # your branch, seen as a role
+./dev.sh db-setup | reset-db | roles                        # your branch's schema, reset, role list
 ```
 
 This mode starts only the backend and the UI of this app. The cockpit, the sign-in and the data
 service stay in cloud dev. You need Docker and a browser. You need no AWS access, no kit and no
-platform checkout. `dev_session.sh` and `dev_session_lib.sh` have the details.
+platform checkout. `dev_session.sh`, `dev_session_lib.sh` and `dev_branch.sh` have the details.
 
 - **The door.** `<devorg>` is the developer organisation and `<app>` is this app. Put the door
   of the app in `.ajna/dev-door` (one line, committed). The zone must be in
@@ -240,11 +243,27 @@ platform checkout. `dev_session.sh` and `dev_session_lib.sh` have the details.
 - **Sign out.** `./dev.sh signout` ends the session at the cockpit and removes it from this
   machine. The next start signs in again. If the stored session has ended or the cockpit refuses
   it, the start prints one line and opens the sign-in page.
+- **Your data branch.** A start works in your own branch of the cloud dev data. Only you work in
+  it. The cockpit opens it at your first start. There is one branch for each developer, app and
+  organisation. It starts empty, then the app's seed fills it one time.
+- **The schema.** At each start `dev.sh` compares the hash of `src/schemas` with the hash on the
+  branch. When they differ, the cockpit applies the schema files to your branch. No build runs.
+  A table with no schema file is dropped. A removed column or a changed type recreates that
+  table, and its rows in the branch are lost. `./dev.sh db-setup` sends the schema at once.
+- **Reset.** `./dev.sh reset-db` empties your own branch. Then the schema and the seed go in
+  again. It never touches the shared dev data.
+- **Shared dev data.** `./dev.sh start --developer --shared` works on the shared dev data with
+  the developer role. No schema is sent, and no seed runs.
+- **See the app as a role.** `./dev.sh roles` lists the roles of the app. `./dev.sh start
+  --developer --as=<role>` shows your branch as that role. It never gives more than your own
+  rights, and it works in your branch only.
+- **What a branch has.** Rows, table descriptions and files. Jobs, notifications, connections,
+  roles, exports and the audit log are not in a branch: use `--shared` for a screen that needs
+  one of them.
 - **The local page.** Its address is `http://<devorg>.<app>-<16 hex>.localhost:<port>`. The hex
   part is new at each start. `dev.sh` prints the address and opens it.
 - **Limits.** The mode publishes on `127.0.0.1` only. It does not go with `--platform` or
-  `--local`. Database setup, scheduled jobs and webhooks are not available: test them on the
-  deployed dev app. A second checkout of the same app gets the next free ports; `dev.sh` prints
+  `--local`. Scheduled jobs and webhooks are not available: test them on the deployed dev app. A second checkout of the same app gets the next free ports; `dev.sh` prints
   them. You can set them: `AJNA_DEV_PORT_BACKEND`, `AJNA_DEV_PORT_UI`.
 
 ---
@@ -252,7 +271,8 @@ platform checkout. `dev_session.sh` and `dev_session_lib.sh` have the details.
 ## Template parity: one way to start every app
 
 Every app starts locally the same way. These files are the template's, unchanged:
-`dev.sh`, `dev_platform.sh`, `dev_session.sh`, `dev_session_lib.sh`, `local_start.sh`, `local_kit_key.sh`,
+`dev.sh`, `dev_platform.sh`, `dev_session.sh`, `dev_session_lib.sh`, `dev_branch.sh`, `local_start.sh`,
+`local_kit_key.sh`,
 `local_dev_session.sh`, `local_dev.py` and
 `docker-compose.local.yml`. The compose's `BASE_IMAGE` line is the one exception: it is the
 app's SDK pin. `ci/template_parity.py` checks it, and it fails naming the app and the file.
