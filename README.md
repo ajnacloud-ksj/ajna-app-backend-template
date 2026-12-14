@@ -273,8 +273,9 @@ platform checkout. `dev_session.sh`, `dev_session_lib.sh` and `dev_branch.sh` ha
 Every app starts locally the same way. These files are the template's, unchanged:
 `dev.sh`, `dev_platform.sh`, `dev_session.sh`, `dev_session_lib.sh`, `dev_branch.sh`, `local_start.sh`,
 `local_kit_key.sh`,
-`local_dev_session.sh`, `local_dev.py` and
-`docker-compose.local.yml`. The compose's `BASE_IMAGE` line is the one exception: it is the
+`local_dev_session.sh`, `local_dev.py`,
+`docker-compose.local.yml` and `ci/schema_compat.py` (the schema gate). The compose's
+`BASE_IMAGE` line is the one exception: it is the
 app's SDK pin. `ci/template_parity.py` checks it, and it fails naming the app and the file.
 
 - **Your own local settings** go in `local_dev_hooks.py`: `DISPLAY_NAME` (the dev server's title)

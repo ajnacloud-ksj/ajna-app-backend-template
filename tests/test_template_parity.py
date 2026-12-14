@@ -29,6 +29,7 @@ def _template(tmp: Path) -> Path:
     t = tmp / "template"
     t.mkdir()
     for name in tp.PARITY_FILES + (".gitignore", "local_dev_hooks.py"):
+        (t / name).parent.mkdir(parents=True, exist_ok=True)   # a parity file may be in a folder
         shutil.copyfile(ROOT / name, t / name)
     return t
 
@@ -38,11 +39,13 @@ def _app(tmp: Path, template: Path, name: str = "acme-app", ref: str = SHA) -> P
     a = tmp / "app"
     a.mkdir()
     values = tp.placeholder_values(name)
-    for f in template.iterdir():
+    for f in sorted(p for p in template.rglob("*") if p.is_file()):
         text = f.read_text(encoding="utf-8")
         for key, value in values.items():
             text = text.replace(key, value)
-        (a / f.name).write_text(text, encoding="utf-8")
+        target = a / f.relative_to(template)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
     (a / "ajna.manifest.json").write_text(f'{{"app": "{name}", "version": 1}}', encoding="utf-8")
     (a / ".ajna").mkdir()
     (a / ".ajna" / "template-ref").write_text(ref + "\n", encoding="utf-8")
@@ -313,3 +316,17 @@ def test_dev_sh_writes_the_shim_when_the_plugins_repo_ignores_it(tmp_path):
     assert out.returncode == 0, out.stderr
     assert (plugins / "bindings.dev.json").exists()
     assert (plugins / ".gitignore").read_text() == "bindings.dev.json\n"
+
+
+def test_the_schema_gate_is_a_parity_file_in_a_subfolder(tmp_path):
+    """ci/schema_compat.py is the template's, unchanged, in every app (the first parity file
+    that is not at the repository root)."""
+    assert "ci/schema_compat.py" in tp.PARITY_FILES
+    t = _template(tmp_path)
+    a = _app(tmp_path, t)
+    assert (a / "ci" / "schema_compat.py").is_file() and tp.check(a, t) == []
+    gate = a / "ci" / "schema_compat.py"
+    gate.write_text(gate.read_text() + "\n# a local edit\n")
+    assert tp.check(a, t) == ["acme-app: ci/schema_compat.py differs from the template release"]
+    gate.unlink()
+    assert tp.check(a, t) == ["acme-app: ci/schema_compat.py is missing"]
