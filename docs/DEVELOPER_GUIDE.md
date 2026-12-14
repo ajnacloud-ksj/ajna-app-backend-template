@@ -204,8 +204,8 @@ log. These areas are not in a branch. The SDK refuses them there with `DataAreaV
 ```
 
 Sends `src/schemas` to your branch now. Use it after you edit the schema files. Run it while the
-developer session is active (after `start`, before `stop`). After `stop`, the command takes the kit
-path and refuses with `DB_SETUP_IS_THE_RUNNERS`.
+developer session is active (after `start`, before `stop`). The command needs the running backend.
+After `stop`, the command does nothing and refuses with `DEV_SESSION_STOPPED` (see below).
 
 Refusals:
 
@@ -244,7 +244,27 @@ Other refusals:
 | `DEV_RESET_BRANCH_ONLY` | The session uses `--shared`. The organisation owner resets the shared dev data. |
 | `DEV_RESET_NOT_COMPLETE` | The cockpit did not finish the reset in 20 tries. Run `./dev.sh reset-db` again. |
 
-Run `reset-db` while the session is active. After `stop`, the command takes the kit path.
+Run `reset-db` while the session is active. The reset needs the running backend: the seed runs in
+it. After `stop`, the command does nothing and refuses with `DEV_SESSION_STOPPED`. It never deletes
+the local data service's volumes in a developer checkout.
+
+### 5.8 After `stop`: `db-setup` and `reset-db`
+
+`./dev.sh stop` keeps your sign-in. It also writes `.local/dev-session.stopped` in the checkout.
+While that file is there and no session runs, `db-setup` and `reset-db` do nothing. They print one
+line:
+
+```text
+DEV_SESSION_STOPPED: <command> did nothing: this checkout's developer session is stopped (your sign-in is kept). For your branch: ./dev.sh start --developer=<door>, then ./dev.sh <command>. For the local kit instead: ./dev.sh start, then ./dev.sh <command>
+```
+
+Two ways to continue:
+
+1. For your branch: `./dev.sh start --developer=<door>`, then the command again.
+2. For the local kit: `./dev.sh start`, then the command again.
+
+A start in either mode removes the file. `./dev.sh signout` keeps it. `./dev.sh stop <service>` (one
+service) does not write it.
 
 ---
 
@@ -476,6 +496,7 @@ in brackets after `Developer session (`.
 | `DEV_KEY_NOT_OWNER_ONLY` | The key or its folder is not owner-only. | Run `chmod 700 <folder>` and `chmod 600 <key>`. |
 | `DEV_KEY_UNREADABLE` | The key is not a P-256 private key. | Move the file away. Run the start again. A new key needs a new sign-in. |
 | `DEV_SESSION_ACTIVE` | `start` without `--developer` while a developer session runs. | Run `./dev.sh stop`. |
+| `DEV_SESSION_STOPPED` | `db-setup` or `reset-db` after `./dev.sh stop`, with no session running. Nothing ran. | For your branch: `./dev.sh start --developer=<door>`, then the command again. For the local kit: `./dev.sh start`, then the command again. |
 | `DEV_NOT_RUNNING` | `logs` found no container in this mode. | Run `./dev.sh start`, then `./dev.sh status`. |
 | `DEV_STATUS_DOCKER` | `docker ps` failed. | Start Docker. Run `./dev.sh doctor`. |
 | `DEV_LOGS_ARG` | `logs` received an unknown argument. | Use `./dev.sh logs [backend\|ui\|all] [-f] [--since 10m] [--tail N] [--errors]`. |
@@ -546,8 +567,9 @@ you start the second. To end the first session, run `./dev.sh signout` before yo
 The developer mode runs only your backend and UI. It runs no kit and no local data service. The data lives in the
 cloud dev environment. Developers have no AWS access. Every data call goes through the relay of the deployed dev app.
 
-**Why does `db-setup` or `reset-db` take the kit path?**
-The commands use the developer branch only while a session is active. After `./dev.sh stop`, run `./dev.sh start --developer` first.
+**Why does `db-setup` or `reset-db` say `DEV_SESSION_STOPPED`?**
+The commands use your branch only while a session runs, because they need the running backend. After `./dev.sh stop`
+they do nothing. Run `./dev.sh start --developer` first (or `./dev.sh start` for the local kit). See section 5.8.
 
 **Does a schema change wait for a build?**
 No. The cockpit applies the schema to your branch. The backend image does not change.
