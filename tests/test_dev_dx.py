@@ -48,7 +48,7 @@ def _sh(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
-def _setup(tmp_path: Path, *, compose_tag: str = "py312-7.3.0", env_text: str = "TENANT_ID=acme\n") -> Path:
+def _setup(tmp_path: Path, *, compose_tag: str = "py312-8.1.0", env_text: str = "TENANT_ID=acme\n") -> Path:
     fake = tmp_path / "fake"
     fake.mkdir(parents=True, exist_ok=True)
     bindir = tmp_path / "bin"
@@ -311,7 +311,7 @@ def test_doctor_on_a_good_machine_passes(tmp_path):
     assert "FAIL" not in out.stdout
     assert re.search(r"ok\s+docker\s+.*27\.3\.1", out.stdout), out.stdout
     assert re.search(r"ok\s+opener\s+xdg-open", out.stdout), out.stdout
-    assert re.search(r"ok\s+sdk\s+.*7\.3\.0", out.stdout), out.stdout
+    assert re.search(r"ok\s+sdk\s+.*8\.1\.0", out.stdout), out.stdout
 
 
 @needs_bash
@@ -343,21 +343,23 @@ def test_doctor_fails_when_docker_does_not_answer(tmp_path):
 
 
 @needs_bash
-def test_doctor_in_developer_mode_fails_an_sdk_below_7_3_0(tmp_path):
-    # 7.2.0 has developer mode but not the session's cockpit_api_url (ajna-cloud-sdk #897, 7.3.0).
-    _good_machine(_setup(tmp_path, compose_tag="py312-7.2.0"))
+@pytest.mark.parametrize("old", ["7.2.0", "7.3.0", "8.0.0", "8.1.0.dev3"])
+def test_doctor_in_developer_mode_fails_an_sdk_below_8_1_0(tmp_path, old):
+    # 8.1.0 has the developer's data branch (the token's mode and area, the branch tools). 7.3.0
+    # had the session's cockpit_api_url only; its relay and data client know no branch.
+    _good_machine(_setup(tmp_path, compose_tag=f"py312-{old}"))
     out = _doctor(tmp_path, "--developer")
     assert out.returncode == 1
-    assert re.search(r"FAIL\s+sdk\s+.*7\.2\.0.*7\.3\.0", out.stdout), out.stdout
+    assert re.search(rf"FAIL\s+sdk\s+.*{re.escape(old)}.*8\.1\.0", out.stdout), out.stdout
 
 
 def test_one_developer_sdk_floor_in_doctor_start_check_and_compose():
     floor = re.search(r'^DX_DEV_MIN_SDK="([0-9.]+)"', DX_SH.read_text(encoding="utf-8"), re.MULTILINE)
-    assert floor and floor.group(1) == "7.3.0", floor
+    assert floor and floor.group(1) == "8.1.0", floor
     start = (ROOT / "local_start.sh").read_text(encoding="utf-8")
-    assert "needs 7.3.0 or later" in start
+    assert "needs 8.1.0 or later" in start and "7.3.0 or later" not in start
     compose = (ROOT / "docker-compose.local.yml").read_text(encoding="utf-8")
-    assert "ajna-lambda-base:py312-7.3.0" in compose
+    assert "ajna-lambda-base:py312-8.1.0" in compose and "py312-7." not in compose
 
 
 @needs_bash

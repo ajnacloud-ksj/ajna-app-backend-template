@@ -1475,7 +1475,8 @@ def test_a_backend_that_stops_while_the_start_waits_shows_its_last_error(tmp_pat
 
 # ── 3d. developer mode needs an SDK that has it ────────────────────────────────────────────────
 
-DEVELOPER_SDK_FLOOR = (7, 3, 0)  # 7.2.0 added developer mode; 7.3.0 the session's cockpit_api_url
+# 7.2.0 added developer mode; 7.3.0 the session's cockpit_api_url; 8.1.0 the developer's data branch.
+DEVELOPER_SDK_FLOOR = (8, 1, 0)
 
 
 def test_the_local_base_image_carries_an_sdk_with_developer_mode():
@@ -1495,8 +1496,11 @@ def test_developer_mode_refuses_by_name_an_image_without_it():
     # 7.3.0 (ajna-cloud-sdk #897): the guard checks COCKPIT_API_URL against the session's
     # cockpit_api_url. An older SDK takes the overlay's value unchecked, so the floor is 7.3.0.
     assert "from ajna_cloud.developer_guard import COCKPIT_MISMATCH" in block
+    # 8.1.0: the data branch. Its tool module is the mark of an SDK whose data client keeps to the
+    # session's branch; an older SDK would send every call to the shared namespace.
+    assert "import ajna_cloud.dev_branch_files" in block
     assert "import ajna_cloud.developer_bricks" not in block
-    assert "DEV_SDK_TOO_OLD" in block and "needs 7.3.0 or later" in block
+    assert "DEV_SDK_TOO_OLD" in block and "needs 8.1.0 or later" in block
     assert block.index("DEV_SDK_TOO_OLD") < block.index("dev_session_wait")
 
 
