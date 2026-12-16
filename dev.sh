@@ -1292,7 +1292,7 @@ cmd_update() {
 
 cmd_start() {
   # Parse args: an optional service name plus optional --local / --remote DB flag.
-  local svc="" arg developer="" developer_flag=0 not_with=""
+  local svc="" arg developer="" developer_flag=0 not_with="" org=""
   for arg in "$@"; do
     case "$arg" in
       --local)  IBEX_MODE=local; not_with="--local" ;;
@@ -1300,9 +1300,14 @@ cmd_start() {
       --platform=*) AJNA_PLATFORM_HOST="${arg#--platform=}"; not_with="--platform" ;;
       --developer=*) developer="${arg#--developer=}"; developer_flag=1 ;;
       --developer) developer_flag=1 ;;
+      --org=*) org="${arg#--org=}" ;;
       *)        svc="$arg" ;;
     esac
   done
+  if [ -n "$org" ] && [ "$developer_flag" != "1" ]; then
+    error "DEV_ORG_NEEDS_DEVELOPER: --org names the organisation of the developer mode: ./dev.sh start --developer --org=$org; refused, nothing started"
+    return 1
+  fi
   # Developer mode (dev_session.sh): this app's backend and ui only, against cloud dev through the
   # deployed dev app's relay. No kit, no data service, no deploy: so never with --platform (or
   # AJNA_PLATFORM_HOST) or --local, and before every kit step below.
@@ -1312,7 +1317,7 @@ cmd_start() {
       error "DEV_MODE_EXCLUSIVE: --developer does not go with $not_with: the developer mode runs no kit and no local data service; refused, nothing started"
       return 1
     fi
-    dev_session_start "$developer" "$svc"
+    dev_session_start "$developer" "$svc" "$org"
     return
   fi
   if dev_session_active; then
@@ -1474,7 +1479,7 @@ cmd_restart() {
   # so --local / --remote are honored.
   local svc="" arg
   for arg in "$@"; do
-    case "$arg" in --local|--remote|--platform=*|--developer|--developer=*) ;; *) svc="$arg" ;; esac
+    case "$arg" in --local|--remote|--platform=*|--developer|--developer=*|--org=*) ;; *) svc="$arg" ;; esac
   done
   cmd_stop "$svc" || true
   cmd_start "$@"
@@ -1806,6 +1811,8 @@ case "$CMD" in
     echo "Developer mode (start/restart): this app's backend and ui only, against cloud dev:"
     echo "  --developer        The app's own developer door (.ajna/dev-door)."
     echo "  --developer=https://<devorg>.<app>.<zone>"
+    echo "  --developer --org=<org>  The app's door for YOUR organisation (or put your door in the"
+    echo "                     untracked .ajna/dev-door.local once; it comes before .ajna/dev-door)."
     echo "                     No kit, no AWS access. Each start shows a match number and opens the"
     echo "                     sign-in page: type the number there. Your sign-in adds this computer."
     echo "                     Not with --platform or --local. Loopback only. Ports: 8000 and 5173,"

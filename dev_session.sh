@@ -7,6 +7,7 @@
 #
 #   ./dev.sh start --developer                       (the app's own door: .ajna/dev-door)
 #   ./dev.sh start --developer=https://<devorg>.<app>.<zone>
+#   ./dev.sh start --developer --org=<your organisation>    (the app's door, your organisation)
 #
 # How it works:
 #   * THE MACHINE KEY. One P-256 key for this machine, made here with openssl, owner-only
@@ -156,22 +157,42 @@ _dev_unset_refused() {
   done
 }
 
-# The default door of this app: the one line of its committed door file.
+# The first door line of a door file ("" when none: comments and blank lines are skipped).
+_dev_door_line() {
+  local line
+  [ -f "$1" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line//[[:space:]]/}"
+    case "$line" in "" | "#"*) continue ;; esac
+    printf '%s\n' "$line"
+    return 0
+  done < "$1"
+}
+
+# The default door: this computer's own (.ajna/dev-door.local, untracked) when it names one, else
+# the app's committed door file. Either one passes the same checks as a typed door.
 _dev_default_door() {
-  local line door=""
-  if [ -f "$DEV_SESSION_DOOR_FILE" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-      line="${line//[[:space:]]/}"
-      case "$line" in "" | "#"*) continue ;; esac
-      door="$line"
-      break
-    done < "$DEV_SESSION_DOOR_FILE"
-  fi
+  local door
+  door="$(_dev_door_line "$DEV_SESSION_DOOR_LOCAL_FILE")"
+  [ -n "$door" ] || door="$(_dev_door_line "$DEV_SESSION_DOOR_FILE")"
   if [ -z "$door" ] || [ "$door" = "$DEV_SESSION_DOOR_NOT_SET" ]; then
     error "DEV_DOOR_NOT_SET: this app has no developer door yet: put https://<devorg>.<app>.<zone> in ${DEV_SESSION_DOOR_FILE#"$SCRIPT_DIR/"} (one line, committed), or give --developer=<door>"
     return 1
   fi
   printf '%s\n' "$door"
+}
+
+# --org=<slug>: the default door with its FIRST label (the organisation) replaced, so a developer of
+# any organisation uses the app's own door host. The result passes the door's checks as usual.
+_dev_door_for_org() {
+  local org="$1" door host
+  if ! [[ "$org" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+    error "DEV_ORG_REFUSED: --org must be your organisation's short name (one lower-case label, as in its door https://<org>.<app>.<zone>), got '$org'"
+    return 1
+  fi
+  door="$(_dev_default_door)" || return 1
+  host="${door#https://}"
+  printf 'https://%s.%s\n' "$org" "${host#*.}"
 }
 
 # The local page's host: <devorg>.<app>-<16 hex>.localhost. The hex is new at each start and the
@@ -597,14 +618,19 @@ dev_session_spawn() {
 
 # ── start, stop, status ────────────────────────────────────────────────────────────────────────
 dev_session_start() {
-  local door="$1" svc="${2:-}"
+  local door="$1" svc="${2:-}" org="${3:-}"
   case "$svc" in
     "" | backend | ui) ;;
     *) error "The developer mode starts backend and ui only (got '$svc')"; return 1 ;;
   esac
   _dev_no_trace || return 1
   dev_session_bind_check || return 1
-  if [ -z "$door" ]; then door="$(_dev_default_door)" || return 1; fi
+  if [ -n "$org" ] && [ -n "$door" ]; then
+    error "DEV_DOOR_CONFLICT: give --developer=<door> OR --org=<slug>, not both; refused, nothing started"
+    return 1
+  fi
+  if [ -n "$org" ]; then door="$(_dev_door_for_org "$org")" || return 1
+  elif [ -z "$door" ]; then door="$(_dev_default_door)" || return 1; fi
   dev_session_door "$door" || return 1
   dev_session_ports || return 1
   dev_session_env_check || return 1

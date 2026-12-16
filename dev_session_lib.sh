@@ -126,6 +126,9 @@ DEV_SESSION_ZONES_FILE="$SCRIPT_DIR/.ajna/dev-door-zones"
 # it. The template ships the word below, which is refused by name until the app sets its door.
 DEV_SESSION_DOOR_FILE="$SCRIPT_DIR/.ajna/dev-door"
 DEV_SESSION_DOOR_NOT_SET="not-set"
+# This computer's own door, never committed (.gitignore): it comes before the committed file, so a
+# developer of another organisation keeps one setting (2026-12-16). --org=<slug> needs neither.
+DEV_SESSION_DOOR_LOCAL_FILE="$SCRIPT_DIR/.ajna/dev-door.local"
 # What one start chose, for the life of that start: the two ports and the local page's host label.
 DEV_SESSION_PORTS_FILE="$SCRIPT_DIR/.local/dev-session.ports"
 DEV_SESSION_LOCAL_FILE="$SCRIPT_DIR/.local/dev-session.local"

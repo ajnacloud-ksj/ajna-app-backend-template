@@ -73,6 +73,7 @@ secrets.json
 # files the local stack, dev.sh and the tests write into the checkout. Add your own lines
 # anywhere else in this file.
 .local/
+.ajna/dev-door.local
 .dev_ports
 .env
 *.whl

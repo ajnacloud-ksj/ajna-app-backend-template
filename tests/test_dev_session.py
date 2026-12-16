@@ -18,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import stat
 import subprocess
@@ -1197,6 +1198,90 @@ def test_dev_sh_takes_developer_with_and_without_a_door():
     start = _dev_function("cmd_start")
     assert "--developer=*) developer=" in start and "--developer) developer_flag=1" in start
     assert "--developer|--developer=*" in _dev_function("cmd_restart")
+
+
+# ── the developer's own organisation (2026-12-16) ─────────────────────────────────────────────
+# Live: an app committed ONE developer door (its builder's org), so a developer added in another
+# organisation could only reach that door's org at the sign-in, and every pairing failed. The door
+# now follows the developer: --org=<slug> keeps the app's door and names their org, and an
+# untracked .ajna/dev-door.local (this computer's own) comes before the committed file.
+def _local_door_file(tmp_path: Path, text: str) -> None:
+    f = tmp_path / "repo" / ".ajna" / "dev-door.local"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(text)
+
+
+def _org_of(door: str, org: str) -> str:
+    host = door.split("://", 1)[1]
+    return f"https://{org}.{host.split('.', 1)[1]}"
+
+
+def test_org_keeps_the_apps_door_and_names_the_developers_organisation(tmp_path):
+    (tmp_path / "repo").mkdir()
+    _door_file(tmp_path, f"{DOOR}\n")
+    out = harness(tmp_path, 'door="$(_dev_door_for_org takshatec)" && dev_session_door "$door" '
+                            '&& echo "DOOR=$DEV_SESSION_DOOR ORG=$DEV_SESSION_ORG"')
+    assert f"DOOR={_org_of(DOOR, 'takshatec')} ORG=takshatec" in out.stdout, out.stderr
+
+
+@pytest.mark.parametrize("org", ["", "Takshatec", "a.b", "-x", "x_y", "a" * 64])
+def test_an_org_that_is_not_one_dns_label_is_refused_by_name(tmp_path, org):
+    (tmp_path / "repo").mkdir()
+    _door_file(tmp_path, f"{DOOR}\n")
+    out = harness(tmp_path, f'door="$(_dev_door_for_org {shlex.quote(org)})" && echo "GOT $door"')
+    assert "GOT" not in out.stdout and "DEV_ORG_REFUSED" in out.stderr
+
+
+def test_org_with_no_door_set_is_refused_like_a_bare_developer(tmp_path):
+    (tmp_path / "repo").mkdir()
+    _door_file(tmp_path, "not-set\n")
+    out = harness(tmp_path, 'door="$(_dev_door_for_org takshatec)" && echo "GOT $door"')
+    assert "GOT" not in out.stdout and "DEV_DOOR_NOT_SET" in out.stderr
+
+
+def test_a_local_door_file_comes_before_the_committed_one(tmp_path):
+    (tmp_path / "repo").mkdir()
+    _door_file(tmp_path, f"{DOOR}\n")
+    _local_door_file(tmp_path, f"# this computer's own door\n{_org_of(DOOR, 'takshatec')}\n")
+    out = harness(tmp_path, 'door="$(_dev_default_door)" && echo "DOOR=$door"')
+    assert f"DOOR={_org_of(DOOR, 'takshatec')}" in out.stdout, out.stderr
+
+
+def test_an_empty_local_door_file_falls_to_the_committed_door(tmp_path):
+    (tmp_path / "repo").mkdir()
+    _door_file(tmp_path, f"{DOOR}\n")
+    _local_door_file(tmp_path, "# nothing here\n\n")
+    out = harness(tmp_path, 'door="$(_dev_default_door)" && echo "DOOR=$door"')
+    assert f"DOOR={DOOR}" in out.stdout, out.stderr
+
+
+@pytest.mark.parametrize("text", ["https://devs.other.example.test\n", "https://devs.acme.evil.test\n"])
+def test_the_local_door_passes_the_same_checks_as_a_typed_one(tmp_path, text):
+    (tmp_path / "repo").mkdir()
+    _door_file(tmp_path, f"{DOOR}\n")
+    _local_door_file(tmp_path, text)
+    out = harness(tmp_path, 'door="$(_dev_default_door)" && dev_session_door "$door" && echo OK')
+    assert "OK" not in out.stdout and re.search(r"DEV_DOOR_REFUSED|DEV_DOOR_ZONE_REFUSED", out.stderr)
+
+
+def test_start_refuses_org_with_a_typed_door(tmp_path):
+    (tmp_path / "repo").mkdir()
+    _door_file(tmp_path, f"{DOOR}\n")
+    out = harness(tmp_path, f'dev_session_start {shlex.quote(DOOR)} "" takshatec && echo STARTED')
+    assert "STARTED" not in out.stdout and "DEV_DOOR_CONFLICT" in out.stderr
+
+
+def test_dev_sh_takes_org_only_with_developer_and_restart_passes_it():
+    start = _dev_function("cmd_start")
+    assert "--org=*) org=" in start and "DEV_ORG_NEEDS_DEVELOPER" in start
+    assert 'dev_session_start "$developer" "$svc" "$org"' in start
+    assert "--org=*" in _dev_function("cmd_restart")
+
+
+def test_the_local_door_file_is_never_committed():
+    ignore = (ROOT / ".gitignore").read_text()
+    block = ignore.split("# >>> ajna required (template parity) >>>", 1)[1].split("# <<< ajna required <<<", 1)[0]
+    assert ".ajna/dev-door.local" in block.splitlines()
 
 
 def test_a_start_picks_free_ports_when_the_usual_ones_are_in_use_and_says_so(tmp_path, relay):
