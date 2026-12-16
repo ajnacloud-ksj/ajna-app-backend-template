@@ -505,3 +505,60 @@ def test_every_key_the_developer_overlay_sets_is_named_for_doctor():
     listed = re.search(r'^DX_DEV_OVERLAY_KEYS="([^"]*)"', DX_SH.read_text(encoding="utf-8"), re.MULTILINE)
     assert listed, "dev_dx.sh defines no DX_DEV_OVERLAY_KEYS"
     assert keys <= set(listed.group(1).split()), keys - set(listed.group(1).split())
+
+
+# ── The Compose floor (2026-12-16) ─────────────────────────────────────────────────────────────
+# Live: a new developer's machine paired, then the start failed with "services.backend.env_file.1
+# must be a string": their Docker Compose was older than 2.24.0, which first reads the env_file
+# entry form ``- path: ... / required: false`` that docker-compose.local.yml uses. Both the doctor
+# and every start now refuse such a Compose by name, with the floor and how to update.
+
+@needs_bash
+@pytest.mark.parametrize("old", ["2.20.2", "v2.23.3", "2.23.99-desktop.1"])
+def test_doctor_fails_a_compose_below_the_floor(tmp_path, old):
+    fake = _setup(tmp_path)
+    _good_machine(fake)
+    (fake / "compose").write_text(old + "\n", encoding="utf-8")
+    out = _doctor(tmp_path, "--developer")
+    assert out.returncode == 1
+    assert re.search(r"FAIL\s+compose\s+COMPOSE_TOO_OLD: .*2\.24\.0", out.stdout), out.stdout
+    assert "update Docker Desktop" in out.stdout
+
+
+@needs_bash
+@pytest.mark.parametrize("good", ["2.24.0", "v2.24.0-desktop.1", "2.29.7"])
+def test_doctor_accepts_a_compose_at_or_above_the_floor(tmp_path, good):
+    fake = _setup(tmp_path)
+    _good_machine(fake)
+    (fake / "compose").write_text(good + "\n", encoding="utf-8")
+    out = _doctor(tmp_path, "--developer")
+    assert re.search(r"ok\s+compose\s+", out.stdout), out.stdout
+    assert "COMPOSE_TOO_OLD" not in out.stdout
+
+
+@needs_bash
+def test_the_start_check_refuses_an_old_compose_by_name(tmp_path):
+    fake = _setup(tmp_path)
+    (fake / "compose").write_text("2.20.2\n", encoding="utf-8")
+    out = _run(tmp_path, "dx_require_compose")
+    assert out.returncode == 1
+    assert "COMPOSE_TOO_OLD" in out.stderr and "2.24.0" in out.stderr and "2.20.2" in out.stderr
+
+
+@needs_bash
+def test_the_start_check_passes_a_new_compose(tmp_path):
+    fake = _setup(tmp_path)
+    (fake / "compose").write_text("2.29.7\n", encoding="utf-8")
+    assert _run(tmp_path, "dx_require_compose").returncode == 0
+
+
+def test_every_start_runs_the_compose_check_and_the_floor_matches_the_compose_file():
+    dev = (ROOT / "dev.sh").read_text(encoding="utf-8")
+    body = dev[dev.index("check_docker() {"):]
+    body = body[:body.index("\n}\n")]
+    assert "dx_require_compose" in body, "check_docker (every start) must refuse an old Compose"
+    floor = re.search(r'^DX_MIN_COMPOSE="([0-9.]+)"', DX_SH.read_text(encoding="utf-8"), re.MULTILINE)
+    assert floor and floor.group(1) == "2.24.0", floor
+    # The floor exists for this form: drop the floor only together with the form.
+    assert re.search(r"^\s+- path: ", (ROOT / "docker-compose.local.yml").read_text(encoding="utf-8"),
+                     re.MULTILINE)
