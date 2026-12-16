@@ -22,6 +22,10 @@ DX_SESSION_EXP_FILE="$SCRIPT_DIR/.local/dev-session.exp"
 # The lowest SDK (base image) the developer mode works with: the relay pairing came in 7.2.0, the
 # session's cockpit_api_url (the guard's DEV_COCKPIT_URL_MISMATCH check) in 7.3.0.
 DX_DEV_MIN_SDK="7.3.0"
+# The oldest Docker Compose that reads docker-compose.local.yml: 2.24.0 first reads the env_file
+# entry form "- path: ... / required: false". An older one fails the start with "env_file.1 must
+# be a string" (2026-12-16, a new developer's machine). One floor: the doctor and every start.
+DX_MIN_COMPOSE="2.24.0"
 # The keys the developer overlay (dev_session.sh dev_session_write_overlay) sets for the backend: a
 # .env line for one of them is ignored. tests/test_dev_dx.py fails when the overlay sets a key that
 # is not here.
@@ -263,6 +267,26 @@ dx_version_ge() {
   [ "$1" = "${h[0]}.${h[1]}.${h[2]}" ] || [ "$2" != "${w[0]}.${w[1]}.${w[2]}" ]
 }
 
+# 0 when Compose version $1 ("2.29.7", "v2.24.0-desktop.1") is at least DX_MIN_COMPOSE. Only
+# X.Y.Z counts: a vendor suffix is not a pre-release.
+dx_compose_ok() {
+  local base
+  base="$(_dx_base "${1#v}")" || return 1
+  dx_version_ge "${base// /.}" "$DX_MIN_COMPOSE"
+}
+
+dx_compose_too_old() {
+  echo "COMPOSE_TOO_OLD: Docker Compose $1 is older than $DX_MIN_COMPOSE, which this app needs. Fix: update Docker Desktop / OrbStack, or on Linux the docker-compose-plugin package (sudo apt-get install --only-upgrade docker-compose-plugin), then: docker compose version"
+}
+
+# The start's check (dev.sh check_docker): refuse an old Compose by name before compose runs.
+dx_require_compose() {
+  local v
+  v="$(docker compose version --short 2>/dev/null)" \
+    || { error "COMPOSE_MISSING: docker compose v2 is missing: install the compose plugin"; return 1; }
+  dx_compose_ok "$v" || { error "$(dx_compose_too_old "$v")"; return 1; }
+}
+
 # Docker, compose, the architectures and ghcr. Returns 1 when the daemon does not answer.
 _dx_doctor_docker() {
   local to="" ver v img arches host
@@ -272,7 +296,9 @@ _dx_doctor_docker() {
   ver="$($to docker version --format '{{.Server.Version}} {{.Server.Arch}}' 2>/dev/null)" \
     || { _dx_check FAIL docker "the daemon does not answer: start Docker Desktop / OrbStack (Linux: sudo systemctl start docker)"; return 1; }
   _dx_check ok docker "server ${ver%% *} (${ver#* })"
-  if v="$(docker compose version --short 2>/dev/null)"; then _dx_check ok compose "$v"
+  if v="$(docker compose version --short 2>/dev/null)"; then
+    if dx_compose_ok "$v"; then _dx_check ok compose "$v"
+    else _dx_check FAIL compose "$(dx_compose_too_old "$v")"; fi
   else _dx_check FAIL compose "docker compose v2 is missing: install the compose plugin"; fi
   img="$(awk '/BASE_IMAGE:[[:space:]]*ghcr\.io/{print $2; exit}' "$COMPOSE_FILE")"
   # -v: a one-platform image (no manifest list) names its platform only in the verbose form.

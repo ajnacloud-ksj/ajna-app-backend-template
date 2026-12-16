@@ -211,6 +211,7 @@ check_docker() {
     error "Docker daemon not responding. Start/restart OrbStack (or Docker Desktop) and retry."
     exit 1
   fi
+  dx_require_compose || exit 1
 }
 
 # Log Docker into ghcr.io so the PRIVATE ajna-lambda-base image can be pulled for the
