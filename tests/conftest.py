@@ -18,14 +18,12 @@ import pytest
 # Ensure src is importable
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-# Force cognito auth mode for tests. The SDK auth handler defaults AUTH_MODE to
-# 'local' (handlers/auth.py), which skips token verification and returns a fixed
-# local user — so the mock_cognito_pool() path (real token verification against a
-# test JWKS) is only exercised in cognito mode. pytest does not load .env, so we set
-# it here before any handler module is imported. The COGNITO_* values are
-# placeholders; boto3 and the JWKS fetch are mocked, so they are never used for real
-# calls — they only need to be present.
-os.environ["AUTH_MODE"] = "cognito"
+# Declare the cognito login brick for tests (AJNA_LOGIN_ADAPTER: the SDK has no default brick
+# and no AUTH_MODE alias, ajna-cloud-sdk#832), so the mock_cognito_pool() path (real token
+# verification against a test JWKS) runs. pytest does not load .env, so it is set here before
+# any handler module is imported. The COGNITO_* values are placeholders; boto3 and the JWKS
+# fetch are mocked, so they are never used for real calls; they only need to be present.
+os.environ["AJNA_LOGIN_ADAPTER"] = "cognito"
 os.environ.setdefault("COGNITO_REGION", "ap-south-1")
 os.environ.setdefault("COGNITO_CLIENT_ID", "test-client-id")
 os.environ.setdefault("COGNITO_USER_POOL_ID", "test-pool-id")
