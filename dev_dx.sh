@@ -21,8 +21,11 @@ DX_PROC_VERSION="${DX_PROC_VERSION:-/proc/version}"
 DX_SESSION_EXP_FILE="$SCRIPT_DIR/.local/dev-session.exp"
 # The lowest SDK (base image) the developer mode works with: the relay pairing came in 7.2.0, the
 # session's cockpit_api_url (the guard's DEV_COCKPIT_URL_MISMATCH check) in 7.3.0, the developer's
-# data branch (the token's mode and area, the branch tools of dev_branch.sh) in 8.1.0.
-DX_DEV_MIN_SDK="8.1.0"
+# data branch (the token's mode and area, the branch tools of dev_branch.sh) in 8.1.0, and
+# ajna_cloud.jwt_verify (SDK #939) in 8.3.0: the backend's sign-in verifies id tokens with it, so an
+# 8.1.0 or 8.2.x backend refuses every sign-in (issue #138). The compose's BASE_IMAGE pin must be
+# AT OR ABOVE this floor (tests/test_sdk_pin_floor.py); the fleet bump owns that line.
+DX_DEV_MIN_SDK="8.3.0"
 # The oldest Docker Compose that reads docker-compose.local.yml: 2.24.0 first reads the env_file
 # entry form "- path: ... / required: false". An older one fails the start with "env_file.1 must
 # be a string" (2026-12-16, a new developer's machine). One floor: the doctor and every start.

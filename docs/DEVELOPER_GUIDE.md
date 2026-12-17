@@ -56,7 +56,8 @@ The app team sets these files once. Until they do, the developer mode refuses to
 | `.ajna/app-name` | The app's registry id, one line. | `APP_NAME_NOT_SET`, `APP_NAME_FILE_INVALID`, `APP_NAME_INVALID` |
 | `.ajna/dev-door-zones` | The zones a door can use, one per line. | `DEV_DOOR_ZONE_REFUSED` |
 
-The SDK in the app's base image must be version 8.1.0 or later. `doctor --developer` checks it.
+The SDK in the app's base image must be version 8.3.0 or later (8.3.0 has `ajna_cloud.jwt_verify`, which the sign-in
+needs). `doctor --developer` checks it.
 
 ---
 
@@ -393,7 +394,7 @@ Each line starts with `ok`, `WARN` or `FAIL`. The labels are:
 | `port` | The default ports are free, or a developer session of this checkout uses them. |
 | `tools` | Required command-line tools exist. |
 | `opener` | A command opens the browser. Without one, `dev.sh` prints the address. |
-| `sdk` | The base image's SDK is 8.1.0 or later. |
+| `sdk` | The base image's SDK is 8.3.0 or later. |
 | `branch` | The SDK in the backend image has the developer branch tools. A WARN means the image is not built yet. |
 | `.env` | No key is refused or ignored in the developer mode. |
 
@@ -488,7 +489,7 @@ in brackets after `Developer session (`.
 | `DEV_PORT_REFUSED` | No free port near the defaults, or the two port variables are equal. | Set `AJNA_DEV_PORT_BACKEND` and `AJNA_DEV_PORT_UI` to two different numbers. |
 | `DEV_BASE_IMAGE_REFUSED` | `AJNA_DEV_BASE_IMAGE` is not an image reference. | Use `name[:tag][@sha256:digest]`. |
 | `DEV_BASE_IMAGE` (WARN) | The backend builds on `AJNA_DEV_BASE_IMAGE`, not the compose base image. | Check that this is intended. |
-| `DEV_SDK_TOO_OLD` | The base image has an SDK older than 8.1.0. | Update `BASE_IMAGE` in `docker-compose.local.yml`. Run `./dev.sh build backend`. |
+| `DEV_SDK_TOO_OLD` | The base image has an SDK older than 8.3.0. | Update `BASE_IMAGE` in `docker-compose.local.yml`. Run `./dev.sh build backend`. |
 | `DEV_BACKEND_EXITING` | The backend container exits at start. The last error lines follow. | Read the lines. Run `./dev.sh logs backend --errors`. |
 | `DEV_BACKEND_NOT_FOUND` | No backend container is active. | Run `docker ps -a`, then `./dev.sh logs backend`. |
 | `DEV_BACKEND_NOT_RUNNING` | The backend container is not in the state 'running'. | Run `./dev.sh logs backend`. |

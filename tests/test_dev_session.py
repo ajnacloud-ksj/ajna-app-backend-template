@@ -1576,8 +1576,9 @@ def test_a_backend_that_stops_while_the_start_waits_shows_its_last_error(tmp_pat
 
 # ── 3d. developer mode needs an SDK that has it ────────────────────────────────────────────────
 
-# 7.2.0 added developer mode; 7.3.0 the session's cockpit_api_url; 8.1.0 the developer's data branch.
-DEVELOPER_SDK_FLOOR = (8, 1, 0)
+# 7.2.0 added developer mode; 7.3.0 the session's cockpit_api_url; 8.1.0 the developer's data branch;
+# 8.3.0 ajna_cloud.jwt_verify (SDK #939), which the sign-in needs.
+DEVELOPER_SDK_FLOOR = (8, 3, 0)
 
 
 def test_the_local_base_image_carries_an_sdk_with_developer_mode():
@@ -1601,7 +1602,9 @@ def test_developer_mode_refuses_by_name_an_image_without_it():
     # session's branch; an older SDK would send every call to the shared namespace.
     assert "import ajna_cloud.dev_branch_files" in block
     assert "import ajna_cloud.developer_bricks" not in block
-    assert "DEV_SDK_TOO_OLD" in block and "needs 8.1.0 or later" in block
+    # 8.3.0: ajna_cloud.jwt_verify (SDK #939). An older SDK cannot verify a sign-in id token.
+    assert "import ajna_cloud.jwt_verify" in block
+    assert "DEV_SDK_TOO_OLD" in block and "needs 8.3.0 or later" in block
     assert block.index("DEV_SDK_TOO_OLD") < block.index("dev_session_wait")
 
 
