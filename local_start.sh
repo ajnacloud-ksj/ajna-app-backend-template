@@ -74,11 +74,13 @@ fi
 # Developer mode: wait for the first session file that dev.sh streams into the tmpfs on docker
 # exec stdin, BEFORE the app or any command starts.
 if [ "${AJNA_DEVELOPER_MODE:-}" = "on" ]; then
-  # The image's SDK must have developer mode with the session's cockpit address (ajna-cloud >=
-  # 7.3.0). 7.2.0 takes COCKPIT_API_URL unchecked; older SDKs ignore the setting and read the
-  # kit's bricks from .env, so they would fail later with an unclear error.
-  if ! python -c "from ajna_cloud.developer_guard import COCKPIT_MISMATCH" 2>/dev/null; then
-    echo "DEV_SDK_TOO_OLD: the image's ajna-cloud SDK has no developer mode with the session's cockpit address (needs 7.3.0 or later); the compose's BASE_IMAGE is too old: refused" >&2
+  # The image's SDK must have developer mode with the session's cockpit address (7.3.0), the
+  # developer's data branch (8.1.0) and the id token check of the sign-in (ajna_cloud.jwt_verify,
+  # 8.3.0; dev_dx.sh DX_DEV_MIN_SDK). 7.2.0 takes COCKPIT_API_URL unchecked; an SDK before 8.1.0
+  # does not keep its data calls to the session's branch; one before 8.3.0 refuses every sign-in;
+  # older SDKs ignore the setting and read the kit's bricks from .env (an unclear later error).
+  if ! python -c "from ajna_cloud.developer_guard import COCKPIT_MISMATCH; import ajna_cloud.dev_branch_files; import ajna_cloud.jwt_verify" 2>/dev/null; then
+    echo "DEV_SDK_TOO_OLD: the image's ajna-cloud SDK cannot run the developer mode (data branches and id token checks; needs 8.3.0 or later); the compose's BASE_IMAGE is too old: refused" >&2
     exit 1
   fi
   . /var/task/local_dev_session.sh

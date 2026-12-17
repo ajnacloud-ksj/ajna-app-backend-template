@@ -20,8 +20,12 @@ DX_PROC_VERSION="${DX_PROC_VERSION:-/proc/version}"
 # shellcheck disable=SC2034  # dev_session.sh writes and reads it
 DX_SESSION_EXP_FILE="$SCRIPT_DIR/.local/dev-session.exp"
 # The lowest SDK (base image) the developer mode works with: the relay pairing came in 7.2.0, the
-# session's cockpit_api_url (the guard's DEV_COCKPIT_URL_MISMATCH check) in 7.3.0.
-DX_DEV_MIN_SDK="7.3.0"
+# session's cockpit_api_url (the guard's DEV_COCKPIT_URL_MISMATCH check) in 7.3.0, the developer's
+# data branch (the token's mode and area, the branch tools of dev_branch.sh) in 8.1.0, and
+# ajna_cloud.jwt_verify (SDK #939) in 8.3.0: the backend's sign-in verifies id tokens with it, so an
+# 8.1.0 or 8.2.x backend refuses every sign-in (issue #138). The compose's BASE_IMAGE pin must be
+# AT OR ABOVE this floor (tests/test_sdk_pin_floor.py); the fleet bump owns that line.
+DX_DEV_MIN_SDK="8.3.0"
 # The oldest Docker Compose that reads docker-compose.local.yml: 2.24.0 first reads the env_file
 # entry form "- path: ... / required: false". An older one fails the start with "env_file.1 must
 # be a string" (2026-12-16, a new developer's machine). One floor: the doctor and every start.
@@ -71,10 +75,12 @@ dx_mode_label() {
 # The box at the end of a start: title, UI URL, backend URL, backend health, session line (or "").
 dx_summary_box() {
   local lines=("" "$DX_RULE" "  $PROJECT_NAME: $1" "  UI       $2" "  Backend  $3  ($4)")
-  [ -z "${5:-}" ] || lines+=("  Session  $5")
+  local stop="./dev.sh stop"
+  # A developer session: stop keeps the sign-in, signout ends it.
+  [ -z "${5:-}" ] || { lines+=("  Session  $5"); stop="./dev.sh stop   (keeps your sign-in; end it: ./dev.sh signout)"; }
   lines+=("  Logs     ./dev.sh logs   (errors: ./dev.sh logs --errors; follow: ./dev.sh logs -f)"
           "  Status   ./dev.sh status   (checks: ./dev.sh doctor)"
-          "  Stop     ./dev.sh stop" "$DX_RULE")
+          "  Stop     $stop" "$DX_RULE")
   dx_tell "${lines[@]}"
 }
 
@@ -413,7 +419,31 @@ dx_doctor() {
   fi
   _dx_doctor_tools "$mode"
   _dx_doctor_sdk "$mode"
+  # The SDK's developer branch tools in the backend image (dev_branch.sh).
+  if [ "$mode" = developer ]; then dev_branch_doctor; fi
   _dx_doctor_env "$mode"
   if [ "$DX_DOCTOR_FAILS" -gt 0 ]; then echo "Result: $DX_DOCTOR_FAILS FAIL line(s) above: fix them, then ./dev.sh doctor again"; return 1; fi
   echo "Result: ok"
+}
+
+# ── a stopped developer session (dev_session.sh writes and clears the marker) ─────────────────
+# This checkout's developer session was stopped with `./dev.sh stop` and no start came since.
+dev_session_stopped() {
+  [ -f "$DEV_SESSION_STOPPED_FILE" ] && ! dev_session_active
+}
+
+# A start (the developer mode or the kit) ends the "stopped" state of the checkout.
+dev_session_forget_stopped() {
+  rm -f "$DEV_SESSION_STOPPED_FILE"
+}
+
+# db-setup and reset-db after a stop: REFUSED by name, one line, nothing run. They work on the
+# developer's branch only while the session runs (the new token goes to the running backend and
+# the seed runs in it), and they must never take the kit path in a developer checkout
+# (reset-db there deletes the local data service's volumes). $1: the command.
+dev_session_stopped_refusal() {
+  local door
+  door="$(cat "$DEV_SESSION_STOPPED_FILE" 2>/dev/null || true)"
+  error "DEV_SESSION_STOPPED: $1 did nothing: this checkout's developer session is stopped (your sign-in is kept). For your branch: ./dev.sh start --developer=${door:-<door>}, then ./dev.sh $1. For the local kit instead: ./dev.sh start, then ./dev.sh $1"
+  return 1
 }

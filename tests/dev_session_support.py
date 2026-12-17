@@ -20,8 +20,8 @@ SESSION_LIB = ROOT / "dev_session_lib.sh"
 
 
 def session_text() -> str:
-    """Both files of the developer mode, as one text."""
-    return SESSION_SH.read_text() + SESSION_LIB.read_text()
+    """The files of the developer mode (session, lib, door checks), as one text."""
+    return SESSION_SH.read_text() + SESSION_LIB.read_text() + (ROOT / "dev_door.sh").read_text()
 PLATFORM_SH = ROOT / "dev_platform.sh"
 BASH = shutil.which("bash") or ""
 OPENSSL = shutil.which("openssl") or ""
@@ -112,7 +112,9 @@ def harness(tmp_path: Path, body: str, *, env: dict | None = None,
 def use_stub(port: int) -> str:
     """Shell lines: the door (its host is what the signature names), with the stub as the server."""
     return (f'dev_session_door "{DOOR}"\nDEV_SESSION_BASE_URL="http://127.0.0.1:{port}"\n'
-            'DEV_SESSION_CURL_PROTO="=http"\ndev_session_key')
+            'DEV_SESSION_CURL_PROTO="=http"\ndev_session_key\n'
+            # A start stores the data mode beside the session before anything asks for a token.
+            'dev_branch_store')
 
 
 _STUB = r"""

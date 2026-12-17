@@ -192,7 +192,7 @@ _TEST_JWKS_URL = f"{_TEST_ISSUER}/.well-known/jwks.json"
 def _make_test_signing_key():
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
-    from jose import jwk
+    from jwt.algorithms import RSAAlgorithm
 
     private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     private_pem = private_key.private_bytes(
@@ -200,11 +200,8 @@ def _make_test_signing_key():
         serialization.PrivateFormat.PKCS8,
         serialization.NoEncryption(),
     ).decode()
-    public_pem = private_key.public_key().public_bytes(
-        serialization.Encoding.PEM,
-        serialization.PublicFormat.SubjectPublicKeyInfo,
-    ).decode()
-    public_jwk = {**jwk.construct(public_pem, "RS256").to_dict(), "kid": _TEST_KID, "use": "sig"}
+    # PyJWT, the SDK's one JWT library from 8.3.0 (ajna_cloud.jwt_verify); python-jose is gone.
+    public_jwk = {**RSAAlgorithm.to_jwk(private_key.public_key(), as_dict=True), "alg": "RS256", "kid": _TEST_KID, "use": "sig"}
     return private_pem, {"keys": [public_jwk]}
 
 
@@ -214,11 +211,11 @@ _TEST_PRIVATE_PEM, _TEST_JWKS = _make_test_signing_key()
 def _jwt(claims: Dict[str, Any]) -> str:
     import time
 
-    from jose import jwt as jose_jwt
+    import jwt
 
     now = int(time.time())
     base = {"iss": _TEST_ISSUER, "iat": now, "exp": now + 3600}
-    return jose_jwt.encode({**base, **claims}, _TEST_PRIVATE_PEM, algorithm="RS256",
+    return jwt.encode({**base, **claims}, _TEST_PRIVATE_PEM, algorithm="RS256",
                            headers={"kid": _TEST_KID})
 
 

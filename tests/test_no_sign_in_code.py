@@ -24,6 +24,7 @@ ROUTES = app_module.router.route_table
 REMOVED_SIGN_IN_ROUTES = frozenset({
     ("POST", "/v1/auth/login"),
     ("POST", "/v1/auth/refresh"),
+    ("POST", "/v1/auth/oidc/token"),   # the body-driven code exchange (SDK 8.4, #973 review H1)
     ("POST", "/v1/auth/mfa"),
     ("POST", "/v1/auth/new-password"),
     ("POST", "/v1/auth/mfa/enroll"),
@@ -51,7 +52,6 @@ def test_the_org_door_sign_in_stays_the_sdk_handlers():
 
     assert ROUTES[("GET", "/v1/auth/oidc/start")] is oidc_bff.oidc_start
     assert ROUTES[("GET", "/v1/auth/oidc/callback")] is oidc_bff.oidc_callback
-    assert ROUTES[("POST", "/v1/auth/oidc/token")] is oidc_session.oidc_token
     assert ROUTES[("POST", "/v1/auth/oidc/refresh")] is oidc_session.oidc_refresh
 
 

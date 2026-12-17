@@ -132,9 +132,19 @@ jobs:
           echo "$(pyenv prefix "$PYTHON_312_VERSION")/bin" >> "$GITHUB_PATH"
           echo "PYTHON_312_VERSION=$PYTHON_312_VERSION arch=$(uname -m)"
 
-      - name: ci/test.sh (capability_gen --check, then pytest)
+      - name: The pull request's base branch (for the schema gate)
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_BRANCH: ${{ github.base_ref }}
+        run: |
+          git fetch --no-tags --depth=1 origin "$BASE_BRANCH"
+          git rev-parse --verify "origin/$BASE_BRANCH^{commit}"
+
+      - name: ci/test.sh (capability_gen --check, the schema gate, then pytest)
         env:
           CA_INDEX_URL: ${{ steps.ca.outputs.index_url }}
+          # The schema gate (ci/schema_compat.py) compares src/schemas with the base branch.
+          SCHEMA_BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || 'none' }}
           # Dummy AWS settings: the tests must never reach a real account.
           AWS_DEFAULT_REGION: ap-south-1
           AWS_ACCESS_KEY_ID: testing

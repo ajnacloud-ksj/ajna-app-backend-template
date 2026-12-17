@@ -48,7 +48,7 @@ def _sh(value: str) -> str:
     return "'" + value.replace("'", "'\\''") + "'"
 
 
-def _setup(tmp_path: Path, *, compose_tag: str = "py312-7.3.0", env_text: str = "TENANT_ID=acme\n") -> Path:
+def _setup(tmp_path: Path, *, compose_tag: str = "py312-8.3.0", env_text: str = "TENANT_ID=acme\n") -> Path:
     fake = tmp_path / "fake"
     fake.mkdir(parents=True, exist_ok=True)
     bindir = tmp_path / "bin"
@@ -74,6 +74,7 @@ def _run(tmp_path: Path, body: str, *, env: dict | None = None, path_extra: str 
         'error() { echo "ERROR $*" >&2; }', 'info() { echo "INFO $*"; }', 'warn() { echo "WARN $*" >&2; }',
         # What dev.sh / dev_session.sh give dev_dx.sh: overridden per test when it matters.
         "dev_session_active() { [ -n \"${FAKE_DEV_ACTIVE:-}\" ]; }",
+        "dev_branch_doctor() { :; }",   # dev_branch.sh's check of the backend image (its own tests)
         "_dev_port_busy() { case \" ${FAKE_BUSY_PORTS:-} \" in *\" $1 \"*) return 0 ;; esac; return 1; }",
         'DEV_SESSION_ENV_REFUSED="COCKPIT_APP_CREDENTIAL AJNA_ORIGIN_VERIFY_SECRET AUTH_MODE"',
         "DEV_SESSION_DEFAULT_PORT_BACKEND=8000", "DEV_SESSION_DEFAULT_PORT_UI=5173",
@@ -316,7 +317,7 @@ def test_doctor_on_a_good_machine_passes(tmp_path):
     assert "FAIL" not in out.stdout
     assert re.search(r"ok\s+docker\s+.*27\.3\.1", out.stdout), out.stdout
     assert re.search(r"ok\s+opener\s+xdg-open", out.stdout), out.stdout
-    assert re.search(r"ok\s+sdk\s+.*7\.3\.0", out.stdout), out.stdout
+    assert re.search(r"ok\s+sdk\s+.*8\.3\.0", out.stdout), out.stdout
 
 
 @needs_bash
@@ -348,21 +349,38 @@ def test_doctor_fails_when_docker_does_not_answer(tmp_path):
 
 
 @needs_bash
-def test_doctor_in_developer_mode_fails_an_sdk_below_7_3_0(tmp_path):
-    # 7.2.0 has developer mode but not the session's cockpit_api_url (ajna-cloud-sdk #897, 7.3.0).
-    _good_machine(_setup(tmp_path, compose_tag="py312-7.2.0"))
+@pytest.mark.parametrize("old", ["7.3.0", "8.1.0", "8.2.9", "8.3.0.dev3"])
+def test_doctor_in_developer_mode_fails_an_sdk_below_8_3_0(tmp_path, old):
+    # 8.3.0 is the first SDK with ajna_cloud.jwt_verify (SDK #939): the sign-in needs it. 8.1.0
+    # has the data branch but cannot verify id tokens.
+    _good_machine(_setup(tmp_path, compose_tag=f"py312-{old}"))
     out = _doctor(tmp_path, "--developer")
     assert out.returncode == 1
-    assert re.search(r"FAIL\s+sdk\s+.*7\.2\.0.*7\.3\.0", out.stdout), out.stdout
+    assert re.search(rf"FAIL\s+sdk\s+.*{re.escape(old)}.*8\.3\.0", out.stdout), out.stdout
 
 
 def test_one_developer_sdk_floor_in_doctor_start_check_and_compose():
     floor = re.search(r'^DX_DEV_MIN_SDK="([0-9.]+)"', DX_SH.read_text(encoding="utf-8"), re.MULTILINE)
-    assert floor and floor.group(1) == "7.3.0", floor
+    assert floor and floor.group(1) == "8.3.0", floor
     start = (ROOT / "local_start.sh").read_text(encoding="utf-8")
-    assert "needs 7.3.0 or later" in start
-    compose = (ROOT / "docker-compose.local.yml").read_text(encoding="utf-8")
-    assert "ajna-lambda-base:py312-7.3.0" in compose
+    assert "needs 8.3.0 or later" in start and "8.1.0 or later" not in start
+    # The compose pin is AT OR ABOVE the floor, never equal to it: the fleet bump owns each app's
+    # BASE_IMAGE line, and the parity check masks it (issue #138).
+    assert compose_pin() >= (*(int(x) for x in floor.group(1).split(".")), 1), compose_pin()
+
+
+#: The compose's BASE_IMAGE line: the app's SDK pin. A pre-release (X.Y.Z.devN, X.Y.ZrcN) is BELOW
+#: X.Y.Z, as dev_dx.sh dx_version_ge reads it.
+_PIN = re.compile(r"^\s*BASE_IMAGE:\s*ghcr\.io/ajnacloud-ksj/ajna-lambda-base:py312-(\d+)\.(\d+)\.(\d+)(\S*)\s*$", re.M)
+
+
+def compose_pin(text: str | None = None) -> tuple[int, int, int, int]:
+    """(X, Y, Z, 1) for a release, (X, Y, Z, 0) for a pre-release: compare with floor + (1,)."""
+    text = (ROOT / "docker-compose.local.yml").read_text(encoding="utf-8") if text is None else text
+    found = _PIN.findall(text)
+    assert len(found) == 1, f"one BASE_IMAGE pin expected, found {len(found)}"
+    x, y, z, pre = found[0]
+    return int(x), int(y), int(z), 0 if pre else 1
 
 
 @needs_bash

@@ -71,6 +71,8 @@ def _head(app: Path, tmp_path: Path) -> list[str]:
     return [
         "set -euo pipefail", 'info() { echo "INFO $*"; }', 'warn() { echo "WARN $*" >&2; }',
         'error() { echo "ERROR $*" >&2; }', 'PROJECT_NAME="acme"', f'SCRIPT_DIR="{app}"',
+        # A kit start in a checkout with no developer session (dev_session.sh is not loaded).
+        "dev_session_active() { return 1; }", "dev_session_forget_stopped() { :; }",
         f'BACKEND_ENV="{app}/.env"', f'BACKEND_ENV_EXAMPLE="{app}/.env.example"',
         f'UI_DIR="{ui}"', f'UI_ENV="{ui}/.env"', f'UI_ENV_EXAMPLE="{ui}/.env.example"',
         f'SETUP_MARKER="{app}/.db_setup_done"', 'DB_SETUP_RUNNERS_LINE="db setup"',
