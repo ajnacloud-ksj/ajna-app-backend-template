@@ -47,7 +47,8 @@ def _answer(blob: str, **over) -> dict:
 
 
 def _shared(blob: str, **over) -> dict:
-    return _answer(blob, **{"mode": "shared", "area": None, "schema_hash": None, **over})
+    """A shared-mode answer as the relay gives it (SDK 6fecd707): the developer marker, no area."""
+    return _answer(blob, **{"mode": "shared", "area": None, "schema_hash": None, "developer_purpose": True, **over})
 
 
 def _files_line(schema_hash: str, capabilities: dict | None = None, tables: int = 1) -> str:
@@ -157,6 +158,39 @@ def test_a_shared_answer_with_a_branch_field_is_refused(tmp_path, relay, over):
     out = harness(tmp_path, "\n".join([use_stub(r.port), _stored(tmp_path, _blob()), "dev_branch_choose shared ''",
                                        'dev_session_token || echo "RC=$?"']))
     assert "RC=3" in out.stdout and "DEV_ANSWER_NOT_FOR_THIS_MODE" in out.stderr
+
+
+# ── contract §1, §1a: a shared answer carries the developer marker; a branch answer its area ──
+
+def test_a_shared_answer_with_the_developer_marker_is_taken(tmp_path, relay):
+    r = relay({TOKEN: [[200, _shared(_blob())]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), _stored(tmp_path, _blob()), "dev_branch_choose shared ''",
+                                       'dev_session_token; echo "RC=$? MODE=$DEV_SESSION_MODE"']))
+    assert "RC=0 MODE=shared" in out.stdout, out.stderr
+
+
+@pytest.mark.parametrize("purpose", [None, False, "true", 1], ids=["absent", "false", "a-string", "a-number"])
+def test_a_shared_answer_without_the_developer_marker_is_refused_by_name(tmp_path, relay, purpose):
+    r = relay({TOKEN: [[200, _shared(_blob(), developer_purpose=purpose)]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), _stored(tmp_path, _blob()), "dev_branch_choose shared ''",
+                                       'dev_session_token || echo "RC=$?"', 'echo "ANSWER=[$DEV_SESSION_ANSWER]"']))
+    assert "RC=3" in out.stdout and "DEV_ANSWER_NOT_DEVELOPER_PURPOSE" in out.stderr, out.stdout + out.stderr
+    assert "ANSWER=[]" in out.stdout          # nothing goes to the backend
+
+
+def test_a_shared_answer_with_the_marker_twice_is_refused(tmp_path):
+    raw = '{"mode": "shared", "developer_purpose": true, "developer_purpose": true}'
+    out = harness(tmp_path, f"_dev_answer_mode '{raw}' shared || echo \"RC=$?\"")
+    assert "RC=1" in out.stdout and "DEV_ANSWER_NOT_DEVELOPER_PURPOSE" in out.stderr, out.stdout + out.stderr
+
+
+def test_a_branch_answer_carries_its_area_and_no_marker_and_is_taken(tmp_path, relay):
+    answer = _answer(_blob())
+    assert "developer_purpose" not in answer and answer["area"] == AREA
+    r = relay({TOKEN: [[200, answer]]})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), _stored(tmp_path, _blob()),
+                                       'dev_session_token; echo "RC=$? AREA=$DEV_SESSION_AREA"']))
+    assert f"RC=0 AREA={AREA}" in out.stdout, out.stderr
 
 
 def test_a_view_as_answer_for_another_role_is_refused(tmp_path, relay):

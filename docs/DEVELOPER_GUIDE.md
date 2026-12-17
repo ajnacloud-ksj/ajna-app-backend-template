@@ -454,6 +454,7 @@ in brackets after `Developer session (`.
 | `AS_ROLE_LOCAL_ONLY` | `--as` was used with the shared data. | Remove `--shared`, or remove `--as`. |
 | `dev_request_malformed` | This `dev.sh` and the deployed dev app do not match. | Tell the platform operator. |
 | `DEV_ANSWER_NOT_FOR_THIS_MODE` | The relay answer is not for the data mode you asked for. Nothing was kept. | Run the start again. |
+| `DEV_ANSWER_NOT_DEVELOPER_PURPOSE` | A shared-mode answer does not carry `developer_purpose: true`, so it is not a developer token. Nothing was kept. | Tell the platform team: the cockpit's relay can be older than your `dev.sh`. Work in your branch until it is fixed. |
 | `DEV_ANSWER_MALFORMED` | The relay answer is not in the expected form. Nothing was kept. | Run the start again. If it stays, tell the platform operator. |
 | `DEV_REQUEST_TOO_LARGE` | The schema files are larger than the relay accepts. | Reduce the schema size. |
 | `DEV_SCHEMA_OTHER_CHECKOUT` | Another checkout of the app runs on the same branch. | Run `./dev.sh stop` in the other checkout. |

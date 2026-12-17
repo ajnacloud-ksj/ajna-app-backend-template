@@ -26,6 +26,9 @@ DEV_SESSION_AS_ROLE_RE='^[a-z0-9][a-z0-9_-]{0,63}$'
 DEV_SESSION_F_AREA="area"                  # the branch: <the app's namespace>__dev_<8 hex>
 DEV_SESSION_AREA_INFIX="__dev_"
 DEV_SESSION_F_SCHEMA_HASH="schema_hash"    # 64 hex, or "" when nothing was applied
+# A shared-mode answer carries developer_purpose: true, a branch answer its area (multi-role
+# contract §1, §1a: a caller that does not find the marker must refuse the token).
+DEV_SESSION_F_DEVELOPER_PURPOSE="developer_purpose"
 # schema/apply: body {blob, schemas, capabilities?}, up to DEV_SESSION_SCHEMA_BODY_MAX bytes. The
 # blob is NOT rotated. Answer: {area, complete, changes, menu, schema_hash, swap_again,
 # unchecked_types, help?}. Not complete: send the same apply again. swap_again: a new token.
@@ -570,6 +573,11 @@ _dev_answer_mode() {
   if [ "$asked" = "$DEV_SESSION_MODE_SHARED" ]; then
     if [ "$n_area$n_hash$n_as" != "000" ]; then
       error "DEV_ANSWER_NOT_FOR_THIS_MODE: the relay's answer for the shared dev data names a branch; nothing kept"
+      return 1
+    fi
+    if [ "$(printf '%s\n' "$body" | _dev_json_count "$DEV_SESSION_F_DEVELOPER_PURPOSE")" != "1" ] \
+       || [ "$(printf '%s' "$body" | _dev_json_bool "$DEV_SESSION_F_DEVELOPER_PURPOSE")" != "true" ]; then
+      error "DEV_ANSWER_NOT_DEVELOPER_PURPOSE: the relay's answer for the shared dev data does not carry $DEV_SESSION_F_DEVELOPER_PURPOSE: true once, so it is not a developer token; nothing kept (the cockpit's relay may be older than this dev.sh)"
       return 1
     fi
     DEV_SESSION_AREA=""; DEV_SESSION_SERVER_HASH=""
