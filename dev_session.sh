@@ -5,8 +5,11 @@
 # in cloud dev: the cockpit, the sign-in and the data service. The developer has no AWS access, no
 # kit and no platform checkout (design v3.1; spec 3.4 and 6).
 #
-#   ./dev.sh start --developer                       (the app's own door: .ajna/dev-door)
-#   ./dev.sh start --developer=https://<devorg>.<app>.<zone>
+#   ./dev.sh start --developer=https://<your-organisation>.<app>.<zone>
+#
+# The door is the app address of the developer's OWN organisation (the portal: My account →
+# Computers, or the invitation). No door is committed and there is no default: a start with no
+# door is refused by name (DEVELOPER_DOOR_REQUIRED), before any key and any sign-in.
 #
 # How it works:
 #   * THE MACHINE KEY. One P-256 key for this machine, made here with openssl, owner-only
@@ -156,22 +159,41 @@ _dev_unset_refused() {
   done
 }
 
-# The default door of this app: the one line of its committed door file.
-_dev_default_door() {
-  local line door=""
-  if [ -f "$DEV_SESSION_DOOR_FILE" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-      line="${line//[[:space:]]/}"
-      case "$line" in "" | "#"*) continue ;; esac
-      door="$line"
-      break
-    done < "$DEV_SESSION_DOOR_FILE"
-  fi
-  if [ -z "$door" ] || [ "$door" = "$DEV_SESSION_DOOR_NOT_SET" ]; then
-    error "DEV_DOOR_NOT_SET: this app has no developer door yet: put https://<devorg>.<app>.<zone> in ${DEV_SESSION_DOOR_FILE#"$SCRIPT_DIR/"} (one line, committed), or give --developer=<door>"
-    return 1
-  fi
-  printf '%s\n' "$door"
+# A door file of an older template named ONE organisation for every developer. It is never read.
+# While it is there the start refuses, so a committed door cannot look as if it were in use.
+_dev_no_stale_door_file() {
+  [ -e "$DEV_SESSION_STALE_DOOR_FILE" ] || [ -L "$DEV_SESSION_STALE_DOOR_FILE" ] || return 0
+  error "DEVELOPER_DOOR_FILE_STALE: ${DEV_SESSION_STALE_DOOR_FILE#"$SCRIPT_DIR/"} is no longer read: delete it (git rm ${DEV_SESSION_STALE_DOOR_FILE#"$SCRIPT_DIR/"}) and name your own door with --developer=<door>; refused, nothing started"
+  return 1
+}
+
+# The zones of this app on one line ("a, b"): the lines that _dev_zone_listed takes.
+_dev_zones_shown() {
+  local line out="" label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  [ -f "$DEV_SESSION_ZONES_FILE" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^($label)(\.$label)+$ ]] || continue
+    out="${out:+$out, }$line"
+  done < "$DEV_SESSION_ZONES_FILE"
+  printf '%s\n' "$out"
+}
+
+# A start with no door: there is no default and no guess. The refusal shows the shape of the
+# address with this app's id and this app's zone list; the organisation is the developer's own.
+_dev_door_required() {
+  local app zones address
+  app="$(kit_app)" || return 1
+  zones="$(_dev_zones_shown)"
+  case "$zones" in
+    "") error "DEV_DOOR_ZONE_REFUSED: this app lists no developer zone (${DEV_SESSION_ZONES_FILE#"$SCRIPT_DIR/"}, a committed file); refused, nothing started"
+        return 1 ;;
+    *", "*) address="https://<your-organisation>.$app.<zone> (zone: $zones)" ;;
+    *) address="https://<your-organisation>.$app.$zones" ;;
+  esac
+  error "DEVELOPER_DOOR_REQUIRED: name the address of $app in YOUR organisation (the portal: My account → Computers, or your invitation); refused, nothing started"
+  echo "  Run: ibex login --door $address   then: ibex dev start --developer" >&2
+  echo "  Or:  ./dev.sh start --developer=<that address>" >&2
+  return 1
 }
 
 # The local page's host: <devorg>.<app>-<16 hex>.localhost. The hex is new at each start and the
@@ -604,7 +626,8 @@ dev_session_start() {
   esac
   _dev_no_trace || return 1
   dev_session_bind_check || return 1
-  if [ -z "$door" ]; then door="$(_dev_default_door)" || return 1; fi
+  _dev_no_stale_door_file || return 1
+  [ -n "$door" ] || { _dev_door_required; return 1; }
   dev_session_door "$door" || return 1
   dev_session_ports || return 1
   dev_session_env_check || return 1

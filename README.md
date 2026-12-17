@@ -212,17 +212,18 @@ README one level up for the full add-an-entity cycle.
 ## Developer mode: the app here, the platform in cloud dev
 
 ```bash
-./dev.sh start --developer                                  # the door in .ajna/dev-door
-./dev.sh start --developer=https://<devorg>.<app>.<zone>    # or a door that you name
+./dev.sh start --developer=https://<your-organisation>.<app>.<zone>
 ```
 
 This mode starts only the backend and the UI of this app. The cockpit, the sign-in and the data
 service stay in cloud dev. You need Docker and a browser. You need no AWS access, no kit and no
 platform checkout. `dev_session.sh` and `dev_session_lib.sh` have the details.
 
-- **The door.** `<devorg>` is the developer organisation and `<app>` is this app. Put the door
-  of the app in `.ajna/dev-door` (one line, committed). The zone must be in
-  `.ajna/dev-door-zones` (a committed file of the app). No setting changes that list.
+- **The door.** It is the address of this app in YOUR organisation. The portal (My account →
+  Computers) and your invitation show it. No door is committed: `--developer` with no address is
+  refused (`DEVELOPER_DOOR_REQUIRED`). The zone must be in `.ajna/dev-door-zones` (a committed
+  file of the app). No setting changes that list. The `ibex` CLI uses the same address:
+  `ibex login --door <address>`, then `ibex dev start --developer`.
 - **First start on a computer.** `dev.sh` makes a key for this computer
   (`~/.config/ajna/dev-session/machine.pem`, owner-only). Your sign-in adds the computer. You can
   have 2 computers for an app. To remove an old one, use the portal (My account → Computers), or
@@ -236,7 +237,7 @@ platform checkout. `dev_session.sh` and `dev_session_lib.sh` have the details.
   sealed session stay on this machine, outside every container. A start in a session that is
   active on this machine (a second checkout, a container made again) needs no new sign-in.
 - **Stop.** `./dev.sh stop` stops the containers and ends the session of this machine.
-- **The local page.** Its address is `http://<devorg>.<app>-<16 hex>.localhost:<port>`. The hex
+- **The local page.** Its address is `http://<your-organisation>.<app>-<16 hex>.localhost:<port>`. The hex
   part is new at each start. `dev.sh` prints the address and opens it.
 - **Limits.** The mode publishes on `127.0.0.1` only. It does not go with `--platform` or
   `--local`. Database setup, scheduled jobs and webhooks are not available: test them on the

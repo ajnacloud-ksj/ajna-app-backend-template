@@ -50,6 +50,8 @@ TEMPLATE_URL = "https://github.com/ajnacloud-ksj/ajna-app-backend-template.git"
 PARITY_FILES = ("dev.sh", "dev_platform.sh", "dev_session.sh", "dev_session_lib.sh", "dev_dx.sh", "local_start.sh", "local_kit_key.sh",
                 "local_dev_session.sh", "local_dev.py", "docker-compose.local.yml")
 HOOKS_FILE = "local_dev_hooks.py"
+#: Files an older release shipped and dev.sh no longer reads: drift once the pinned release lacks them.
+RETIRED_FILES = (".ajna/dev-door",)
 PIN_FILE = Path(".ajna") / "template-ref"
 BLOCK_START = "# >>> ajna required (template parity) >>>"
 BLOCK_END = "# <<< ajna required <<<"
@@ -114,6 +116,9 @@ def check(app_dir: Path, template_dir: Path) -> list[str]:
             problems.append(f"{name}: {f} differs from the template release")
     if (template_dir / HOOKS_FILE).is_file() and not (app_dir / HOOKS_FILE).is_file():
         problems.append(f"{name}: {HOOKS_FILE} is missing")
+    for f in RETIRED_FILES:
+        if (app_dir / f).exists() and not (template_dir / f).exists():
+            problems.append(f"{name}: {f} is no longer read: delete it")
     have = {line.strip() for line in _read(app_dir / ".gitignore").splitlines()}
     for line in required_ignores((template_dir / ".gitignore").read_text(encoding="utf-8")):
         if line not in have:
