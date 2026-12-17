@@ -1473,10 +1473,17 @@ cmd_stop() {
 cmd_restart() {
   # Extract the service (first non-flag arg) for stop; forward all args to start
   # so --local / --remote are honored.
-  local svc="" arg
+  local svc="" arg developer="" developer_flag=0
   for arg in "$@"; do
-    case "$arg" in --local|--remote|--platform=*|--developer|--developer=*) ;; *) svc="$arg" ;; esac
+    case "$arg" in
+      --developer=*) developer="${arg#--developer=}"; developer_flag=1 ;;
+      --developer) developer_flag=1 ;;
+      --local|--remote|--platform=*) ;;
+      *) svc="$arg" ;;
+    esac
   done
+  # A developer restart that the start would refuse for its door stops nothing.
+  if [ "$developer_flag" = "1" ]; then dev_session_door_given "$developer" || return 1; fi
   cmd_stop "$svc" || true
   cmd_start "$@"
 }
@@ -1805,8 +1812,9 @@ case "$CMD" in
     echo "  (default 'auto')   Use the local stack when present/cloneable, else remote"
     echo ""
     echo "Developer mode (start/restart): this app's backend and ui only, against cloud dev:"
-    echo "  --developer        The app's own developer door (.ajna/dev-door)."
-    echo "  --developer=https://<devorg>.<app>.<zone>"
+    echo "  --developer=https://<your-organisation>.<app>.<zone>"
+    echo "                     The address you open this app at in your browser, in YOUR organisation."
+    echo "                     No address is committed: --developer alone is refused."
     echo "                     No kit, no AWS access. Each start shows a match number and opens the"
     echo "                     sign-in page: type the number there. Your sign-in adds this computer."
     echo "                     Not with --platform or --local. Loopback only. Ports: 8000 and 5173,"

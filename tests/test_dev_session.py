@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_dev_app_name import _fresh_checkout
 from tests.dev_session_support import (ALPINE_IMAGE, BASH, DOOR, DOOR_HOST, OPENSSL, RELAY, ROOT, SESSION_LIB, SESSION_SH, Relay, canonical,
                                        fingerprint, harness, key_file, public_pem, session_text, use_stub, verifies)
 
@@ -675,7 +676,8 @@ def test_dev_sh_sources_the_developer_mode_and_routes_its_commands():
     assert '. "$SCRIPT_DIR/dev_session.sh"' in text
     assert "if dev_session_active; then dev_session_dc \"$@\"; return; fi" in _dev_function("dc")
     assert "dev_session_stop" in _dev_function("cmd_stop") and "dev_session_status" in _dev_function("cmd_status")
-    assert "--developer=https://<devorg>.<app>.<zone>" in text and "  --developer  " in text    # the help
+    assert "--developer=https://<your-organisation>.<app>.<zone>" in text    # the help
+    assert ".ajna/dev-door)" not in text and "  --developer  " not in text    # no plain form is offered
 
 
 def test_every_endpoint_header_and_field_name_is_defined_once_at_the_top():
@@ -1157,46 +1159,160 @@ def test_each_file_of_the_developer_mode_is_under_the_size_limit():
         assert len(f.read_text().splitlines()) <= 800, f.name
 
 
-# ── fewer steps for the developer: a default door, free ports, a private local host name ──────
-def _door_file(tmp_path: Path, text: str | None) -> None:
-    f = tmp_path / "repo" / ".ajna" / "dev-door"
-    f.parent.mkdir(parents=True, exist_ok=True)
-    if text is not None:
-        f.write_text(text)
+# ── the door is the developer's own: no committed door, free ports, a private local host name ──
+STALE_DOOR_FILE = Path(".ajna") / "dev-door"
+#: A real host label where the organisation goes: a door that names an organisation.
+_ORG_DOOR = r"https://[a-z0-9][a-z0-9-]*\.[a-z0-9][a-z0-9-]*\."
 
 
-def test_start_with_no_door_uses_the_apps_committed_door(tmp_path):
-    (tmp_path / "repo").mkdir()
-    _door_file(tmp_path, f"# the app's developer door\n\n{DOOR}\n")
-    out = harness(tmp_path, 'door="$(_dev_default_door)" && dev_session_door "$door" && echo "DOOR=$DEV_SESSION_DOOR"')
-    assert f"DOOR={DOOR}" in out.stdout, out.stderr
+#: A door file that points at nothing: still a door file of an older template.
+DANGLING = object()
+ACTIVE_MARKER = Path(".local") / "dev-session.active"
 
 
-@pytest.mark.parametrize("text", [None, "", "# only a comment\n", "not-set\n", "# x\nnot-set\n"])
-def test_a_door_file_that_the_app_did_not_set_is_refused_by_name(tmp_path, text):
-    (tmp_path / "repo").mkdir()
-    _door_file(tmp_path, text)
-    out = harness(tmp_path, 'door="$(_dev_default_door)" && echo "GOT $door"')
-    assert "GOT" not in out.stdout and "DEV_DOOR_NOT_SET" in out.stderr and ".ajna/dev-door" in out.stderr
+def _start(tmp_path: Path, args: str = "--developer", *, zone: str = "zone-a5t.example",
+           stale: str | object | None = None, command: str = "start", active: bool = False):
+    """./dev.sh COMMAND ARGS in a fresh checkout of app `acme`, with a fake for every network program."""
+    repo, bin_dir, log = _fresh_checkout(tmp_path)
+    (repo / ".ajna" / "dev-door-zones").write_bytes(f"# the zones\n{zone}\n".encode())
+    if stale is DANGLING:
+        (repo / STALE_DOOR_FILE).symlink_to(repo / "no-such-file-a5t")
+    elif stale is not None:
+        (repo / STALE_DOOR_FILE).write_text(stale, encoding="utf-8")
+    if active:
+        (repo / ACTIVE_MARKER).parent.mkdir()
+        (repo / ACTIVE_MARKER).write_text("https://org-a5t.acme.zone-a5t.example\n", encoding="utf-8")
+    (tmp_path / "home").mkdir()
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path / "home"),
+           "XDG_CONFIG_HOME": str(tmp_path / "cfg"), "TERM": "dumb"}
+    got = subprocess.run([BASH, str(repo / "dev.sh"), command, *args.split()], capture_output=True, text=True,
+                         timeout=60, env=env, cwd=repo, check=False)
+    return got, log
 
 
-@pytest.mark.parametrize("text", ["https://devs.other.example.test\n", "https://devs.acme.evil.test\n"])
-def test_the_committed_door_passes_the_same_checks_as_a_typed_one(tmp_path, text):
-    (tmp_path / "repo").mkdir()
-    _door_file(tmp_path, text)
-    out = harness(tmp_path, 'door="$(_dev_default_door)" && dev_session_door "$door" && echo OK')
-    assert "OK" not in out.stdout and re.search(r"DEV_DOOR_REFUSED|DEV_DOOR_ZONE_REFUSED", out.stderr)
+def _nothing_started(tmp_path: Path, log: Path) -> bool:
+    return not log.exists() and not key_file(tmp_path).exists()
 
 
-def test_the_template_ships_a_door_file_that_is_not_set():
-    lines = [x for x in (ROOT / ".ajna" / "dev-door").read_text().splitlines() if x and not x.startswith("#")]
-    assert lines == ["not-set"]
+@pytest.mark.parametrize("args", ["--developer", "--developer=", "--developer ui"])
+def test_a_plain_developer_start_is_refused_by_name_before_any_sign_in(tmp_path, args):
+    got, log = _start(tmp_path, args)
+    assert got.returncode == 1, got.stdout + got.stderr
+    assert "DEVELOPER_DOOR_REQUIRED" in got.stderr and "nothing started" in got.stderr
+    assert _nothing_started(tmp_path, log), log.read_text() if log.exists() else ""
+
+
+def test_the_refusal_names_the_app_and_the_zone_of_the_repo_and_no_organisation(tmp_path):
+    got, _ = _start(tmp_path)
+    address = "https://<your-organisation>.acme.zone-a5t.example"
+    assert f"ibex login --door {address}" in got.stderr                 # app: .ajna/app-name; zone: the zones file
+    assert "ibex dev start --developer" in got.stderr and "./dev.sh start --developer=<that address>" in got.stderr
+    assert f"the address you open this app at in your browser, {address}; refused" in got.stderr
+    assert "portal" not in got.stderr and "Computers" not in got.stderr    # true today: no screen shows it yet
+    assert not re.search(_ORG_DOOR, got.stderr), got.stderr
+    lines = [re.sub(r"\x1b\[[0-9;]*m", "", x) for x in got.stderr.splitlines() if x.strip()]
+    assert len(lines) == 3 and all(len(x) <= 120 for x in lines[1:]), lines   # the code line and two short lines
+    assert lines[1].startswith("  Run: ") and lines[2].startswith("  Or:  ")
+
+
+def test_the_refusal_lists_every_zone_when_the_repo_has_more_than_one(tmp_path):
+    got, _ = _start(tmp_path, zone="zone-a5t.example\nother-a5t.example")
+    lines = got.stderr.splitlines()
+    assert len(lines) == 4 and "https://<your-organisation>.acme.<zone>" in lines[0]
+    assert "ibex login --door https://<your-organisation>.acme.<zone> " in lines[1]
+    # The list has its own line: never inside a line that the developer copies.
+    assert not any("zone-a5t.example" in x for x in lines[:3])
+    assert lines[3].endswith("zone-a5t.example, other-a5t.example")
+
+
+@pytest.mark.parametrize("zone", ["zone-a5t.example\r", "zone-a5t.example  ", "zone-a5t.example \t\r"])
+def test_a_zone_line_with_a_carriage_return_or_trailing_spaces_is_read(tmp_path, zone):
+    got, _ = _start(tmp_path, zone=zone)
+    assert "https://<your-organisation>.acme.zone-a5t.example; refused" in got.stderr, got.stderr
+    assert "\r" not in got.stderr
+    out = harness(tmp_path, "\n".join([f"printf 'example.test{zone[len('zone-a5t.example'):]}\\n' > \"$DEV_SESSION_ZONES_FILE\"",
+                                       f'dev_session_door "{DOOR}" && echo OK']))
+    assert "OK" in out.stdout, out.stderr
+
+
+@pytest.mark.parametrize("args", ["--developer", "--developer=", "--developer ui"])
+def test_a_refused_restart_keeps_the_session_that_runs(tmp_path, args):
+    got, log = _start(tmp_path, args, command="restart", active=True)
+    assert got.returncode == 1 and "DEVELOPER_DOOR_REQUIRED" in got.stderr, got.stdout + got.stderr
+    assert (tmp_path / "acme-backend" / ACTIVE_MARKER).is_file()      # nothing was stopped
+    assert _nothing_started(tmp_path, log), log.read_text() if log.exists() else ""
+
+
+def test_a_restart_with_a_stale_door_file_keeps_the_session_that_runs(tmp_path):
+    got, log = _start(tmp_path, "--developer=https://org-a5t.acme.zone-a5t.example", command="restart",
+                      active=True, stale="not-set\n")
+    assert got.returncode == 1 and "DEVELOPER_DOOR_FILE_STALE" in got.stderr, got.stdout + got.stderr
+    assert (tmp_path / "acme-backend" / ACTIVE_MARKER).is_file() and _nothing_started(tmp_path, log)
+
+
+def test_a_repo_with_no_listed_zone_is_refused_by_that_name(tmp_path):
+    got, log = _start(tmp_path, zone="# none")
+    assert got.returncode == 1 and "DEV_DOOR_ZONE_REFUSED" in got.stderr and ".ajna/dev-door-zones" in got.stderr
+    assert _nothing_started(tmp_path, log)
+
+
+def test_a_typed_door_starts_as_before(tmp_path):
+    got, log = _start(tmp_path, "--developer=https://org-a5t.acme.zone-a5t.example")
+    out = got.stdout + got.stderr
+    assert "DEVELOPER_DOOR" not in out, out
+    assert log.exists() and log.read_text(encoding="utf-8").startswith("docker"), out   # the first network call
+
+
+@pytest.mark.parametrize("args", ["--developer", "--developer=https://org-a5t.acme.zone-a5t.example"])
+@pytest.mark.parametrize("stale", ["not-set\n", "https://org-a5t.acme.zone-a5t.example\n", "", DANGLING],
+                         ids=["not-set", "a-door", "empty", "dangling-symlink"])
+def test_a_door_file_of_an_older_template_is_refused_and_never_read(tmp_path, args, stale):
+    got, log = _start(tmp_path, args, stale=stale)
+    assert got.returncode == 1, got.stdout + got.stderr
+    assert "DEVELOPER_DOOR_FILE_STALE" in got.stderr and str(STALE_DOOR_FILE) in got.stderr
+    assert "no longer read" in got.stderr and "delete" in got.stderr.lower()
+    assert _nothing_started(tmp_path, log)
+
+
+def test_no_code_of_the_developer_mode_reads_a_door_file():
+    text = session_text() + DEV_SH.read_text()
+    for gone in ("_dev_default_door", "DEV_SESSION_DOOR_FILE", "DEV_DOOR_NOT_SET", "DEV_SESSION_DOOR_NOT_SET"):
+        assert gone not in text, gone
+    # The one mention left is the refusal of a file that is still there (an existence test, no read).
+    uses = [x for x in text.splitlines() if "DEV_SESSION_STALE_DOOR_FILE" in x and not x.lstrip().startswith("#")]
+    assert uses and not any(re.search(r"(cat|read|<|\.)\s.*DEV_SESSION_STALE_DOOR_FILE", x) for x in uses), uses
+
+
+def test_the_template_ships_no_door_file():
+    assert not (ROOT / STALE_DOOR_FILE).exists()
+
+
+def _tracked_files() -> list[Path]:
+    out = subprocess.run(["git", "-C", str(ROOT), "ls-files", "-z"], capture_output=True, check=False)
+    if out.returncode != 0:
+        pytest.skip("not a git checkout: there is no list of tracked files")
+    return [ROOT / name for name in out.stdout.decode("utf-8").split("\0") if name]
+
+
+def test_no_tracked_file_holds_a_full_developer_door():
+    zones = [x for x in (ROOT / ".ajna" / "dev-door-zones").read_text().splitlines() if x and not x.startswith("#")]
+    door = re.compile(_ORG_DOOR + "(" + "|".join(re.escape(z) for z in zones) + r")(?![a-z0-9.-])")
+    hits = []
+    for path in _tracked_files():
+        if not path.is_file():
+            continue    # deleted in the work tree, not committed yet
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        if door.search(text):
+            hits.append(str(path.relative_to(ROOT)))
+    assert hits == []
 
 
 def test_dev_sh_takes_developer_with_and_without_a_door():
     start = _dev_function("cmd_start")
     assert "--developer=*) developer=" in start and "--developer) developer_flag=1" in start
-    assert "--developer|--developer=*" in _dev_function("cmd_restart")
+    restart = _dev_function("cmd_restart")
+    assert "--developer=*) developer=" in restart and "--developer) developer_flag=1" in restart
+    assert restart.index("dev_session_door_given") < restart.index("cmd_stop")     # refuse before the stop
 
 
 def test_a_start_picks_free_ports_when_the_usual_ones_are_in_use_and_says_so(tmp_path, relay):

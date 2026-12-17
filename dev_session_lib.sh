@@ -122,10 +122,9 @@ DEV_SESSION_KEY_FILE="$DEV_SESSION_DIR/machine.pem"
 # The zones a door can be in: one per line, committed with the app. A door is taken when its zone
 # is a listed zone or below one. No setting and no flag changes the list.
 DEV_SESSION_ZONES_FILE="$SCRIPT_DIR/.ajna/dev-door-zones"
-# The app's own developer door: one line, committed with the app. `--developer` with no value uses
-# it. The template ships the word below, which is refused by name until the app sets its door.
-DEV_SESSION_DOOR_FILE="$SCRIPT_DIR/.ajna/dev-door"
-DEV_SESSION_DOOR_NOT_SET="not-set"
+# No door is committed: the developer names the app address of their own organisation. An older
+# template committed one door here. The file is never read; a start refuses while it is there.
+DEV_SESSION_STALE_DOOR_FILE="$SCRIPT_DIR/.ajna/dev-door"
 # What one start chose, for the life of that start: the two ports and the local page's host label.
 DEV_SESSION_PORTS_FILE="$SCRIPT_DIR/.local/dev-session.ports"
 DEV_SESSION_LOCAL_FILE="$SCRIPT_DIR/.local/dev-session.local"

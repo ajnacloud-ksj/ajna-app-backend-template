@@ -56,6 +56,29 @@ def test_a_freshly_seeded_app_is_in_parity(tmp_path):
     assert tp.check(_app(tmp_path, t), t) == []
 
 
+def test_an_app_that_still_holds_the_old_door_file_is_named(tmp_path):
+    """The template release has no .ajna/dev-door: a copy left in an app is drift (dev.sh refuses it)."""
+    t = _template(tmp_path)
+    a = _app(tmp_path, t)
+    (a / ".ajna" / "dev-door").write_text("not-set\n", encoding="utf-8")
+    assert tp.check(a, t) == ["acme-app: .ajna/dev-door is no longer read: delete it"]
+
+
+def test_an_app_on_a_release_that_still_ships_the_door_file_may_hold_it(tmp_path):
+    t = _template(tmp_path)
+    a = _app(tmp_path, t)
+    (t / ".ajna").mkdir()
+    (t / ".ajna" / "dev-door").write_text("not-set\n", encoding="utf-8")
+    (a / ".ajna" / "dev-door").write_text("not-set\n", encoding="utf-8")
+    assert tp.check(a, t) == []
+
+
+def test_the_template_neither_ships_nor_requires_a_door_file():
+    assert not (ROOT / ".ajna" / "dev-door").exists()
+    assert tp.RETIRED_FILES == (".ajna/dev-door",)
+    assert not any("dev-door" in f for f in tp.PARITY_FILES)
+
+
 def test_an_edited_file_is_named_with_the_app(tmp_path):
     t = _template(tmp_path)
     a = _app(tmp_path, t)
