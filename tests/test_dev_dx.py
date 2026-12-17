@@ -364,8 +364,23 @@ def test_one_developer_sdk_floor_in_doctor_start_check_and_compose():
     assert floor and floor.group(1) == "8.1.0", floor
     start = (ROOT / "local_start.sh").read_text(encoding="utf-8")
     assert "needs 8.1.0 or later" in start and "7.3.0 or later" not in start
-    compose = (ROOT / "docker-compose.local.yml").read_text(encoding="utf-8")
-    assert "ajna-lambda-base:py312-8.1.0" in compose and "py312-7." not in compose
+    # The compose pin is AT OR ABOVE the floor, never equal to it: the fleet bump owns each app's
+    # BASE_IMAGE line, and the parity check masks it (issue #138).
+    assert compose_pin() >= (*(int(x) for x in floor.group(1).split(".")), 1), compose_pin()
+
+
+#: The compose's BASE_IMAGE line: the app's SDK pin. A pre-release (X.Y.Z.devN, X.Y.ZrcN) is BELOW
+#: X.Y.Z, as dev_dx.sh dx_version_ge reads it.
+_PIN = re.compile(r"^\s*BASE_IMAGE:\s*ghcr\.io/ajnacloud-ksj/ajna-lambda-base:py312-(\d+)\.(\d+)\.(\d+)(\S*)\s*$", re.M)
+
+
+def compose_pin(text: str | None = None) -> tuple[int, int, int, int]:
+    """(X, Y, Z, 1) for a release, (X, Y, Z, 0) for a pre-release: compare with floor + (1,)."""
+    text = (ROOT / "docker-compose.local.yml").read_text(encoding="utf-8") if text is None else text
+    found = _PIN.findall(text)
+    assert len(found) == 1, f"one BASE_IMAGE pin expected, found {len(found)}"
+    x, y, z, pre = found[0]
+    return int(x), int(y), int(z), 0 if pre else 1
 
 
 @needs_bash

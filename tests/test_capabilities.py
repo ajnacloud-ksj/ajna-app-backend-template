@@ -16,6 +16,7 @@ from ajna_cloud import capability_gen
 from ajna_cloud import cockpit_credential
 from ajna_cloud.cookie_session import ID_KEY
 from ajna_cloud.data_area import app_namespace
+from ajna_cloud.handlers import domain_relay
 from ajna_cloud.handlers import scope_relay as relay_module
 from ajna_cloud.handlers.scope_relay import THIS_APP, make_scope_relay_routes
 
@@ -150,6 +151,10 @@ class _WriteSpy(FakeIbexDB):
 #: holds no member or role records), so the viewer check for them is the relay's: refused closed
 #: with no cockpit, and the cockpit's refusal passed on unchanged.
 RELAY = frozenset(make_scope_relay_routes(THIS_APP))
+#: The SDK's custom-domain relay (ajna-cloud 8.4, custom-domain design §6): it forwards the person's
+#: request to the cockpit with the session's own ID token; the COCKPIT decides who may file one
+#: (the app's admin or developer record). It writes nothing to this app's data.
+DOMAIN_RELAY = frozenset({domain_relay.ROUTE})
 
 
 def _write_routes():
@@ -159,7 +164,7 @@ def _write_routes():
         (method, path) for method, path in router.route_table
         if method != "GET" and not router.is_public(method, path)
         and not path.startswith(("/v1/auth/", "/v1/me"))
-        and (method, path) not in READ_POSTS | GONE | RELAY)
+        and (method, path) not in READ_POSTS | GONE | RELAY | DOMAIN_RELAY)
 
 
 def _relay_writes():
@@ -206,6 +211,20 @@ def test_a_viewer_write_on_a_relay_route_is_refused_closed_without_a_cockpit(rou
     resp = _relay_route(*route, db)
     assert resp["statusCode"] == 503, (route, resp)
     assert json.loads(resp["body"])["code"] == "scope_relay_unavailable"
+    assert db.writes == []
+
+
+def test_a_viewer_domain_request_writes_nothing_and_is_refused_without_a_cockpit(monkeypatch):
+    monkeypatch.delenv("COCKPIT_API_URL", raising=False)
+    monkeypatch.setenv("ENVIRONMENT", "development")
+    method, path = domain_relay.ROUTE
+    assert (method, path) in router.route_table          # create_lambda_app mounts it (8.4)
+    db = _WriteSpy()
+    ev = event(method=method, body={"domain": "shop.example.test"})
+    ev.update({"resource": path, "path": path})
+    ev[ID_KEY] = "id-tok"
+    resp = router.route(ev, ctx(db, "viewer"))
+    assert resp["statusCode"] >= 400, resp
     assert db.writes == []
 
 
