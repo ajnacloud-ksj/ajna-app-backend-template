@@ -133,25 +133,32 @@ def test_signout_stops_a_running_session_revokes_it_and_removes_it(tmp_path, rel
     assert blob not in out.stdout + out.stderr
 
 
-def test_signout_after_stop_uses_the_apps_door_and_the_next_start_pairs(tmp_path, relay):
+def test_signout_after_stop_uses_the_named_door_and_the_next_start_pairs(tmp_path, relay):
     blob = _blob()
-    (tmp_path / "repo" / ".ajna").mkdir(parents=True)
-    (tmp_path / "repo" / ".ajna" / "dev-door").write_text(f"{DOOR}\n")
     r = relay({**_pair_plan(_answer(_blob()), "p" * 32, states=()), f"{RELAY}/revoke": [[200, {}]],
                f"{RELAY}/token": [[200, _answer(_blob())]]})
-    # No active session: signout takes the app's committed door; the stub serves that door.
+    # No active session: signout takes the door that the developer names; the stub serves that door.
     out = harness(tmp_path, "\n".join([
         use_stub(r.port), f"_dev_blob_write '{blob}'",
         'eval "_real_door() $(declare -f dev_session_door | sed 1d)"',
         f'dev_session_door() {{ _real_door "$@" && DEV_SESSION_BASE_URL="http://127.0.0.1:{r.port}"; }}',
         'DEV_SESSION_HOST=""', "DEV_SESSION_POLL_S=0", "_dev_open() { :; }",
-        "dev_session_signout && echo SIGNED_OUT", "dev_session_obtain && echo OBTAINED"]))
+        f'dev_session_signout "{DOOR}" && echo SIGNED_OUT', "dev_session_obtain && echo OBTAINED"]))
     assert "SIGNED_OUT" in out.stdout and "OBTAINED" in out.stdout, out.stderr
     paths = [q["path"] for q in r.requests()]
     assert paths[0] == f"{RELAY}/revoke" and f"{RELAY}/pair/start" in paths
     # After signout no stored session is used: the one token call is the new sign-in's first
     # (it names the data mode), after the pairing.
     assert paths.count(f"{RELAY}/token") == 1 and paths.index(f"{RELAY}/token") > paths.index(f"{RELAY}/pair/status")
+
+
+def test_signout_after_stop_with_no_door_is_refused_by_name_and_calls_nothing(tmp_path, relay):
+    """No door is committed (#136): with no running session and no door, signout is refused."""
+    r = relay({})
+    out = harness(tmp_path, "\n".join([use_stub(r.port), f"_dev_blob_write '{_blob()}'", 'DEV_SESSION_HOST=""',
+                                       "dev_session_signout || echo REFUSED"]))
+    assert "REFUSED" in out.stdout and "DEVELOPER_DOOR_REQUIRED" in out.stderr, out.stderr
+    assert not r.requests() and _blob_file(tmp_path).exists()
 
 
 def test_signout_with_no_session_on_this_computer_says_so_and_calls_nothing(tmp_path, relay):

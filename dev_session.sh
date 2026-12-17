@@ -5,8 +5,11 @@
 # in cloud dev: the cockpit, the sign-in and the data service. The developer has no AWS access, no
 # kit and no platform checkout (design v3.1; spec 3.4 and 6).
 #
-#   ./dev.sh start --developer                       (the app's own door: .ajna/dev-door)
-#   ./dev.sh start --developer=https://<devorg>.<app>.<zone>
+#   ./dev.sh start --developer=https://<your-organisation>.<app>.<zone>
+#
+# The door is the app address of the developer's OWN organisation: the address they open this app
+# at in a browser. No door is committed and there is no default: a start with no door is refused
+# by name (DEVELOPER_DOOR_REQUIRED), before any key and any sign-in.
 #
 # How it works:
 #   * THE MACHINE KEY. One P-256 key for this machine, made here with openssl, owner-only
@@ -44,6 +47,8 @@
 # The developer's data branch (the mode, the schema, the roles).
 # shellcheck source=dev_branch.sh
 . "${BASH_SOURCE[0]%/*}/dev_branch.sh"
+# shellcheck source=dev_door.sh
+. "${BASH_SOURCE[0]%/*}/dev_door.sh"
 
 # ── The checks before anything starts ──────────────────────────────────────────────────────────
 # A shell trace would print the session: no command of this mode runs under one.
@@ -62,14 +67,24 @@ dev_session_bind_check() {
   fi
 }
 
+# The zones of this app, one per line: each line of the committed list that is a zone. A carriage
+# return (a CRLF checkout) and spaces at the end of a line are not part of the zone.
+_dev_zones() {
+  local line label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  [ -f "$DEV_SESSION_ZONES_FILE" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ "$line" =~ ^($label)(\.$label)+$ ]] || continue
+    printf '%s\n' "$line"
+  done < "$DEV_SESSION_ZONES_FILE"
+}
+
 # The door's zone is a listed zone, or below one (mini.samagra.cloud is below samagra.cloud).
 _dev_zone_listed() {
-  local zone="$1" line label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
-  [ -f "$DEV_SESSION_ZONES_FILE" ] || return 1
-  while IFS= read -r line || [ -n "$line" ]; do
-    [[ "$line" =~ ^($label)(\.$label)+$ ]] || continue
+  local zone="$1" line
+  while IFS= read -r line; do
     if [ "$zone" = "$line" ] || [ "${zone%".$line"}" != "$zone" ]; then return 0; fi
-  done < "$DEV_SESSION_ZONES_FILE"
+  done < <(_dev_zones)
   return 1
 }
 
@@ -160,24 +175,6 @@ _dev_unset_refused() {
       if [[ "$name" =~ ^${pattern}$ ]]; then unset "$name"; fi
     done < <(compgen -e)
   done
-}
-
-# The default door of this app: the one line of its committed door file.
-_dev_default_door() {
-  local line door=""
-  if [ -f "$DEV_SESSION_DOOR_FILE" ]; then
-    while IFS= read -r line || [ -n "$line" ]; do
-      line="${line//[[:space:]]/}"
-      case "$line" in "" | "#"*) continue ;; esac
-      door="$line"
-      break
-    done < "$DEV_SESSION_DOOR_FILE"
-  fi
-  if [ -z "$door" ] || [ "$door" = "$DEV_SESSION_DOOR_NOT_SET" ]; then
-    error "DEV_DOOR_NOT_SET: this app has no developer door yet: put https://<devorg>.<app>.<zone> in ${DEV_SESSION_DOOR_FILE#"$SCRIPT_DIR/"} (one line, committed), or give --developer=<door>"
-    return 1
-  fi
-  printf '%s\n' "$door"
 }
 
 # The local page's host: <devorg>.<app>-<16 hex>.localhost. The hex is new at each start and the
@@ -625,7 +622,7 @@ dev_session_start() {
   esac
   _dev_no_trace || return 1
   dev_session_bind_check || return 1
-  if [ -z "$door" ]; then door="$(_dev_default_door)" || return 1; fi
+  dev_session_door_given "$door" || return 1
   dev_session_door "$door" || return 1
   dev_branch_choose "$mode" "$as_role" || return 1
   dev_session_ports || return 1
@@ -729,7 +726,8 @@ _dev_stop_refresher() {
 
 # ./dev.sh signout [--developer=<door>]: end the session at the cockpit and remove it from this
 # computer. A running developer session of this checkout stops first. The door: the running
-# session's, else the one given, else the app's committed door. The computer's key stays.
+# session's, else the one given. No door is committed: with neither, the signout is refused by
+# name (DEVELOPER_DOOR_REQUIRED), like a start. The computer's key stays.
 dev_session_signout() {
   local door="${1:-}" others
   _dev_no_trace || return 1
@@ -741,7 +739,7 @@ dev_session_signout() {
     fi
     dev_session_stop || return 1
   elif [ -z "$DEV_SESSION_HOST" ]; then
-    if [ -z "$door" ]; then door="$(_dev_default_door)" || return 1; fi
+    dev_session_door_given "$door" || return 1
     dev_session_door "$door" || return 1
   fi
   if [ ! -e "$DEV_SESSION_BLOB_FILE" ]; then

@@ -214,6 +214,7 @@ check_docker() {
     error "Docker daemon not responding. Start/restart OrbStack (or Docker Desktop) and retry."
     exit 1
   fi
+  dx_require_compose || exit 1
 }
 
 # Log Docker into ghcr.io so the PRIVATE ajna-lambda-base image can be pulled for the
@@ -1485,20 +1486,22 @@ cmd_stop() {
 cmd_restart() {
   # Extract the service (first non-flag arg) for stop; forward all args to start
   # so --local / --remote are honored.
-  local svc="" arg developer="" branch_flag="" kept
+  local svc="" arg developer="" developer_flag=0 branch_flag="" kept
   for arg in "$@"; do
     case "$arg" in
-      --developer|--developer=*) developer="$arg" ;;
+      --developer=*) developer="${arg#--developer=}"; developer_flag=1 ;;
+      --developer) developer_flag=1 ;;
       --shared|--as=*) branch_flag="$arg" ;;
       --local|--remote|--platform=*) ;;
       *) svc="$arg" ;;
     esac
   done
+  # A developer restart that the start would refuse for its door stops nothing.
+  if [ "$developer_flag" = "1" ]; then dev_session_door_given "$developer" || return 1; fi
   # Developer mode: stop keeps the session, and the start goes on with the running session's door
-  # (read BEFORE the stop removes its marker), so a restart needs no sign-in and no flag.
-  if [ -z "$developer" ] && dev_session_active; then
-    developer="--developer=$(cat "$DEV_SESSION_ACTIVE_FILE")"
-    set -- "$@" "$developer"
+  # (read BEFORE the stop removes its marker), so a restart with no developer flag needs no sign-in.
+  if [ "$developer_flag" = "0" ] && dev_session_active; then
+    set -- "$@" "--developer=$(cat "$DEV_SESSION_ACTIVE_FILE")"
   fi
   # ... and with the running session's data mode, when this command line names none (read
   # before the stop, like the door): a restart never moves a session to other data.
@@ -1870,8 +1873,9 @@ case "$CMD" in
     echo "  (default 'auto')   Use the local stack when present/cloneable, else remote"
     echo ""
     echo "Developer mode (start/restart): this app's backend and ui only, against cloud dev:"
-    echo "  --developer        The app's own developer door (.ajna/dev-door)."
-    echo "  --developer=https://<devorg>.<app>.<zone>"
+    echo "  --developer=https://<your-organisation>.<app>.<zone>"
+    echo "                     The address you open this app at in your browser, in YOUR organisation."
+    echo "                     No address is committed: --developer alone is refused."
     echo "                     No kit, no AWS access. The first start shows a match number and opens"
     echo "                     the sign-in page: type the number there. Your sign-in adds this computer."
     echo "                     stop keeps your sign-in: the next start in the session needs none."
@@ -1880,8 +1884,8 @@ case "$CMD" in
     echo "                     cockpit applies src/schemas to it at a start when they changed (no build)."
     echo "                     A branch has rows, table descriptions and files only: jobs, notifications,"
     echo "                     connections, roles, exports and the audit log need --shared."
-    echo "  --shared           With --developer: the shared dev data, with the developer role."
-    echo "  --as=<role>        With --developer: your branch seen as that role (see: roles)."
+    echo "  --shared           With --developer=<address>: the shared dev data, with the developer role."
+    echo "  --as=<role>        With --developer=<address>: your branch seen as that role (see: roles)."
     echo "                     Not with --platform or --local. Loopback only. Ports: 8000 and 5173,"
     echo "                     or the next free ones (AJNA_DEV_PORT_BACKEND, AJNA_DEV_PORT_UI)."
     echo ""

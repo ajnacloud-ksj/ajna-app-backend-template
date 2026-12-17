@@ -43,7 +43,6 @@ def test_auth_and_me_routes_map_to_the_sdk_handlers():
     ('POST', '/v1/auth/logout'),
     ('GET',  '/v1/auth/oidc/start'),
     ('GET',  '/v1/auth/oidc/callback'),
-    ('POST', '/v1/auth/oidc/token'),
     ('POST', '/v1/auth/oidc/refresh'),
     ('GET',  '/v1/auth/me'),
     ('GET',  '/v1/auth/config'),
@@ -52,6 +51,11 @@ def test_auth_and_me_routes_map_to_the_sdk_handlers():
 ])
 def test_core_auth_route_is_registered(key):
     assert key in router.route_table
+
+
+def test_the_body_driven_code_exchange_is_gone():
+    """SDK 8.4 (#973, review H1): POST /v1/auth/oidc/token is removed; the callback signs in."""
+    assert ('POST', '/v1/auth/oidc/token') not in router.route_table
 
 
 @pytest.mark.parametrize("prefix", ['/v1/users', '/v1/admin/rbac', '/v1/admin/users'])

@@ -26,6 +26,9 @@ DEV_SESSION_AS_ROLE_RE='^[a-z0-9][a-z0-9_-]{0,63}$'
 DEV_SESSION_F_AREA="area"                  # the branch: <the app's namespace>__dev_<8 hex>
 DEV_SESSION_AREA_INFIX="__dev_"
 DEV_SESSION_F_SCHEMA_HASH="schema_hash"    # 64 hex, or "" when nothing was applied
+# A shared-mode answer carries developer_purpose: true, a branch answer its area (multi-role
+# contract §1, §1a: a caller that does not find the marker must refuse the token).
+DEV_SESSION_F_DEVELOPER_PURPOSE="developer_purpose"
 # schema/apply: body {blob, schemas, capabilities?}, up to DEV_SESSION_SCHEMA_BODY_MAX bytes. The
 # blob is NOT rotated. Answer: {area, complete, changes, menu, schema_hash, swap_again,
 # unchecked_types, help?}. Not complete: send the same apply again. swap_again: a new token.
@@ -183,10 +186,9 @@ DEV_SESSION_KEY_FILE="$DEV_SESSION_DIR/machine.pem"
 # The zones a door can be in: one per line, committed with the app. A door is taken when its zone
 # is a listed zone or below one. No setting and no flag changes the list.
 DEV_SESSION_ZONES_FILE="$SCRIPT_DIR/.ajna/dev-door-zones"
-# The app's own developer door: one line, committed with the app. `--developer` with no value uses
-# it. The template ships the word below, which is refused by name until the app sets its door.
-DEV_SESSION_DOOR_FILE="$SCRIPT_DIR/.ajna/dev-door"
-DEV_SESSION_DOOR_NOT_SET="not-set"
+# No door is committed: the developer names the app address of their own organisation. An older
+# template committed one door here. The file is never read; a start refuses while it is there.
+DEV_SESSION_STALE_DOOR_FILE="$SCRIPT_DIR/.ajna/dev-door"
 # What one start chose, for the life of that start: the two ports and the local page's host label.
 DEV_SESSION_PORTS_FILE="$SCRIPT_DIR/.local/dev-session.ports"
 DEV_SESSION_LOCAL_FILE="$SCRIPT_DIR/.local/dev-session.local"
@@ -381,7 +383,7 @@ _dev_refusal_line() {
     "$DEV_SESSION_CODE_CLOCK")
       echo "Developer session ($code): this computer's clock differs from the server's by more than 30 s. Set the clock. $again." ;;
     "$DEV_SESSION_CODE_AREA_LIMIT")
-      echo "Developer session ($code): the organisation $DEV_SESSION_ORG has the maximum number of developer branches. Ask an admin of that organisation to remove an unused one, or work on the shared dev data: ./dev.sh start --developer --shared." ;;
+      echo "Developer session ($code): the organisation $DEV_SESSION_ORG has the maximum number of developer branches. Ask an admin of that organisation to remove an unused one, or work on the shared dev data: ./dev.sh start --developer=<door> --shared." ;;
     "$DEV_SESSION_CODE_AREA_DEV_ONLY")
       echo "Developer session ($code): a developer branch exists only in the dev environment, and $DEV_SESSION_DOOR is not in it." ;;
     "$DEV_SESSION_CODE_AS_ROLE_UNKNOWN")
@@ -403,7 +405,7 @@ _dev_refusal_line() {
     "$DEV_SESSION_CODE_AREA_DROPPED")
       echo "Developer session ($code): your branch of $DEV_SESSION_APP was removed. ./dev.sh restart opens a new one (empty, with the app's seed)." ;;
     "$DEV_SESSION_CODE_BRANCH_UNKNOWN")
-      echo "Developer session ($code): you have no branch of $DEV_SESSION_APP yet. ./dev.sh start --developer opens it." ;;
+      echo "Developer session ($code): you have no branch of $DEV_SESSION_APP yet. ./dev.sh start --developer=<door> opens it." ;;
     "$DEV_SESSION_CODE_SCHEMA_INVALID")
       echo "Developer session ($code): the cockpit refused the schema files in src/schemas: only app_ tables, at most 64 tables and 200 fields a table, and each field inside the schema rules. Correct the files. ./dev.sh db-setup after that." ;;
     *)
@@ -571,6 +573,11 @@ _dev_answer_mode() {
   if [ "$asked" = "$DEV_SESSION_MODE_SHARED" ]; then
     if [ "$n_area$n_hash$n_as" != "000" ]; then
       error "DEV_ANSWER_NOT_FOR_THIS_MODE: the relay's answer for the shared dev data names a branch; nothing kept"
+      return 1
+    fi
+    if [ "$(printf '%s\n' "$body" | _dev_json_count "$DEV_SESSION_F_DEVELOPER_PURPOSE")" != "1" ] \
+       || [ "$(printf '%s' "$body" | _dev_json_bool "$DEV_SESSION_F_DEVELOPER_PURPOSE")" != "true" ]; then
+      error "DEV_ANSWER_NOT_DEVELOPER_PURPOSE: the relay's answer for the shared dev data does not carry $DEV_SESSION_F_DEVELOPER_PURPOSE: true once, so it is not a developer token; nothing kept (the cockpit's relay may be older than this dev.sh)"
       return 1
     fi
     DEV_SESSION_AREA=""; DEV_SESSION_SERVER_HASH=""

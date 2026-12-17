@@ -88,14 +88,14 @@ def test_me_rejects_token_not_signed_by_the_pool():
     import time
     from cryptography.hazmat.primitives import serialization
     from cryptography.hazmat.primitives.asymmetric import rsa
-    from jose import jwt as jose_jwt
+    import jwt
     from tests.conftest import _TEST_ISSUER, _TEST_KID
 
     other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048).private_bytes(
         serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8, serialization.NoEncryption(),
     ).decode()
     now = int(time.time())
-    forged = jose_jwt.encode(
+    forged = jwt.encode(
         {
             "iss": _TEST_ISSUER, "iat": now, "exp": now + 3600, "sub": "attacker",
             "token_use": "access", "client_id": "test-client-id",

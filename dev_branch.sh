@@ -4,9 +4,9 @@
 # A developer works on cloud dev data only, and by default in their OWN branch of it: one branch
 # for each developer, app and organisation, which the cockpit opens at the first token.
 #
-#   ./dev.sh start --developer                 your own branch (the default)
-#   ./dev.sh start --developer --shared        the shared dev data, with the developer role
-#   ./dev.sh start --developer --as=<role>     your branch, seen as that role (never above your own)
+#   ./dev.sh start --developer=<door>                 your own branch (the default)
+#   ./dev.sh start --developer=<door> --shared        the shared dev data, with the developer role
+#   ./dev.sh start --developer=<door> --as=<role>     your branch, seen as that role (never above your own)
 #   ./dev.sh db-setup                          send the schema to your branch now
 #   ./dev.sh reset-db                          empty your own branch; its schema and seed again
 #   ./dev.sh roles                             the roles that --as takes
@@ -341,7 +341,7 @@ dev_branch_seed() {
   [ "$DEV_SESSION_MODE" = "$DEV_SESSION_MODE_BRANCH" ] || return 0
   if [ -n "$DEV_SESSION_AS_ROLE" ]; then
     [ "$DEV_BRANCH_WAS_NEW" != "1" ] \
-      || info "Developer session: your branch is new and has no seed rows yet: start one time without --as (./dev.sh restart is not enough: ./dev.sh stop, then ./dev.sh start --developer)"
+      || info "Developer session: your branch is new and has no seed rows yet: start one time without --as (./dev.sh restart is not enough: ./dev.sh stop, then ./dev.sh start --developer=<door>)"
     return 0
   fi
   errors="$SCRIPT_DIR/.local/dev-session.seed.err"
@@ -461,7 +461,7 @@ dev_branch_reset() {
     if [ "$rc" = "2" ]; then
       code="$(_dev_code)"
       if [ "$code" = "$DEV_SESSION_CODE_BRANCH_UNKNOWN" ]; then
-        info "Developer session: you have no branch yet, so there is nothing to reset (./dev.sh start --developer opens it)"
+        info "Developer session: you have no branch yet, so there is nothing to reset (./dev.sh start --developer=<door> opens it)"
         return 0
       fi
       if _dev_in "$code" "$DEV_SESSION_CODES_APPLY_AGAIN $DEV_SESSION_CODES_RATE"; then sleep "$(_dev_wait_after_limit)"; continue; fi
@@ -508,7 +508,7 @@ dev_branch_doctor() {
     || { _dx_check WARN branch "the app's id is not set, so the backend image is not checked"; return 0; }
   image="$app$DEV_SESSION_PROJECT_INFIX$(printf '%s' "$SCRIPT_DIR" | _sha256 | cut -c1-8)-backend"
   if ! docker image inspect "$image" >/dev/null 2>&1; then
-    _dx_check WARN branch "the backend image is not built yet: the first ./dev.sh start --developer builds it and checks its SDK"
+    _dx_check WARN branch "the backend image is not built yet: the first ./dev.sh start --developer=<door> builds it and checks its SDK"
     return 0
   fi
   if docker run --rm --network none --entrypoint python "$image" -c "import $DEV_SESSION_FILES_MODULE, $DEV_SESSION_SEED_MODULE" >/dev/null 2>&1; then
@@ -541,6 +541,6 @@ dev_branch_roles() {
   echo "Roles of this app (from $DEV_BRANCH_CAPS_FILE): the name, then the base role"
   printf '%s\n' "$rows"
   echo ""
-  echo "  See your branch as one of them: ./dev.sh start --developer --as=$(printf '%s\n' "$rows" | awk 'NR == 1 { print $1 }')"
+  echo "  See your branch as one of them: ./dev.sh start --developer=<door> --as=$(printf '%s\n' "$rows" | awk 'NR == 1 { print $1 }')"
   echo "  A role works in your own branch only, and never gives more than your own rights."
 }

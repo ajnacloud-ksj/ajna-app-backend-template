@@ -1,7 +1,7 @@
 # App-specific dependencies ONLY.
 #
 # The ajna-lambda-base image already provides, and pins, the whole common stack:
-#   ajna-cloud (the SDK)  fastapi  uvicorn  python-dotenv  python-jose[cryptography]
+#   ajna-cloud (the SDK)  fastapi  uvicorn  python-dotenv  PyJWT[crypto]
 #   boto3  requests  jinja2      ... plus `uv` for this file's install step.
 #
 # Do not re-list any of those here. Re-listing them makes this build resolve against PyPI for
