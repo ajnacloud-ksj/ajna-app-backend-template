@@ -16,11 +16,13 @@
 #     (0600 in a 0700 folder), in ${XDG_CONFIG_HOME:-$HOME/.config}/ajna/dev-session. It signs
 #     each request to the relay of the deployed dev app. The private key never leaves this
 #     machine: openssl reads it by file name, so it is in no argument, no container and no log.
-#   * PAIRING. EACH start shows a match number and opens the door's consent page. The developer
-#     signs in there (MFA) and confirms only if the page shows the same number. dev.sh asks for the
-#     result with signed requests: no listener on this machine. The only start with no sign-in is
-#     one in a session that this host's refresher still holds (a container made again, a second
-#     checkout): a copied key folder gives nothing.
+#   * PAIRING. A start with no usable stored session shows a match number and opens the door's
+#     consent page. The developer signs in there (MFA) and confirms only if the page shows the same
+#     number. dev.sh asks for the result with signed requests: no listener on this machine.
+#   * STOP AND SIGNOUT (owner, 2026-12-13). `./dev.sh stop` stops the containers and the refresher
+#     and KEEPS the sealed session beside the key: the next start within the session's life uses it
+#     again with no sign-in (restart too). `./dev.sh signout` ends it at the cockpit and removes it.
+#     A stored session that is over or refused gives one line and a new pairing.
 #   * THE DOOR. Only https://<devorg>.<this app>.<zone>, with the zone in the committed list
 #     .ajna/dev-door-zones (no setting changes it). An answer for another organisation or another
 #     app's scope is refused as a whole.
@@ -42,6 +44,11 @@
 # The relay side (the contract, the key, the signed request, the answer checks, the pairing).
 # shellcheck source=dev_session_lib.sh
 . "${BASH_SOURCE[0]%/*}/dev_session_lib.sh"
+# The developer's data branch (the mode, the schema, the roles).
+# shellcheck source=dev_branch.sh
+. "${BASH_SOURCE[0]%/*}/dev_branch.sh"
+# shellcheck source=dev_door.sh
+. "${BASH_SOURCE[0]%/*}/dev_door.sh"
 
 # ── The checks before anything starts ──────────────────────────────────────────────────────────
 # A shell trace would print the session: no command of this mode runs under one.
@@ -119,6 +126,7 @@ dev_session_door() {
   # The scope a token answer must name: the data service's rule for an app's namespace.
   DEV_SESSION_SCOPE="app:$DEV_SESSION_ORG:${app//[^a-zA-Z0-9_]/_}"
   DEV_SESSION_BLOB_FILE="$DEV_SESSION_DIR/$app.$DEV_SESSION_ORG.blob"
+  DEV_SESSION_MODE_FILE="$DEV_SESSION_DIR/$app.$DEV_SESSION_ORG.mode"
   DEV_SESSION_LOOP_LOCK="$DEV_SESSION_DIR/$app.$DEV_SESSION_ORG.loop.lock"
   DEV_SESSION_CALL_LOCK="$DEV_SESSION_DIR/$app.$DEV_SESSION_ORG.call.lock"
 }
@@ -167,48 +175,6 @@ _dev_unset_refused() {
       if [[ "$name" =~ ^${pattern}$ ]]; then unset "$name"; fi
     done < <(compgen -e)
   done
-}
-
-# A door file of an older template named ONE organisation for every developer. It is never read.
-# While it is there the start refuses, so a committed door cannot look as if it were in use.
-_dev_no_stale_door_file() {
-  [ -e "$DEV_SESSION_STALE_DOOR_FILE" ] || [ -L "$DEV_SESSION_STALE_DOOR_FILE" ] || return 0
-  error "DEVELOPER_DOOR_FILE_STALE: ${DEV_SESSION_STALE_DOOR_FILE#"$SCRIPT_DIR/"} is no longer read: delete it (git rm ${DEV_SESSION_STALE_DOOR_FILE#"$SCRIPT_DIR/"}) and name your own door with --developer=<door>; refused, nothing started"
-  return 1
-}
-
-# The zones of this app on one line ("a, b"), for a message.
-_dev_zones_shown() {
-  local line out=""
-  while IFS= read -r line; do out="${out:+$out, }$line"; done < <(_dev_zones)
-  printf '%s\n' "$out"
-}
-
-# A start with no door: there is no default and no guess. The refusal shows the shape of the
-# address with this app's id and this app's zone; the organisation is the developer's own. With
-# two zones or more the list has its own line, so no line to copy holds it.
-_dev_door_required() {
-  local app zones zone
-  app="$(kit_app)" || return 1
-  zones="$(_dev_zones_shown)"
-  case "$zones" in
-    "") error "DEV_DOOR_ZONE_REFUSED: this app lists no developer zone (${DEV_SESSION_ZONES_FILE#"$SCRIPT_DIR/"}, a committed file); refused, nothing started"
-        return 1 ;;
-    *", "*) zone="<zone>" ;;
-    *) zone="$zones" ;;
-  esac
-  error "DEVELOPER_DOOR_REQUIRED: name the address of $app in YOUR organisation: the address you open this app at in your browser, https://<your-organisation>.$app.$zone; refused, nothing started"
-  echo "  Run: ibex login --door https://<your-organisation>.$app.$zone   then: ibex dev start --developer" >&2
-  echo "  Or:  ./dev.sh start --developer=<that address>" >&2
-  [ "$zone" = "$zones" ] || echo "  <zone> is one of the zones of this app: $zones" >&2
-  return 1
-}
-
-# The checks of the door argument that need no session and stop nothing: before a start, and
-# before the stop of a restart (a refused restart must leave the session that runs).
-dev_session_door_given() {
-  _dev_no_stale_door_file || return 1
-  [ -n "$1" ] || { _dev_door_required; return 1; }
 }
 
 # The local page's host: <devorg>.<app>-<16 hex>.localhost. The hex is new at each start and the
@@ -580,6 +546,11 @@ dev_session_loop() {
       return 0
     fi
     rc=0
+    # The mode is read at each round: a later start of this app can have chosen another one.
+    if ! dev_branch_load; then
+      _dev_tell "Developer session: the stored data mode of this session is gone, so no new token is asked. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again."
+      return 0
+    fi
     dev_session_token || rc=$?
     case "$rc" in
       0) failed_s=0; wait="$DEV_SESSION_REFRESH_S"
@@ -588,7 +559,11 @@ dev_session_loop() {
          return 0 ;;
       3) _dev_tell "Developer session: the relay's answer could not be used. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again."
          return 0 ;;
-      *) wait="${DEV_SESSION_WAIT_S:-$DEV_SESSION_RETRY_S}"; failed_s=$((failed_s + wait))
+      *) if _dev_in "$DEV_SESSION_REFUSAL" "$DEV_SESSION_CODES_NO_RETRY"; then
+           _dev_tell "Developer session: the refresher ends: the refusal above does not change with another try. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again after it is solved."
+           return 0
+         fi
+         wait="${DEV_SESSION_WAIT_S:-$DEV_SESSION_RETRY_S}"; failed_s=$((failed_s + wait))
          if [ "$failed_s" -ge "$DEV_SESSION_GIVE_UP_S" ]; then
            _dev_tell "Developer session: no answer from $DEV_SESSION_DOOR for ${DEV_SESSION_GIVE_UP_S}s. Run ./dev.sh start --developer=$DEV_SESSION_DOOR again."
            return 0
@@ -634,7 +609,13 @@ dev_session_spawn() {
 
 # ── start, stop, status ────────────────────────────────────────────────────────────────────────
 dev_session_start() {
-  local door="$1" svc="${2:-}"
+  # $3: empty for the developer's own branch (the default), or --shared; $4: the --as role.
+  local door="$1" svc="${2:-}" mode="$DEV_SESSION_MODE_BRANCH" as_role="${4:-}"
+  case "${3:-}" in
+    "") ;;
+    --shared) mode="$DEV_SESSION_MODE_SHARED" ;;
+    *) error "DEV_MODE_REFUSED: the developer mode takes --shared or no data flag (got '${3:-}')"; return 1 ;;
+  esac
   case "$svc" in
     "" | backend | ui) ;;
     *) error "The developer mode starts backend and ui only (got '$svc')"; return 1 ;;
@@ -643,6 +624,7 @@ dev_session_start() {
   dev_session_bind_check || return 1
   dev_session_door_given "$door" || return 1
   dev_session_door "$door" || return 1
+  dev_branch_choose "$mode" "$as_role" || return 1
   dev_session_ports || return 1
   dev_session_env_check || return 1
   dev_session_env_file || return 1
@@ -660,14 +642,21 @@ dev_session_start() {
     return
   fi
   dev_session_key || return 1
+  dev_branch_same_as_running || return 1
   _dev_pick_ports || return 1
   dev_session_obtain || return 1
+  # The refresher and each later command read the mode beside the session.
+  dev_branch_store || return 1
   # The session end (a unix time, no secret) for ./dev.sh status (dev_dx.sh).
   mkdir -p "$SCRIPT_DIR/.local"
   printf '%s\n' "$DEV_SESSION_EXP" > "$DX_SESSION_EXP_FILE"
   _dev_local_new || return 1
   dev_session_write_overlay || return 1
   printf '%s\n' "$DEV_SESSION_DOOR" > "$DEV_SESSION_ACTIVE_FILE"
+  dev_session_forget_stopped   # the session runs again: db-setup and reset-db are the branch's
+  # Branch mode: the cockpit applies the app's schema when its hash changed (dev_branch.sh). A
+  # failure stops the start: the backend would run on tables that are not the code's.
+  dev_branch_sync || return 1
   # The backend starts ALONE first: its start waits for the session file, and the UI waits for
   # a healthy backend (the same order as dev_platform.sh platform_up).
   dev_session_dc up -d --build --force-recreate --no-deps backend \
@@ -682,10 +671,15 @@ dev_session_start() {
     dev_session_deliver || warn "Developer session: the session could not be handed over again (the refresher retries)"
   fi
   dev_session_spawn
+  # A new branch gets the app's seed rows (dev_branch.sh): after the refresher runs (a failed seed
+  # leaves a backend that keeps its session), and with a NEW token, because the build and the
+  # wait above can take longer than a token lives.
+  dev_branch_seed_at_start || return 1
   echo ""
   info "Developer mode: $DEV_SESSION_APP in the developer organisation $DEV_SESSION_ORG (data: cloud dev, through $DEV_SESSION_DOOR)"
+  info "$(dev_branch_summary)"
   # The one box to read (dev_dx.sh): also on the terminal when stdout is a pipe. The UI name is
-  # new at each start; ./dev.sh stop also ends the session of this machine.
+  # new at each start; ./dev.sh stop keeps the session, ./dev.sh signout ends it.
   dx_summary_box "$(dx_mode_label developer)" "http://$(_dev_local_host):$PORT_UI" \
     "http://localhost:$PORT_BACKEND" "$(dx_backend_health "$(_dev_project)")" "$(dx_session_end_text "$DEV_SESSION_EXP")"
   # A new backend container has an empty tmpfs: a new entry secret, and the page opens again.
@@ -693,15 +687,20 @@ dev_session_start() {
 }
 
 dev_session_stop() {
-  local svc="${1:-}" others pid
+  local svc="${1:-}" others exp
   _dev_no_trace || return 1
   _dev_resume || return 1
   if [ -n "$svc" ]; then
     dev_session_dc stop "$svc"
     return
   fi
-  # A failed `down` must not keep the session alive: the end of the session goes on.
-  dev_session_dc down || warn "Developer session: docker compose down failed; the session of this computer is ended all the same"
+  # stop KEEPS the sealed session on this computer (owner, 2026-12-13): the next start within the
+  # session's life uses it again with no sign-in. `./dev.sh signout` ends it.
+  exp="$(cat "$DX_SESSION_EXP_FILE" 2>/dev/null || true)"
+  dev_session_dc down || warn "Developer session: docker compose down failed; the refresher stops all the same"
+  # The checkout stays a DEVELOPER checkout after the stop (written before the running
+  # session's marker goes): db-setup and reset-db must not take the kit path now.
+  printf '%s\n' "$DEV_SESSION_DOOR" > "$DEV_SESSION_STOPPED_FILE"
   rm -f "$DEV_SESSION_ACTIVE_FILE" "$DEV_SESSION_OVERLAY" "$DEV_SESSION_PORTS_FILE" "$DEV_SESSION_LOCAL_FILE" "$DX_SESSION_EXP_FILE"
   dev_session_key || warn "Developer session: this computer's key could not be read"
   others="$(_dev_backends 2>/dev/null || true)"
@@ -709,17 +708,54 @@ dev_session_stop() {
     info "Developer session: another checkout's backend still runs, so the session and its refresher stay"
     return 0
   fi
-  # The call lock FIRST: a refresher is never stopped between its token call and the new blob.
-  _dev_call_lock || { error "Developer session: the session of this computer is NOT ended (run ./dev.sh stop again)"; return 1; }
+  _dev_stop_refresher || { error "Developer session: the refresher is NOT stopped (run ./dev.sh stop again)"; return 1; }
+  info "Developer session: stopped. Your sign-in stays on this computer (it ends $(dx_session_end_text "$exp")): the next ./dev.sh start --developer needs no sign-in. To end it now: ./dev.sh signout"
+}
+
+# Stop the refresher of this app and organisation. The call lock FIRST: a refresher is never
+# stopped between its token call and the new blob.
+_dev_stop_refresher() {
+  local pid
+  _dev_call_lock || return 1
   pid="$(_dev_loop_pid || true)"
   [ -z "$pid" ] || kill "$pid" 2>/dev/null || true
   rm -f "$DEV_SESSION_LOOP_LOCK/pid" "$DEV_SESSION_LOOP_LOCK/pid.self" "$DEV_SESSION_LOOP_LOCK/pid.part" "$DEV_SESSION_PID_FILE"
   rmdir "$DEV_SESSION_LOOP_LOCK" 2>/dev/null || true
   _dev_call_unlock
-  # End the grant at the cockpit too; the token on this machine ends in 5 minutes or less.
-  [ -n "$DEV_SESSION_FP" ] || { _dev_blob_remove; return 0; }
+}
+
+# ./dev.sh signout [--developer=<door>]: end the session at the cockpit and remove it from this
+# computer. A running developer session of this checkout stops first. The door: the running
+# session's, else the one given. No door is committed: with neither, the signout is refused by
+# name (DEVELOPER_DOOR_REQUIRED), like a start. The computer's key stays.
+dev_session_signout() {
+  local door="${1:-}" others
+  _dev_no_trace || return 1
+  if dev_session_active; then
+    _dev_resume || return 1
+    if [ -n "$door" ] && [ "$door" != "$DEV_SESSION_DOOR" ]; then
+      error "DEV_SIGNOUT_DOOR_DIFFERS: this checkout runs a session of $DEV_SESSION_DOOR, not $door: ./dev.sh signout with no door ends it; refused, nothing changed"
+      return 1
+    fi
+    dev_session_stop || return 1
+  elif [ -z "$DEV_SESSION_HOST" ]; then
+    dev_session_door_given "$door" || return 1
+    dev_session_door "$door" || return 1
+  fi
+  if [ ! -e "$DEV_SESSION_BLOB_FILE" ]; then
+    rm -f "$DEV_SESSION_MODE_FILE"
+    info "Developer session: no session of $DEV_SESSION_APP in $DEV_SESSION_ORG on this computer: nothing to end"
+    return 0
+  fi
+  dev_session_key || return 1
+  others="$(_dev_backends 2>/dev/null || true)"
+  [ -z "$others" ] || warn "Developer session: another checkout's backend of $DEV_SESSION_APP still runs; it loses its session in 5 minutes or less"
+  _dev_stop_refresher || { error "Developer session: the refresher is NOT stopped, so the session is NOT ended (run ./dev.sh signout again)"; return 1; }
+  # The token in a running container ends in 5 minutes or less.
   _dev_end_stored || return 1
-  info "Developer session: stopped; this computer's session is ended"
+  # The data mode belongs to the session that is over (the branch itself stays at the cockpit).
+  rm -f "$DEV_SESSION_MODE_FILE"
+  info "Developer session: signed out. The session is ended and removed from this computer; the next start signs in"
 }
 
 dev_session_status() {
@@ -735,6 +771,10 @@ dev_session_status() {
   echo "  Backend  →  http://localhost:$PORT_BACKEND"
   echo "  UI       →  http://$(_dev_local_host || echo "<not started>"):$PORT_UI"
   echo "  Ends     →  $(dx_session_end_text "$(cat "$DX_SESSION_EXP_FILE" 2>/dev/null || true)")"
+  if dev_branch_load 2>/dev/null; then
+    if [ "$DEV_SESSION_MODE" = "$DEV_SESSION_MODE_SHARED" ]; then echo "  Data     →  the shared dev data (--shared)"
+    else echo "  Data     →  your own branch${DEV_SESSION_AS_ROLE:+, seen as the role $DEV_SESSION_AS_ROLE}"; fi
+  fi
   pid="$(_dev_loop_pid || true)"
   if [ -n "$pid" ]; then
     echo "  Session  →  the refresher runs (process $pid)"

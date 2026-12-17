@@ -5,9 +5,11 @@ Every app backend starts the same way. These files must equal the template relea
 pins in ``.ajna/template-ref``, after the seed's placeholder substitution (ajna-app-infra
 github_seed.py: {{app-name}}, {{APP_NAME}}, {{tenant-id}}):
 
-    dev.sh  dev_platform.sh  dev_session.sh  dev_session_lib.sh  local_start.sh
+    dev.sh  dev_platform.sh  dev_session.sh  dev_session_lib.sh  dev_branch.sh  dev_door.sh
+    dev_dx.sh  local_start.sh
     local_kit_key.sh  local_dev_session.sh  local_dev.py
     docker-compose.local.yml  (its BASE_IMAGE line is the app's SDK pin and may differ)
+    ci/schema_compat.py       (the schema gate: every app has the same gate)
 
 ``local_dev_hooks.py`` is the app's own file (its display name, app-only local routes): it must
 exist; its content is the app's. ``.gitignore`` must contain every line of the template's
@@ -47,8 +49,9 @@ import tempfile
 from pathlib import Path
 
 TEMPLATE_URL = "https://github.com/ajnacloud-ksj/ajna-app-backend-template.git"
-PARITY_FILES = ("dev.sh", "dev_platform.sh", "dev_session.sh", "dev_session_lib.sh", "dev_dx.sh", "local_start.sh", "local_kit_key.sh",
-                "local_dev_session.sh", "local_dev.py", "docker-compose.local.yml")
+PARITY_FILES = ("dev.sh", "dev_platform.sh", "dev_session.sh", "dev_session_lib.sh", "dev_branch.sh", "dev_door.sh", "dev_dx.sh", "local_start.sh", "local_kit_key.sh",
+                "local_dev_session.sh", "local_dev.py", "docker-compose.local.yml",
+                "ci/schema_compat.py")
 HOOKS_FILE = "local_dev_hooks.py"
 #: Files an older release shipped and dev.sh no longer reads: drift once the pinned release lacks them.
 RETIRED_FILES = (".ajna/dev-door",)

@@ -4,7 +4,10 @@
 # Run from inside {app}-backend/ (this repo):
 #   ./dev.sh setup                  — first-time setup (copy .env, check SDK + UI repo)
 #   ./dev.sh start   [backend|ui]   — build & start (all services or one)
-#   ./dev.sh stop    [backend|ui]   — stop (all or one)
+#   ./dev.sh stop    [backend|ui]   — stop (all or one); developer mode keeps your sign-in
+#   ./dev.sh signout [--developer=<door>] — developer mode: end the session (the next start signs in)
+#   ./dev.sh start --developer [--shared | --as=<role>] — your own data branch (default), the shared
+#                                     dev data, or your branch seen as a role (./dev.sh roles)
 #   ./dev.sh restart [backend|ui]   — stop + start
 #   ./dev.sh logs    [backend|ui|all] [-f] [--since 10m] [--tail N] [--errors]
 #   ./dev.sh status                 — mode, URLs, health of each service, SDK
@@ -1293,9 +1296,13 @@ cmd_update() {
 
 cmd_start() {
   # Parse args: an optional service name plus optional --local / --remote DB flag.
-  local svc="" arg developer="" developer_flag=0 not_with=""
+  local svc="" arg developer="" developer_flag=0 not_with="" mode="" as_role="" branch_flag=""
   for arg in "$@"; do
     case "$arg" in
+      # Developer mode only (dev_branch.sh): the shared dev data, or the branch seen as a role.
+      --shared) mode="--shared"; branch_flag="--shared" ;;
+      --as=*)   as_role="${arg#--as=}"; branch_flag="--as"
+                [ -n "$as_role" ] || { error "DEV_AS_ROLE_REFUSED: --as needs a role name (--as=<role>; see ./dev.sh roles)"; return 1; } ;;
       --local)  IBEX_MODE=local; not_with="--local" ;;
       --remote) IBEX_MODE=remote ;;
       --platform=*) AJNA_PLATFORM_HOST="${arg#--platform=}"; not_with="--platform" ;;
@@ -1313,13 +1320,19 @@ cmd_start() {
       error "DEV_MODE_EXCLUSIVE: --developer does not go with $not_with: the developer mode runs no kit and no local data service; refused, nothing started"
       return 1
     fi
-    dev_session_start "$developer" "$svc"
+    dev_session_start "$developer" "$svc" "$mode" "$as_role"
     return
+  fi
+  if [ -n "$branch_flag" ]; then
+    error "DEV_FLAG_NEEDS_DEVELOPER: $branch_flag is a flag of the developer mode: ./dev.sh start --developer $branch_flag; refused, nothing started"
+    return 1
   fi
   if dev_session_active; then
     error "DEV_SESSION_ACTIVE: this checkout runs in the developer mode: ./dev.sh stop first, or start again with --developer=<door>"
     return 1
   fi
+  # A kit start: the checkout is a kit checkout again (db-setup and reset-db are the kit's).
+  dev_session_forget_stopped
   check_docker
   require_ibex_base || exit 1
   ensure_ghcr_login   # auth to ghcr.io so the private base image is pullable for the build
@@ -1473,19 +1486,50 @@ cmd_stop() {
 cmd_restart() {
   # Extract the service (first non-flag arg) for stop; forward all args to start
   # so --local / --remote are honored.
-  local svc="" arg developer="" developer_flag=0
+  local svc="" arg developer="" developer_flag=0 branch_flag="" kept
   for arg in "$@"; do
     case "$arg" in
       --developer=*) developer="${arg#--developer=}"; developer_flag=1 ;;
       --developer) developer_flag=1 ;;
+      --shared|--as=*) branch_flag="$arg" ;;
       --local|--remote|--platform=*) ;;
       *) svc="$arg" ;;
     esac
   done
   # A developer restart that the start would refuse for its door stops nothing.
   if [ "$developer_flag" = "1" ]; then dev_session_door_given "$developer" || return 1; fi
+  # Developer mode: stop keeps the session, and the start goes on with the running session's door
+  # (read BEFORE the stop removes its marker), so a restart with no developer flag needs no sign-in.
+  if [ "$developer_flag" = "0" ] && dev_session_active; then
+    set -- "$@" "--developer=$(cat "$DEV_SESSION_ACTIVE_FILE")"
+  fi
+  # ... and with the running session's data mode, when this command line names none (read
+  # before the stop, like the door): a restart never moves a session to other data.
+  if [ -z "$branch_flag" ] && dev_session_active && dev_session_door "$(cat "$DEV_SESSION_ACTIVE_FILE")"; then
+    kept="$(dev_branch_restart_flags)"
+    [ -z "$kept" ] || set -- "$@" "$kept"
+  fi
   cmd_stop "$svc" || true
   cmd_start "$@"
+}
+
+# The roles that `start --developer --as=<role>` takes (dev_branch.sh): the app's own file, no call.
+cmd_roles() {
+  dev_branch_roles
+}
+
+# Developer mode: end the session at the cockpit and remove it from this computer.
+cmd_signout() {
+  local arg door=""
+  for arg in "$@"; do
+    case "$arg" in
+      --developer=*) door="${arg#--developer=}" ;;
+      --developer) ;;
+      *) error "signout takes only --developer=<door> (got '$arg')"; return 1 ;;
+    esac
+  done
+  if dev_session_active; then check_docker; fi
+  dev_session_signout "$door"
 }
 
 # One merged, service-prefixed stream (dev_dx.sh dx_logs): the recent lines, or -f to follow.
@@ -1578,6 +1622,10 @@ wait_backend() {
 }
 
 cmd_db_setup() {
+  # Developer mode: the cockpit applies the schema to the developer's branch (dev_branch.sh).
+  if dev_session_active; then dev_branch_db_setup; return; fi
+  # ... and after ./dev.sh stop it is refused by name: never the kit path below (dev_session.sh).
+  if dev_session_stopped; then dev_session_stopped_refusal db-setup; return; fi
   if [ -n "${AJNA_PLATFORM_HOST:-}" ]; then
     error "Remote platform: the platform host's runner deploys this app (./dev.sh deploy there); no deploy key comes to this computer"
     return 1
@@ -1707,6 +1755,12 @@ kit_first_deploy() {
 # this order: the data service, the cockpit's seed (PLATFORM_BOOTSTRAP), then the apps
 # (./dev.sh start --local). So no kit identities, no app container and no db-setup run here.
 cmd_reset_db() {
+  # Developer mode: no local database to wipe; the cockpit empties the developer's own branch,
+  # then the schema and the seed go in again (dev_branch.sh).
+  if dev_session_active; then dev_branch_reset "$@"; return; fi
+  # ... and after ./dev.sh stop it is refused by name: the kit path below DELETES the local
+  # data service's volumes, which is never what "reset my branch" means (dev_session.sh).
+  if dev_session_stopped; then dev_session_stopped_refusal reset-db; return; fi
   local data_only=0
   case "${1:-}" in
     "") ;;
@@ -1767,6 +1821,7 @@ case "$CMD" in
   update)   cmd_update   "$@" ;;
   start)    cmd_start    "$@" ;;
   stop)     cmd_stop     "${1:-}" ;;
+  signout)  cmd_signout  "$@" ;;
   restart)  cmd_restart  "$@" ;;
   logs)     cmd_logs     "$@" ;;
   status)   cmd_status ;;
@@ -1775,6 +1830,7 @@ case "$CMD" in
   deploy)   cmd_deploy ;;
   reset-db) cmd_reset_db "$@" ;;
   doctor)   cmd_doctor   "$@" ;;
+  roles)    cmd_roles ;;
   help|*)
     echo ""
     echo "Usage: $0 <command> [service] [--local|--remote]"
@@ -1793,17 +1849,22 @@ case "$CMD" in
     echo "                     ajna-cockpit-backend and ajna-cockpit-ui, ibex-scheduler,"
     echo "                     ajna-app-infra, ajna-cloud-bricks; and ~/ajna/apps/portal/"
     echo "                     portal-backend and portal-ui (or PORTAL_BACKEND_PATH/PORTAL_UI_PATH)."
-    echo "  stop   [svc]       Stop (all or one service)"
-    echo "  restart [svc]      Stop + start"
+    echo "  stop   [svc]       Stop (all or one service). Developer mode: keeps your sign-in"
+    echo "  signout            Developer mode: end your session (the next start signs in)"
+    echo "  restart [svc]      Stop + start (developer mode: keeps your sign-in and its door)"
     echo "  logs [backend|ui|all] [-f] [--since 10m] [--tail N] [--errors]"
     echo "                     One merged stream: the last 200 lines (-f follows); --errors keeps"
     echo "                     the error lines and whole tracebacks (paste them in a bug report)"
     echo "  status             Mode, URLs, the health of each container (docker inspect), SDK"
     echo "  doctor [--developer]  Checks: Docker, compose, ghcr, arch, ports, opener, .env keys, SDK"
+    echo "  roles              Developer mode: the roles that start --developer --as=<role> takes"
     echo "  build  [svc]       Rebuild image(s) without starting"
     echo "  db-setup           Database setup with IBEX_MODE=remote only (on the kit the runner runs it: ./dev.sh deploy)"
+    echo "                     Developer mode: send src/schemas to your branch now (the cockpit applies them)"
     echo "  deploy             Local deploy of the COMMITTED HEAD via the local runner and cockpit"
     echo "  reset-db           Wipe local IbexDB data (volumes) + rebuild fresh — local only"
+    echo "                     Developer mode: empty YOUR OWN branch, then its schema and seed again"
+    echo "                     (it asks first; --yes answers for a script)"
     echo "  reset-db --data-only  Wipe, then start ONLY the data service (the cockpit seeds next)"
     echo ""
     echo "IbexDB backend selection (start/restart/update):"
@@ -1815,8 +1876,16 @@ case "$CMD" in
     echo "  --developer=https://<your-organisation>.<app>.<zone>"
     echo "                     The address you open this app at in your browser, in YOUR organisation."
     echo "                     No address is committed: --developer alone is refused."
-    echo "                     No kit, no AWS access. Each start shows a match number and opens the"
-    echo "                     sign-in page: type the number there. Your sign-in adds this computer."
+    echo "                     No kit, no AWS access. The first start shows a match number and opens"
+    echo "                     the sign-in page: type the number there. Your sign-in adds this computer."
+    echo "                     stop keeps your sign-in: the next start in the session needs none."
+    echo "                     signout ends it. A session that ended or was refused: a new sign-in."
+    echo "                     DATA: your own branch of the cloud dev data (only you work in it). The"
+    echo "                     cockpit applies src/schemas to it at a start when they changed (no build)."
+    echo "                     A branch has rows, table descriptions and files only: jobs, notifications,"
+    echo "                     connections, roles, exports and the audit log need --shared."
+    echo "  --shared           With --developer=<address>: the shared dev data, with the developer role."
+    echo "  --as=<role>        With --developer=<address>: your branch seen as that role (see: roles)."
     echo "                     Not with --platform or --local. Loopback only. Ports: 8000 and 5173,"
     echo "                     or the next free ones (AJNA_DEV_PORT_BACKEND, AJNA_DEV_PORT_UI)."
     echo ""
