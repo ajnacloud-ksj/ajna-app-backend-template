@@ -194,7 +194,13 @@ def test_the_session_end_is_said_with_the_time_left(tmp_path):
     assert out.returncode == 0, out.stderr
     first, second = out.stdout.strip().splitlines()
     assert re.search(r"UTC \(in 3h [0-9]+m\)$", first), first
-    assert second.endswith("(ENDED: ./dev.sh start --developer)"), second
+    # A plain --developer is refused (no committed door): the hint names what to give.
+    assert second.endswith("(ENDED: ./dev.sh start --developer=<your organisation's address of this app>)"), second
+
+
+def test_no_hint_offers_a_plain_developer_start():
+    for line in DX_SH.read_text(encoding="utf-8").splitlines():
+        assert not re.search(r"dev\.sh start --developer(?!=)", line), line
 
 
 # ── logs: one merged stream, a service filter, --errors ───────────────────────────────────────

@@ -7,9 +7,9 @@
 #
 #   ./dev.sh start --developer=https://<your-organisation>.<app>.<zone>
 #
-# The door is the app address of the developer's OWN organisation (the portal: My account →
-# Computers, or the invitation). No door is committed and there is no default: a start with no
-# door is refused by name (DEVELOPER_DOOR_REQUIRED), before any key and any sign-in.
+# The door is the app address of the developer's OWN organisation: the address they open this app
+# at in a browser. No door is committed and there is no default: a start with no door is refused
+# by name (DEVELOPER_DOOR_REQUIRED), before any key and any sign-in.
 #
 # How it works:
 #   * THE MACHINE KEY. One P-256 key for this machine, made here with openssl, owner-only
@@ -60,14 +60,24 @@ dev_session_bind_check() {
   fi
 }
 
+# The zones of this app, one per line: each line of the committed list that is a zone. A carriage
+# return (a CRLF checkout) and spaces at the end of a line are not part of the zone.
+_dev_zones() {
+  local line label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
+  [ -f "$DEV_SESSION_ZONES_FILE" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ "$line" =~ ^($label)(\.$label)+$ ]] || continue
+    printf '%s\n' "$line"
+  done < "$DEV_SESSION_ZONES_FILE"
+}
+
 # The door's zone is a listed zone, or below one (mini.samagra.cloud is below samagra.cloud).
 _dev_zone_listed() {
-  local zone="$1" line label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
-  [ -f "$DEV_SESSION_ZONES_FILE" ] || return 1
-  while IFS= read -r line || [ -n "$line" ]; do
-    [[ "$line" =~ ^($label)(\.$label)+$ ]] || continue
+  local zone="$1" line
+  while IFS= read -r line; do
     if [ "$zone" = "$line" ] || [ "${zone%".$line"}" != "$zone" ]; then return 0; fi
-  done < "$DEV_SESSION_ZONES_FILE"
+  done < <(_dev_zones)
   return 1
 }
 
@@ -167,33 +177,38 @@ _dev_no_stale_door_file() {
   return 1
 }
 
-# The zones of this app on one line ("a, b"): the lines that _dev_zone_listed takes.
+# The zones of this app on one line ("a, b"), for a message.
 _dev_zones_shown() {
-  local line out="" label='[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?'
-  [ -f "$DEV_SESSION_ZONES_FILE" ] || return 0
-  while IFS= read -r line || [ -n "$line" ]; do
-    [[ "$line" =~ ^($label)(\.$label)+$ ]] || continue
-    out="${out:+$out, }$line"
-  done < "$DEV_SESSION_ZONES_FILE"
+  local line out=""
+  while IFS= read -r line; do out="${out:+$out, }$line"; done < <(_dev_zones)
   printf '%s\n' "$out"
 }
 
 # A start with no door: there is no default and no guess. The refusal shows the shape of the
-# address with this app's id and this app's zone list; the organisation is the developer's own.
+# address with this app's id and this app's zone; the organisation is the developer's own. With
+# two zones or more the list has its own line, so no line to copy holds it.
 _dev_door_required() {
-  local app zones address
+  local app zones zone
   app="$(kit_app)" || return 1
   zones="$(_dev_zones_shown)"
   case "$zones" in
     "") error "DEV_DOOR_ZONE_REFUSED: this app lists no developer zone (${DEV_SESSION_ZONES_FILE#"$SCRIPT_DIR/"}, a committed file); refused, nothing started"
         return 1 ;;
-    *", "*) address="https://<your-organisation>.$app.<zone> (zone: $zones)" ;;
-    *) address="https://<your-organisation>.$app.$zones" ;;
+    *", "*) zone="<zone>" ;;
+    *) zone="$zones" ;;
   esac
-  error "DEVELOPER_DOOR_REQUIRED: name the address of $app in YOUR organisation (the portal: My account → Computers, or your invitation); refused, nothing started"
-  echo "  Run: ibex login --door $address   then: ibex dev start --developer" >&2
+  error "DEVELOPER_DOOR_REQUIRED: name the address of $app in YOUR organisation: the address you open this app at in your browser, https://<your-organisation>.$app.$zone; refused, nothing started"
+  echo "  Run: ibex login --door https://<your-organisation>.$app.$zone   then: ibex dev start --developer" >&2
   echo "  Or:  ./dev.sh start --developer=<that address>" >&2
+  [ "$zone" = "$zones" ] || echo "  <zone> is one of the zones of this app: $zones" >&2
   return 1
+}
+
+# The checks of the door argument that need no session and stop nothing: before a start, and
+# before the stop of a restart (a refused restart must leave the session that runs).
+dev_session_door_given() {
+  _dev_no_stale_door_file || return 1
+  [ -n "$1" ] || { _dev_door_required; return 1; }
 }
 
 # The local page's host: <devorg>.<app>-<16 hex>.localhost. The hex is new at each start and the
@@ -626,8 +641,7 @@ dev_session_start() {
   esac
   _dev_no_trace || return 1
   dev_session_bind_check || return 1
-  _dev_no_stale_door_file || return 1
-  [ -n "$door" ] || { _dev_door_required; return 1; }
+  dev_session_door_given "$door" || return 1
   dev_session_door "$door" || return 1
   dev_session_ports || return 1
   dev_session_env_check || return 1

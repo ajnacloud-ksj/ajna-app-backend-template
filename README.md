@@ -219,9 +219,9 @@ This mode starts only the backend and the UI of this app. The cockpit, the sign-
 service stay in cloud dev. You need Docker and a browser. You need no AWS access, no kit and no
 platform checkout. `dev_session.sh` and `dev_session_lib.sh` have the details.
 
-- **The door.** It is the address of this app in YOUR organisation. The portal (My account →
-  Computers) and your invitation show it. No door is committed: `--developer` with no address is
-  refused (`DEVELOPER_DOOR_REQUIRED`). The zone must be in `.ajna/dev-door-zones` (a committed
+- **The door.** It is the address of this app in YOUR organisation: the address you open this
+  app at in your browser. No door is committed: `--developer` with no address is refused
+  (`DEVELOPER_DOOR_REQUIRED`). The zone must be in `.ajna/dev-door-zones` (a committed
   file of the app). No setting changes that list. The `ibex` CLI uses the same address:
   `ibex login --door <address>`, then `ibex dev start --developer`.
 - **First start on a computer.** `dev.sh` makes a key for this computer

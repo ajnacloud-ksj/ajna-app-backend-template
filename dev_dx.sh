@@ -88,7 +88,7 @@ dx_session_end_text() {
   [[ "$exp" =~ ^[0-9]{9,11}$ ]] || { echo "unknown (no session end recorded)"; return 0; }
   left=$(( exp - $(date +%s) ))
   if [ "$left" -le 0 ]; then
-    echo "ended $(_dx_utc "$exp") UTC (ENDED: ./dev.sh start --developer)"
+    echo "ended $(_dx_utc "$exp") UTC (ENDED: ./dev.sh start --developer=<your organisation's address of this app>)"
   else
     echo "ends $(_dx_utc "$exp") UTC (in $((left / 3600))h $(((left % 3600) / 60))m)"
   fi
@@ -409,7 +409,7 @@ dx_doctor() {
   elif [ -n "${IBEX_BASE:-}" ] && [ -f "${IBEX_BASE}/ajna-cloud-bricks/local/scripts/kit_instance.py" ]; then
     _dx_check ok kit "IBEX_BASE=$IBEX_BASE (the kit's ports come from its table)"
   else
-    _dx_check FAIL kit "IBEX_BASE_MISSING: export IBEX_BASE=<folder of the platform checkouts> (with ajna-cloud-bricks), or use ./dev.sh start --developer"
+    _dx_check FAIL kit "IBEX_BASE_MISSING: export IBEX_BASE=<folder of the platform checkouts> (with ajna-cloud-bricks), or use ./dev.sh start --developer=<your organisation's address of this app>"
   fi
   _dx_doctor_tools "$mode"
   _dx_doctor_sdk "$mode"
