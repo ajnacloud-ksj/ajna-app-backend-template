@@ -2,7 +2,7 @@
 # ^ BASE_IMAGE is intentionally defaulted-less (see below); this silences the lint that
 #   would otherwise warn on every legitimate build.
 # Built on the shared Ajna Lambda base image (ajna-lambda-base) — the SDK + common deps are
-# PREBAKED (ajna-cloud, fastapi, uvicorn, boto3, requests, python-jose, python-dotenv, uv). The
+# PREBAKED (ajna-cloud, fastapi, uvicorn, boto3, requests, PyJWT, python-dotenv, uv). The
 # build passes BASE_IMAGE = <this account's ECR>/ajna-lambda-base:<tag>; bumping that tag is the
 # single SDK-version lever (no private CodeArtifact wheel download — the SDK travels in the image).
 #

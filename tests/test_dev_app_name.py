@@ -174,7 +174,9 @@ def test_a_fresh_checkout_reaches_the_first_network_call_of_the_developer_mode(t
     env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path / "home"),
            "XDG_CONFIG_HOME": str(tmp_path / "cfg"), "TERM": "dumb"}
     (tmp_path / "home").mkdir()
-    got = subprocess.run([BASH, str(repo / "dev.sh"), "start", "--developer=https://org.acme.samagra.cloud"],
+    zone = [x for x in (repo / ".ajna" / "dev-door-zones").read_text(encoding="utf-8").splitlines()
+            if x and not x.startswith("#")][0]
+    got = subprocess.run([BASH, str(repo / "dev.sh"), "start", f"--developer=https://org.acme.{zone}"],
                          capture_output=True, text=True, timeout=60, env=env, cwd=repo, check=False)
     out = got.stdout + got.stderr
     # No refusal about the id or about a missing .env: the id comes from the repo.

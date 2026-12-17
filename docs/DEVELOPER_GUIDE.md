@@ -54,10 +54,10 @@ The app team sets these files once. Until they do, the developer mode refuses to
 | File | Must contain | Refusal if not set |
 |---|---|---|
 | `.ajna/app-name` | The app's registry id, one line. | `APP_NAME_NOT_SET`, `APP_NAME_FILE_INVALID`, `APP_NAME_INVALID` |
-| `.ajna/dev-door` | The developer door, `https://<devorg>.<app>.<zone>`, one line. | `DEV_DOOR_NOT_SET` (the template ships the word `not-set`) |
 | `.ajna/dev-door-zones` | The zones a door can use, one per line. | `DEV_DOOR_ZONE_REFUSED` |
 
-The SDK in the app's base image must be version 8.1.0 or later. `doctor --developer` checks it.
+The SDK in the app's base image must be version 8.3.0 or later (8.3.0 has `ajna_cloud.jwt_verify`, which the sign-in
+needs). `doctor --developer` checks it.
 
 ---
 
@@ -68,8 +68,12 @@ The SDK in the app's base image must be version 8.1.0 or later. `doctor --develo
 ```bash
 cd <app>-backend
 ./dev.sh doctor --developer
-./dev.sh start --developer
+./dev.sh start --developer=<door>
 ```
+
+`<door>` is the address of this app in YOUR organisation: the address you open the app at in your
+browser, `https://<your-organisation>.<app>.<zone>`. No door is committed. A plain `--developer`
+is refused with `DEVELOPER_DOOR_REQUIRED`.
 
 ### 3.2 What happens
 
@@ -113,8 +117,8 @@ Set other ports with `AJNA_DEV_PORT_BACKEND` and `AJNA_DEV_PORT_UI`. The two num
 
 | Task | Command | Result |
 |---|---|---|
-| Start all | `./dev.sh start --developer` | Starts the backend and the UI. Uses the stored session. No sign-in while it lasts. |
-| Start one service | `./dev.sh start --developer backend` or `ui` | Only `backend` and `ui` are allowed. The UI needs an active backend first. |
+| Start all | `./dev.sh start --developer=<door>` | Starts the backend and the UI. Uses the stored session. No sign-in while it lasts. |
+| Start one service | `./dev.sh start --developer=<door> backend` or `ui` | Only `backend` and `ui` are allowed. The UI needs an active backend first. |
 | Stop | `./dev.sh stop` | Stops the containers and the token loop. **Keeps your session.** |
 | Restart | `./dev.sh restart` | Stop and start. Keeps your session, your door and your data mode. |
 | Status | `./dev.sh status` | Mode, URLs, health of each container, the data mode, and the end of the session. |
@@ -151,9 +155,9 @@ Set other ports with `AJNA_DEV_PORT_BACKEND` and `AJNA_DEV_PORT_UI`. The two num
 
 | Mode | Start command | Data | Table changes | Seed rows |
 |---|---|---|---|---|
-| Your branch (default) | `./dev.sh start --developer` | Your own branch | Applied by the cockpit when `src/schemas` changes. | Yes, once for a new or reset branch. |
-| Shared dev data | `./dev.sh start --developer --shared` | Shared dev data, with the developer role | None. `db-setup` refuses with `DEV_DB_SETUP_BRANCH_ONLY`. | No |
-| Your branch as a role | `./dev.sh start --developer --as=<role>` | Your branch, seen as the role | Same as your branch. | No. A new branch stays empty. |
+| Your branch (default) | `./dev.sh start --developer=<door>` | Your own branch | Applied by the cockpit when `src/schemas` changes. | Yes, once for a new or reset branch. |
+| Shared dev data | `./dev.sh start --developer=<door> --shared` | Shared dev data, with the developer role | None. `db-setup` refuses with `DEV_DB_SETUP_BRANCH_ONLY`. | No |
+| Your branch as a role | `./dev.sh start --developer=<door> --as=<role>` | Your branch, seen as the role | Same as your branch. | No. A new branch stays empty. |
 
 The data mode is stored with the session. A `restart` keeps the mode. To change the mode, run
 `./dev.sh stop`, then start with the other flag.
@@ -172,7 +176,7 @@ The 8 hex characters come from the cockpit. Use the printed name. Do not create 
 
 ### 5.3 Default branch
 
-`./dev.sh start --developer` opens your branch at the first start. The branch starts empty. The
+`./dev.sh start --developer=<door>` opens your branch at the first start. The branch starts empty. The
 app's seed fills it. The seed runs one time for each branch. A reset branch runs the seed again.
 The seed never runs with `--shared` or with `--as`.
 
@@ -186,7 +190,7 @@ log. These areas are not in a branch. The SDK refuses them there with `DataAreaV
 
 ```bash
 ./dev.sh roles
-./dev.sh start --developer --as=<role>
+./dev.sh start --developer=<door> --as=<role>
 ```
 
 - `<role>` must match `^[a-z0-9][a-z0-9_-]{0,63}$`. Otherwise the command refuses with `DEV_AS_ROLE_REFUSED`.
@@ -195,7 +199,7 @@ log. These areas are not in a branch. The SDK refuses them there with `DataAreaV
 - `roles` reads the starter roles in `capabilities.generated.json`. If the file has no starter role,
   it refuses with `DEV_ROLES_NONE`. If the file is absent, it refuses with `DEV_ROLES_FILE_MISSING`.
 - A new branch that starts with `--as` has no seed rows. To seed it, run `./dev.sh stop`, then
-  `./dev.sh start --developer` without `--as`.
+  `./dev.sh start --developer=<door>` without `--as`.
 
 ### 5.6 `db-setup`
 
@@ -273,7 +277,7 @@ service) does not write it.
 ### 6.1 Steps
 
 1. Edit the files in `src/schemas/`. Each table is one file: `src/schemas/app_<name>.json`.
-2. Run `./dev.sh start --developer`, or `./dev.sh restart`, or `./dev.sh db-setup` now.
+2. Run `./dev.sh start --developer=<door>`, or `./dev.sh restart`, or `./dev.sh db-setup` now.
 3. `dev.sh` compares the schema hash with the hash of your branch. When they differ, it sends the
    schema to the cockpit. The cockpit applies it. No build runs.
 4. Run your tests. The CI gate runs again when you open a pull request.
@@ -390,7 +394,7 @@ Each line starts with `ok`, `WARN` or `FAIL`. The labels are:
 | `port` | The default ports are free, or a developer session of this checkout uses them. |
 | `tools` | Required command-line tools exist. |
 | `opener` | A command opens the browser. Without one, `dev.sh` prints the address. |
-| `sdk` | The base image's SDK is 8.1.0 or later. |
+| `sdk` | The base image's SDK is 8.3.0 or later. |
 | `branch` | The SDK in the backend image has the developer branch tools. A WARN means the image is not built yet. |
 | `.env` | No key is refused or ignored in the developer mode. |
 
@@ -408,8 +412,8 @@ in brackets after `Developer session (`.
 
 | Code | Description | What to do |
 |---|---|---|
-| `grant_replayed` | The session was used from another place. The cockpit closed it. | Run `./dev.sh start --developer` again and sign in. |
-| `session_expired` | The 24-hour session ended. | Run `./dev.sh start --developer` and sign in on the page. |
+| `grant_replayed` | The session was used from another place. The cockpit closed it. | Run `./dev.sh start --developer=<door>` again and sign in. |
+| `session_expired` | The 24-hour session ended. | Run `./dev.sh start --developer=<door>` and sign in on the page. |
 | `dev_sign_in_again` | The browser sign-in is too old for a new session. | Run the start. On the page, sign in again when it asks, then type the number. |
 | `machine_not_approved` | This computer was removed from developer sessions. | Run the start and sign in. That adds the computer again. |
 | `dev_signature_invalid` | The computer is not registered, or its key changed. | Run the start to pair the computer again. |
@@ -428,13 +432,13 @@ in brackets after `Developer session (`.
 | `DEV_CONSENT_URL_REFUSED` | The consent address is not the door's page. The page is not opened. | Tell the platform operator. |
 | `DEV_COCKPIT_URL_CHANGED` (WARN) | The relay names another cockpit than the backend uses. | Run `./dev.sh stop`, then start again. |
 | `DEV_COCKPIT_URL_MISMATCH` | The SDK refuses requests until the backend restarts. | Run `./dev.sh stop`, then start again. |
-| `Developer session: the relay's answer for your stored session could not be used, so it is removed` | The stored session is not usable. It was removed. | Run `./dev.sh start --developer` and sign in. |
+| `Developer session: the relay's answer for your stored session could not be used, so it is removed` | The stored session is not usable. It was removed. | Run `./dev.sh start --developer=<door>` and sign in. |
 
 ### 8.2 Data branch (cockpit relay and data service)
 
 | Code | Description | What to do |
 |---|---|---|
-| `DEV_AREA_LIMIT` | The organisation has the maximum number of developer branches. | An admin removes an unused branch. Or work on the shared data: `./dev.sh start --developer --shared`. |
+| `DEV_AREA_LIMIT` | The organisation has the maximum number of developer branches. | An admin removes an unused branch. Or work on the shared data: `./dev.sh start --developer=<door> --shared`. |
 | `DEV_AREA_DEV_ONLY` | A developer branch exists only in the dev environment. The door is not in it. | Use the dev door. |
 | `DEV_AREA_NOT_OPEN` | Your branch is not open. | Run the start again. If it stays, tell the platform operator. |
 | `DEV_AREA_APP_NOT_ACTIVE` | The app is not active in the organisation, so it has no branches. | Ask an admin of the organisation. |
@@ -442,7 +446,7 @@ in brackets after `Developer session (`.
 | `DEV_AREA_NOT_A_DEVELOPER` | Your account has no developer role for the app. | Ask an admin of the organisation. |
 | `DEV_AREA_DROPPED` | Your branch was removed. | Run `./dev.sh restart`. It opens a new empty branch with the seed. |
 | `DEV_AREA_DROPPING`, `DEV_AREA_DROP_IN_PROGRESS` | The branch is removed now, or its reset did not finish. | Wait a minute. Run `./dev.sh reset-db` again. |
-| `dev_branch_unknown` | You have no branch yet. For `reset-db`, there is nothing to reset. | Run `./dev.sh start --developer`. |
+| `dev_branch_unknown` | You have no branch yet. For `reset-db`, there is nothing to reset. | Run `./dev.sh start --developer=<door>`. |
 | `dev_branch_unavailable` | The platform cannot serve branches now. | Tell the platform operator. Try again later. |
 | `dev_schema_invalid` | The cockpit refused the files in `src/schemas`. | Correct the files. Run `./dev.sh db-setup`. |
 | `dev_apply_in_progress`, `dev_schema_apply_failed` | The cockpit cannot finish the schema change now. | Wait a minute. Run `./dev.sh db-setup`. |
@@ -450,6 +454,7 @@ in brackets after `Developer session (`.
 | `AS_ROLE_LOCAL_ONLY` | `--as` was used with the shared data. | Remove `--shared`, or remove `--as`. |
 | `dev_request_malformed` | This `dev.sh` and the deployed dev app do not match. | Tell the platform operator. |
 | `DEV_ANSWER_NOT_FOR_THIS_MODE` | The relay answer is not for the data mode you asked for. Nothing was kept. | Run the start again. |
+| `DEV_ANSWER_NOT_DEVELOPER_PURPOSE` | A shared-mode answer does not carry `developer_purpose: true`, so it is not a developer token. Nothing was kept. | Tell the platform team: the cockpit's relay can be older than your `dev.sh`. Work in your branch until it is fixed. |
 | `DEV_ANSWER_MALFORMED` | The relay answer is not in the expected form. Nothing was kept. | Run the start again. If it stays, tell the platform operator. |
 | `DEV_REQUEST_TOO_LARGE` | The schema files are larger than the relay accepts. | Reduce the schema size. |
 | `DEV_SCHEMA_OTHER_CHECKOUT` | Another checkout of the app runs on the same branch. | Run `./dev.sh stop` in the other checkout. |
@@ -475,7 +480,8 @@ in brackets after `Developer session (`.
 
 | Code | Description | What to do |
 |---|---|---|
-| `DEV_DOOR_NOT_SET` | `.ajna/dev-door` has no door. | The app team sets the door. Or give `--developer=<door>`. |
+| `DEVELOPER_DOOR_REQUIRED` | `--developer` with no address. No door is committed. | Give the address of this app in YOUR organisation: `--developer=https://<your-organisation>.<app>.<zone>`. |
+| `DEVELOPER_DOOR_FILE_STALE` | The checkout still has `.ajna/dev-door` of an older template. It is not read. | Delete it (`git rm .ajna/dev-door`). Give `--developer=<door>`. |
 | `DEV_DOOR_REFUSED` | The door is not `https://<devorg>.<app>.<zone>` of this app (lower case, no port, no path). | Use the correct door. |
 | `DEV_DOOR_ZONE_REFUSED` | The zone is not in `.ajna/dev-door-zones`. | Use a listed zone. The list is committed to the app repo. |
 | `DEV_ENV_HAS_APP_IDENTITY` | `.env` sets a key that a developer computer must not hold. | Remove the line from `.env`. |
@@ -484,13 +490,13 @@ in brackets after `Developer session (`.
 | `DEV_PORT_REFUSED` | No free port near the defaults, or the two port variables are equal. | Set `AJNA_DEV_PORT_BACKEND` and `AJNA_DEV_PORT_UI` to two different numbers. |
 | `DEV_BASE_IMAGE_REFUSED` | `AJNA_DEV_BASE_IMAGE` is not an image reference. | Use `name[:tag][@sha256:digest]`. |
 | `DEV_BASE_IMAGE` (WARN) | The backend builds on `AJNA_DEV_BASE_IMAGE`, not the compose base image. | Check that this is intended. |
-| `DEV_SDK_TOO_OLD` | The base image has an SDK older than 8.1.0. | Update `BASE_IMAGE` in `docker-compose.local.yml`. Run `./dev.sh build backend`. |
+| `DEV_SDK_TOO_OLD` | The base image has an SDK older than 8.3.0. | Update `BASE_IMAGE` in `docker-compose.local.yml`. Run `./dev.sh build backend`. |
 | `DEV_BACKEND_EXITING` | The backend container exits at start. The last error lines follow. | Read the lines. Run `./dev.sh logs backend --errors`. |
 | `DEV_BACKEND_NOT_FOUND` | No backend container is active. | Run `docker ps -a`, then `./dev.sh logs backend`. |
 | `DEV_BACKEND_NOT_RUNNING` | The backend container is not in the state 'running'. | Run `./dev.sh logs backend`. |
 | `DEV_BACKEND_NOT_HEALTHY` | The backend is not healthy after 300 seconds. | Run `./dev.sh logs backend --errors`. |
 | `DEV_UI_MISSING` | The UI checkout is not present and cannot be cloned. | Check your GitHub access to the UI repo. |
-| `The developer mode's ui needs the backend first` | `start --developer ui` ran with no active backend. | Run `./dev.sh start --developer` first. |
+| `The developer mode's ui needs the backend first` | `start --developer ui` ran with no active backend. | Run `./dev.sh start --developer=<door>` first. |
 | `The developer mode starts backend and ui only` | Another service name was given. | Use `backend` or `ui`. |
 | `DEV_KEY_NOT_MADE` | `openssl` cannot make the computer key. | Install or repair `openssl`. |
 | `DEV_KEY_NOT_OWNER_ONLY` | The key or its folder is not owner-only. | Run `chmod 700 <folder>` and `chmod 600 <key>`. |
@@ -553,7 +559,7 @@ No. Each developer has one branch for each app and organisation. Each developer 
 Both developers can use `--shared`. The shared data has no table changes from a developer. Tables change only with a deploy.
 
 **I use a new computer. What do I do?**
-Run `./dev.sh doctor --developer`, then `./dev.sh start --developer`. The key is made on the new computer.
+Run `./dev.sh doctor --developer`, then `./dev.sh start --developer=<door>`. The key is made on the new computer.
 Sign in on the page to add it. The README states a limit of 2 computers for each app. The code states only
 "the maximum number". Remove an old computer in the portal (My account, then Computers) when you reach the limit.
 The old computer keeps its session until it ends.
@@ -569,7 +575,7 @@ cloud dev environment. Developers have no AWS access. Every data call goes throu
 
 **Why does `db-setup` or `reset-db` say `DEV_SESSION_STOPPED`?**
 The commands use your branch only while a session runs, because they need the running backend. After `./dev.sh stop`
-they do nothing. Run `./dev.sh start --developer` first (or `./dev.sh start` for the local kit). See section 5.8.
+they do nothing. Run `./dev.sh start --developer=<door>` first (or `./dev.sh start` for the local kit). See section 5.8.
 
 **Does a schema change wait for a build?**
 No. The cockpit applies the schema to your branch. The backend image does not change.
@@ -594,4 +600,4 @@ No. The developer mode refuses app-identity keys, such as `COCKPIT_APP_CREDENTIA
 | `local_start.sh` | Backend container start and the SDK check. |
 | `ci/schema_compat.py` | The schema gate. |
 | `src/schemas/migrations/README.md` | Plan files. |
-| `.ajna/app-name`, `.ajna/dev-door`, `.ajna/dev-door-zones` | App identity, door and zones. |
+| `.ajna/app-name`, `.ajna/dev-door-zones` | App identity and the zones of a door. No door is committed. |
