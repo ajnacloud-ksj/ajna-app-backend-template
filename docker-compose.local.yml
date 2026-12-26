@@ -25,8 +25,10 @@ services:
         # single SDK-version lever. dev.sh reads THIS value for the ghcr login.
         # Keep it at or above the cockpit's DEFAULT_BASE_IMAGE_TAG (what a new app deploys
         # on); src/app.py needs >= 1.53.1 for AuthHandlers.auth_routes().
-        # THE ONE SDK VERSION SOURCE in this repo: the SDK fleet bump edits this line. ci/test.sh
-        # (the CI test job) reads the SDK version from it, and dev.sh reads the image from it.
+        # THE ONE SDK VERSION SOURCE in this repo. It follows the BOM's Ibex dev SDK (ajna-app-infra
+        # platform-versions.yaml sdk.fleet_env.ibex.dev): the SDK fleet bump job opens a reviewed PR
+        # that moves this line when that value changes (ajna-app-infra scripts/sdk_app_pins.py).
+        # ci/test.sh (the CI test job) reads the SDK version from it, and dev.sh reads the image.
         # SDK 4 is token only: no IbexDB key anywhere (see .env.example). A dev build tag
         # (py312-X.Y.Z.devN) is accepted: it is the PEP 440 version CodeArtifact holds.
         BASE_IMAGE: ghcr.io/ajnacloud-ksj/ajna-lambda-base:py312-8.4.2

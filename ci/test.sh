@@ -4,7 +4,8 @@
 #
 # ONE SDK VERSION SOURCE. The SDK version is NOT written here or in the workflow. It is read from
 # BASE_IMAGE in docker-compose.local.yml (`...ajna-lambda-base:py312-X.Y.Z`), the one place in
-# this repo that the SDK fleet bump edits (dev.sh reads the same line). The deploy gets its image
+# this repo that the SDK fleet bump edits, by a reviewed PR that moves it to the BOM's Ibex dev SDK
+# (ajna-app-infra sdk.fleet_env.ibex.dev, scripts/sdk_app_pins.py; dev.sh reads the same line). The deploy gets its image
 # tag from the Pulumi stack `baseImageTag`; the Dockerfile has no default tag.
 #
 # SUPPLY CHAIN. ajna-cloud comes ONLY from CodeArtifact (CA_INDEX_URL, never an extra index, so a
