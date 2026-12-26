@@ -12,7 +12,7 @@
 #
 # Input: CA_INDEX_URL  the CodeArtifact pypi index with a read token (the workflow's first step,
 #                      or locally: see the workflow's "CodeArtifact index" step).
-#        SCHEMA_BASE_REF  the base of this change for the schema gate: a git ref (CI:
+#        SCHEMA_BASE_REF  the base of this change for the schema gate and the keys check: a git ref (CI:
 #                      origin/<base branch>; locally for example origin/develop), or "none".
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -100,6 +100,15 @@ if [ "$SCHEMA_BASE_REF" = "none" ]; then
   echo "schema gate: NOT RUN (no base ref: this run is not a pull request)"
 else
   python ci/schema_compat.py --base-ref "$SCHEMA_BASE_REF"
+fi
+
+# The keys check (ci/keys_check.py): a secret only from the SDK's get_secret, a setting only from
+# src/config/settings.py; no .env, no key file, no key in the code. It refuses only what this
+# change adds against the same base (SCHEMA_BASE_REF); "none" is printed, never a silent pass.
+if [ "$SCHEMA_BASE_REF" = "none" ]; then
+  echo "keys check: NOT RUN (no base ref: this run is not a pull request)"
+else
+  python ci/keys_check.py --base-ref "$SCHEMA_BASE_REF"
 fi
 
 REPORT="$WORK/pytest-report.xml"

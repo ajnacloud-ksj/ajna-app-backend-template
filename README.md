@@ -306,6 +306,47 @@ python3 ci/template_parity.py --latest fail               # promotion: parity + 
 python3 ci/template_parity.py --template <path|commit>    # report against a given template
 ```
 
+## Settings and secrets
+
+One door for each, in every app (the keys plan of 2026-12-25):
+
+- **A secret** (an API key, a client secret, a webhook secret) comes only from the SDK, where it
+  is used. A library that wants a key gets it passed in, never through the environment. A
+  missing secret stops only that feature, in plain words:
+
+  ```python
+  from ajna_cloud import get_secret
+  from ajna_cloud.http import respond
+
+  key = get_secret("GOOGLE_API_KEY")
+  if not key:
+      return respond(503, {"error": "Drawing recognition is not set up: GOOGLE_API_KEY is missing"})
+  client = genai.Client(api_key=key)
+  ```
+
+  The name is the same everywhere; the value differs by where the app runs (the cockpit keeps
+  it for each environment).
+- **A setting** is a field with a default in `src/config/settings.py`, read as
+  `settings.config.<field>` (`from src.config.settings import settings`).
+- **Never** in `src/`: `os.environ` or `os.getenv` outside `src/config/settings.py`; `dotenv`;
+  Secrets Manager or parameter store reads of your own. **Never** in the repository: a `.env`
+  file, a key file, a key in the code. (`.env` is `./dev.sh`'s, for the local start; the app's
+  code never reads it.)
+- **A library that reads only its environment** (LangSmith's tracing switches, for example): each
+  name it needs goes in `ci/keys_check.allow`, one `NAME  # the library, and why` per line. Only
+  a write of a listed name is allowed; a key is never on the list.
+
+**The check.** `ci/keys_check.py` runs in `ci/test.sh` on every pull request, against the pull
+request's base branch (Python is read as Python, not as text). It refuses only what the change
+adds; older findings are counted, not refused. Each refusal names the file and the line and
+shows the correct line of code; a key's value is never printed. Exit 0: OK; 1: refused; 2: it
+cannot check (never OK).
+
+```bash
+python3 ci/keys_check.py --base-ref origin/develop   # what your pull request gets
+python3 ci/keys_check.py --all                       # every finding, the old ones too
+```
+
 ## Environment variables
 
 | Variable | Purpose |

@@ -1,0 +1,4 @@
+# The keys check (ci/keys_check.py): the names of the process environment this app may WRITE,
+# because a library it uses reads them only from its environment. One "NAME  # the library, and
+# why" per line. A read is never allowed, and a key is never on this list: a library that wants
+# a key gets it passed in (get_secret). The template has none.
