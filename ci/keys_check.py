@@ -8,11 +8,12 @@ with a default. No .env, no ``os.environ`` for either. A library that wants a ke
 in.
 
 WHAT IS REFUSED. Only what this change ADDS against the base branch: an old finding that the
-base already has is counted and printed as a number, never refused. A finding is new when its
-file has more of it than the same file on the base (the same rule and the same name or code;
-moved lines, other line numbers and a changed default are not new; a finding moved to another
-file is new there). Of several same findings, the ones on the lines the change added (git diff)
-are the new ones. Python is read as Python (``ast``), never as text.
+base already has is counted and printed as a number, never refused. A finding is new when the
+whole repository has more of it than the whole base (counted per rule and name: the name read
+or written, the secret's name, the key's hash; never the rest of the line). So a moved or
+renamed file, code moved to another file, other line numbers and a changed default or argument
+are not new; one more copy is. Of several same findings, the ones on the lines the change added
+(git diff) are the new ones. Python is read as Python (``ast``), never as text.
 
 * ``env`` (``src/``, except ``src/config/settings.py``): a use of ``os.environ``,
   ``os.environb``, ``os.getenv``, ``os.putenv`` or ``os.unsetenv`` (also through
@@ -31,8 +32,9 @@ are the new ones. Python is read as Python (``ast``), never as text.
 * ``key`` (every ``.py`` file, tests and scripts too): a string that is certainly a real key,
   by its issuer's own prefix: an AWS access key id, a GitHub token, a Google API key, a Slack
   token or webhook, a Stripe live key, a Shopify token, an OpenAI or Anthropic key, a PEM
-  private key. AWS's documented example key id is not a key. There is no guessing (no entropy
-  rule). The value is never printed.
+  private key. AWS's documented example key id is not a key, and neither is a fake one whose
+  last 16 characters are one repeated character (``"AIza" + "A" * 35``, for a masking test).
+  There is no guessing (no entropy rule). The value is never printed.
 
 ``src/`` is what the app's image runs (the Dockerfile copies ``src/``); tests, scripts and the
 developer's start-up files are not the app, so ``env``, ``secret`` and ``dotenv`` do not read
@@ -121,6 +123,12 @@ class Finding:
         return "\n".join([head] + [f"    correct: {line}" for line in self.correct])
 
 
+def _fake(value: str) -> bool:
+    """A made-up key: its last 16 characters are one character repeated (``"A" * 35``)."""
+    tail = re.sub(r"\s", "", value)[-16:]
+    return len(tail) == 16 and len(set(tail)) == 1
+
+
 def _redact(text: str) -> str:
     for _what, pattern in KEY_PATTERNS:
         text = pattern.sub("<a key, not shown>", text)
@@ -136,6 +144,22 @@ def _literal(node: Optional[ast.AST]) -> Optional[str]:
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         return node.value
     return None
+
+
+def _name_node(node: ast.AST) -> ast.AST:
+    """What names a finding: the key of ``os.environ[k]``; of a call, its ``SecretId``/``Name``
+    (or ``service_name``) or else its first argument. Never the other arguments (a changed
+    default or region is not new). With none of them: the expression itself."""
+    if isinstance(node, ast.Subscript):
+        return node.slice
+    if isinstance(node, ast.Call):
+        for kw in node.keywords:
+            if kw.arg in ("SecretId", "Name", "Names", "SecretIdList", "service_name"):
+                return kw.value
+        if node.args:
+            return node.args[0]
+        return node.func
+    return node
 
 
 def _setting_lines(name: Optional[str]) -> Tuple[str, ...]:
@@ -219,9 +243,10 @@ class _Visitor:
         if write and name in self.allowed:
             return
         code = _code(whole)
+        name_of = name or _code(_name_node(whole))
         if write:
             shown = name or "NAME"
-            self._add(whole, ENV, f"write:{name or code}",
+            self._add(whole, ENV, f"write:{name_of}",
                       f"the process environment is written ({code}). A library that wants a "
                       f"key gets it passed in; a library that reads only its environment: name "
                       f"{shown} in {ALLOW_FILE}, with the reason.",
@@ -229,7 +254,7 @@ class _Visitor:
                        f'{shown}  # <the library, and why it reads only its environment>'
                        f"    # one line of {ALLOW_FILE}"))
             return
-        self._add(whole, ENV, f"read:{name or code}",
+        self._add(whole, ENV, f"read:{name_of}",
                   f"the process environment is read outside {SETTINGS_FILE} ({code}).",
                   _setting_lines(name))
 
@@ -257,7 +282,7 @@ class _Visitor:
             why = f"{called}() copies every key into the process environment"
         else:
             return
-        self._add(node, SECRET, f"{called}:{_code(node)}",
+        self._add(node, SECRET, f"{called}:{_code(_name_node(node))}",
                   f"a secret is read past the SDK's get_secret: {why} ({_code(node)}).",
                   (_secret_line(),))
 
@@ -275,7 +300,7 @@ class _Visitor:
         else:
             return
         if any(m == "dotenv" or m.startswith("dotenv.") for m in mods):
-            self._add(node, DOTENV, f"dotenv:{_code(node)}",
+            self._add(node, DOTENV, "dotenv",
                       f"a .env file is read ({_code(node)}). No .env: settings have their "
                       f"default in {SETTINGS_FILE}, secrets come from get_secret.",
                       (_secret_line(), _setting_lines(None)[1]))
@@ -295,7 +320,7 @@ class _Visitor:
             return
         for what, pattern in KEY_PATTERNS:
             for match in pattern.finditer(value):
-                if match.group(0) in NOT_KEYS:
+                if match.group(0) in NOT_KEYS or _fake(match.group(0)):
                     continue
                 digest = hashlib.sha256(match.group(0).encode()).hexdigest()[:16]
                 self._add(node, KEY, f"{what}:{digest}",
@@ -342,7 +367,7 @@ def file_findings(path: str, data: Optional[bytes]) -> List[Finding]:
                         "(revoke it).", (remove,))]
     if data is not None and not path.endswith(".py"):
         match = _PEM.search(data)
-        if match:
+        if match and not _fake(match.group(0).decode("latin-1")):
             line = data.count(b"\n", 0, match.start()) + 1
             return [Finding(path, line, FILE, "pem-key", "a PEM private key is in the "
                             "repository (the value is not shown; revoke it).",
@@ -391,13 +416,16 @@ def head_files() -> Dict[str, bytes]:
     return out
 
 
-def base_files(ref: str, wanted: List[str]) -> Dict[str, bytes]:
-    """The bytes at ``ref`` of each path of ``wanted`` that the base has."""
+def base_files(ref: str) -> Dict[str, bytes]:
+    """Every file of the base ``ref`` (its bytes)."""
     if not re.fullmatch(r"[A-Za-z0-9._/@^~-]{1,200}", ref or "") or ref.startswith("-"):
         raise CannotCheck("the base ref is not a ref name")
-    _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}")
-    there = set(_paths(_git("ls-tree", "-r", "-z", "--name-only", ref)))
-    names = [p for p in wanted if p in there]
+    if subprocess.run(["git", "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                      capture_output=True).returncode != 0:
+        branch = ref.split("/", 1)[1] if ref.startswith("origin/") else ref
+        raise CannotCheck(f"the base ref {ref} is not in this checkout (fetch it: "
+                          f"git fetch origin {branch})")
+    names = _paths(_git("ls-tree", "-r", "-z", "--name-only", ref))
     out: Dict[str, bytes] = {}
     if not names:
         return out
@@ -406,6 +434,9 @@ def base_files(ref: str, wanted: List[str]) -> Dict[str, bytes]:
     for path in names:
         end = batch.index(b"\n", at)
         header = batch[at:end].split()
+        if len(header) == 3 and header[1] == b"commit":       # a submodule: no bytes
+            at = end + 1 + int(header[2]) + 1
+            continue
         if len(header) != 3 or header[1] != b"blob":
             raise CannotCheck(f"cannot read {path} at {ref}")
         size = int(header[2])
@@ -447,21 +478,28 @@ def added_lines(ref: str, path: str) -> Set[int]:
 
 def new_findings(head: List[Finding], base: List[Finding],
                  added: Callable[[str], Set[int]] = lambda path: set()) -> List[Finding]:
-    """The findings of ``head`` that ``base`` does not have: per file, rule and sameness, the
-    ones beyond the base's count. When a file has more of the same finding than the base, the
-    ones on the lines this change added (``added(path)``) are the new ones, then the later
-    lines."""
-    have = Counter((f.path, f.rule, f.same) for f in base)
-    groups: Dict[Tuple[str, str, str], List[Finding]] = {}
+    """The findings of ``head`` that ``base`` does not have: over the whole repository, per rule
+    and sameness, the ones beyond the base's count (a moved file or moved code is not new).
+    When there are more of the same finding than the base has, the ones on the lines this change
+    added (``added(path)``) are the new ones, then the later files and lines."""
+    have = Counter((f.rule, f.same) for f in base)
+    groups: Dict[Tuple[str, str], List[Finding]] = {}
     for finding in head:
-        groups.setdefault((finding.path, finding.rule, finding.same), []).append(finding)
+        groups.setdefault((finding.rule, finding.same), []).append(finding)
+    lines: Dict[str, Set[int]] = {}
+
+    def is_added(finding: Finding) -> bool:
+        if finding.path not in lines:
+            lines[finding.path] = added(finding.path)
+        return finding.line in lines[finding.path]
+
     out: List[Finding] = []
     for key, group in groups.items():
         extra = len(group) - have[key]
         if extra <= 0:
             continue
-        lines = added(key[0]) if have[key] else set()
-        group.sort(key=lambda f: (f.line in lines, f.line))
+        if have[key]:
+            group.sort(key=lambda f: (is_added(f), f.path, f.line))
         out.extend(group[-extra:])
     return sorted(out, key=lambda f: (f.path, f.line))
 
@@ -482,9 +520,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.all:
             refused = head
         else:
-            base = findings(base_files(args.base_ref, sorted({f.path for f in head})), allowed,
-                            strict=False)
-            refused = new_findings(head, base, lambda path: added_lines(args.base_ref, path))
+            old = base_files(args.base_ref)
+            base = findings(old, allowed, strict=False)
+            # A file the base does not have (new, renamed, not yet added): every line is added.
+            refused = new_findings(head, base, lambda path: added_lines(args.base_ref, path)
+                                   if path in old else set(range(1, files[path].count(b"\n") + 2)))
     except CannotCheck as cannot:
         sys.stderr.write(f"keys check: cannot check: {cannot}\n")
         return 2

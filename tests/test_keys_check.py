@@ -183,6 +183,59 @@ def test_a_moved_old_finding_passes_and_one_more_is_refused(tmp_path):
     assert done.returncode == 1 and "src/other.py:2:" in done.stdout, done.stdout
 
 
+def test_a_renamed_file_keeps_its_old_findings(tmp_path):
+    old = 'import os\nV = os.environ.get("VERSION")\n'
+    key = f'KEY = "{AWS_ID}"\n'
+    repo = _repo(tmp_path, {"src/handlers/health.py": old, "tests/test_k.py": key})
+    _git(repo, "checkout", "-q", "-b", "change")
+    _git(repo, "mv", "src/handlers/health.py", "src/handlers/healthz.py")
+    _git(repo, "mv", "tests/test_k.py", "tests/test_key.py")
+    done = _run(repo, "--base-ref", "main")
+    assert done.returncode == 0, done.stdout + done.stderr
+    _git(repo, "commit", "-q", "-m", "rename")          # also once committed, and moved again
+    _write(repo, {"src/lib/health.py": old})
+    (repo / "src/handlers/healthz.py").unlink()
+    done = _run(repo, "--base-ref", "main")
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_code_moved_to_another_file_is_not_new_and_one_more_copy_is(tmp_path):
+    read = 'def version():\n    return os.environ.get("VERSION")\n'
+    repo = _repo(tmp_path, {"src/a.py": "import os\n" + read + "X = 1\n", "src/b.py": "import os\n"})
+    _write(repo, {"src/a.py": "X = 1\n", "src/b.py": "import os\n\n\n" + read})
+    done = _run(repo, "--base-ref", "main")
+    assert done.returncode == 0, done.stdout + done.stderr
+    _write(repo, {"src/a.py": "import os\n" + read + "X = 1\n"})
+    done = _run(repo, "--base-ref", "main")
+    assert done.returncode == 1 and "keys check: src/b.py:5:" in done.stdout, done.stdout
+    assert "src/a.py" not in done.stdout
+
+
+def test_an_edited_argument_of_an_old_finding_is_not_new(tmp_path):
+    base = ('import os\nimport boto3\nc = boto3.client("secretsmanager", region_name="eu-west-1")\n'
+            'S = c.get_secret_value(SecretId="shop")\ndef f(var):\n    return os.getenv(var, "a")\n'
+            'def g(var):\n    return os.environ[var]\n')
+    repo = _repo(tmp_path, {"src/s.py": base})
+    edited = (base.replace('"eu-west-1"', 'REGION').replace('SecretId="shop")', 'SecretId="shop", '
+              'VersionStage="AWSCURRENT")').replace('os.getenv(var, "a")', 'os.getenv(var, None)'))
+    _write(repo, {"src/s.py": edited})
+    done = _run(repo, "--base-ref", "main")
+    assert done.returncode == 0, done.stdout + done.stderr
+    _write(repo, {"src/s.py": edited + 'T = c.get_secret_value(SecretId="other")\n'
+                  'def h(name):\n    return os.getenv(name)\n'})
+    done = _run(repo, "--base-ref", "main")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "src/s.py:9:" in done.stdout and "src/s.py:11:" in done.stdout, done.stdout
+
+
+def test_a_fake_key_of_one_repeated_character_is_not_a_key():
+    for fake in ("AIza" + "A" * 35, "AKIA" + "X" * 16, "ghp_" + "x" * 36,
+                 "sk_live_" + "0" * 24):
+        assert kc.python_findings("tests/test_mask.py", f'K = "{fake}"\n', set()) == [], fake
+    assert [f.rule for f in kc.python_findings("tests/t.py", f'K = "{GOOGLE}"\n', set())] \
+        == [kc.KEY]
+
+
 def test_a_copy_added_above_an_old_finding_is_the_one_refused(tmp_path):
     old = '"""Shop."""\nimport os\nA = os.environ.get("SHOP_URL", "")\n'
     repo = _repo(tmp_path, {"src/shop.py": old})
@@ -215,6 +268,12 @@ def test_it_cannot_check_without_exactly_one_real_base(tmp_path, args):
     done = _run(_repo(tmp_path, {}), *args)
     assert done.returncode == 2 and "keys check: cannot check:" in done.stderr
     assert "OK" not in done.stdout
+
+
+def test_a_missing_base_says_which_ref_to_fetch(tmp_path):
+    done = _run(_repo(tmp_path, {}), "--base-ref", "origin/no-such-branch")
+    assert done.returncode == 2, done.stdout + done.stderr
+    assert "the base ref origin/no-such-branch is not in this checkout (fetch it" in done.stderr
 
 
 def test_a_python_file_that_does_not_parse_cannot_be_checked(tmp_path):
