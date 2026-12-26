@@ -10,6 +10,8 @@ github_seed.py: {{app-name}}, {{APP_NAME}}, {{tenant-id}}):
     local_kit_key.sh  local_dev_session.sh  local_dev.py
     docker-compose.local.yml  (its BASE_IMAGE line is the app's SDK pin and may differ)
     ci/schema_compat.py       (the schema gate: every app has the same gate)
+    ci/keys_check.py          (the keys check: every app has the same check; its allow list,
+                              ci/keys_check.allow, is the app's own)
 
 ``local_dev_hooks.py`` is the app's own file (its display name, app-only local routes): it must
 exist; its content is the app's. ``.gitignore`` must contain every line of the template's
@@ -51,7 +53,7 @@ from pathlib import Path
 TEMPLATE_URL = "https://github.com/ajnacloud-ksj/ajna-app-backend-template.git"
 PARITY_FILES = ("dev.sh", "dev_platform.sh", "dev_session.sh", "dev_session_lib.sh", "dev_branch.sh", "dev_door.sh", "dev_dx.sh", "local_start.sh", "local_kit_key.sh",
                 "local_dev_session.sh", "local_dev.py", "docker-compose.local.yml",
-                "ci/schema_compat.py")
+                "ci/schema_compat.py", "ci/keys_check.py")
 HOOKS_FILE = "local_dev_hooks.py"
 #: Files an older release shipped and dev.sh no longer reads: drift once the pinned release lacks them.
 RETIRED_FILES = (".ajna/dev-door",)

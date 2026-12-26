@@ -353,3 +353,19 @@ def test_the_schema_gate_is_a_parity_file_in_a_subfolder(tmp_path):
     assert tp.check(a, t) == ["acme-app: ci/schema_compat.py differs from the template release"]
     gate.unlink()
     assert tp.check(a, t) == ["acme-app: ci/schema_compat.py is missing"]
+
+
+
+def test_the_keys_check_is_a_parity_file_and_its_allow_list_is_the_apps(tmp_path):
+    """ci/keys_check.py is the template's, unchanged, in every app; ci/keys_check.allow (the
+    environment writes a library of the app needs) is the app's own."""
+    assert "ci/keys_check.py" in tp.PARITY_FILES
+    assert "ci/keys_check.allow" not in tp.PARITY_FILES
+    t = _template(tmp_path)
+    a = _app(tmp_path, t)
+    assert tp.check(a, t) == []
+    (a / "ci" / "keys_check.allow").write_text("LANGSMITH_TRACING  # LangSmith reads it only from its environment\n")
+    assert tp.check(a, t) == []
+    check = a / "ci" / "keys_check.py"
+    check.write_text(check.read_text() + "\n# a local edit\n")
+    assert tp.check(a, t) == ["acme-app: ci/keys_check.py differs from the template release"]
