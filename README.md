@@ -36,8 +36,9 @@ GitHub and Ajna. Other commands:
 | `ibex doctor` | Checks this computer. Send its output when you ask for help. |
 
 ibex uses the SDK version of the `BASE_IMAGE` line in `docker-compose.local.yml`
-(`ajna-lambda-base:py312-X.Y.Z`), the same line that CI tests. The full guide is the
-[ibex CLI README](https://github.com/ajnacloud-ksj/ajna-cloud-sdk/blob/develop/tools/ibexcli/README.md).
+(`ajna-lambda-base:py312-X.Y.Z`), the same line that CI tests. ibex is on
+[PyPI](https://pypi.org/project/ibex-cli/). The guides are in
+[ajnacloud-ksj/ajna-dev-skills](https://github.com/ajnacloud-ksj/ajna-dev-skills).
 
 ### For AI agents
 

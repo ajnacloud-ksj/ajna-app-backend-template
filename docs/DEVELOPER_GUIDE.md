@@ -325,7 +325,8 @@ It does not run at `start`. A local apply has no gate.
 | Change the type of a field (also inside a list, a map or a struct) | `type_changed` | No. Add a new field, backfill it, and remove the old field later. |
 | Change `primary_key` or `url_key` of a current table | `key_changed` | No. Make a new table. |
 | A plan file is not well formed | `plan_invalid` | Fix the plan file. |
-| A field migration file is not well formed or does not fit the table files | `migration_invalid` | Fix the file. See section 6.7. |
+| A field migration file is not well formed or does not fit the table files, or a released one was changed or deleted | `migration_invalid` | Fix the file, or put the released file back. See section 6.7. |
+| The old field leaves in the same change that adds its rename or conversion | `field_leaves_early` | Keep the field (`"retired": true`). Remove it in a later change. |
 
 ### 6.4 Rename in two steps
 
@@ -402,14 +403,16 @@ The rules come from the SDK (`ajna_cloud.field_migrations`). The gate uses the S
 - A field with `"retired": true` needs a migration that names it.
 - Do not remove the old field in the change that adds its rename or conversion. A running release
   still writes it. Remove it in a later change with a `remove_field` plan.
-- Do not edit a released migration file. Make a new one.
+- Do not edit or delete a released migration file (a file on the base branch). Make a new one with
+  a new id. The gate refuses a changed or deleted released file.
 
-**Prod.** A rename or a conversion works on the dev system only. The SDK says: "A rename or convert
-works on the dev system only: prod cannot run it until the promote job runs db-setup before the
-switch." Do not promote a rename or a conversion to prod until the platform enables it for your app.
-The SDK release after 8.12.1 also refuses it in db-setup on a stack that does not set
-`AJNA_DB_SETUP_BEFORE_DEPLOY=1` (code `DB_SETUP_MIGRATION_NEEDS_DB_FIRST`; the stack setting is
-`dbSetupBeforeDeploy`). A `retire_field` and the plans are not refused. `ibex diff` writes a retire
+**Dev and prod.** A rename or a conversion needs `dbSetupBeforeDeploy` turned on in the app's dev
+stack. The setting is off by default. Ask the platform maintainers to turn it on. When it is off,
+SDK 8.12.0 or later refuses the rename or conversion in db-setup with the code
+`DB_SETUP_MIGRATION_NEEDS_DB_FIRST`. Prod cannot run a rename or a conversion yet. The SDK says: "A
+rename or convert works on the dev system only: prod cannot run it until the promote job runs
+db-setup before the switch." Keep these files, and the code that reads their new fields, out of
+what goes to `main`. A `retire_field` and the plans are not refused. `ibex diff` writes a retire
 for you. It writes no rename while prod cannot run it.
 
 ---
@@ -584,7 +587,8 @@ belong to platform staff. You see them only when you run a kit or platform comma
 | `type_changed` | A field type changed. | Add a new field, backfill it, and remove the old field later. No plan covers this. |
 | `key_changed` | `primary_key` or `url_key` changed. | Make a new table. No plan covers this. |
 | `plan_invalid` | A plan file is not well formed. | Fix the keys and values. See section 6.5. |
-| `migration_invalid` | The SDK's check refuses a field migration, or a retired field has no migration. | Fix the file or the table file. See section 6.7. |
+| `migration_invalid` | The SDK's check refuses a field migration, a retired field has no migration, or a released migration was changed or deleted. | Fix the file or the table file, or put the released file back. See section 6.7. |
+| `field_leaves_early` | The old field leaves in the change that adds its rename or conversion. | Keep it with `"retired": true`. Remove it with a `remove_field` plan in a later change. |
 | `cannot check` (exit 2) | The gate cannot compare the schemas. | Check the base ref, the files and the SDK version. |
 
 ---

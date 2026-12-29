@@ -60,7 +60,9 @@ that does not fit the table files (the old field must stay with ``"retired": tru
 field must exist), or a field marked ``"retired"`` that no migration names. One more rule: the
 old field of a rename or conversion must not leave the table file in the change that adds
 the migration (a running release still writes it); its ``remove_field`` plan comes in a later
-change. A rename or conversion prints the SDK's ``DEV_ONLY`` note (it is not a problem).
+change (``field_leaves_early``). A released migration (on the base) is never edited and never
+deleted (``migration_invalid``: the data service records it by id and content hash). A rename or
+conversion prints the SDK's ``DEV_ONLY`` note (it is not a problem).
 With an SDK older than 8.11.0 such a file is ``plan_invalid`` (the SDK cannot run it).
 
 Usage, from the repository root::
@@ -94,6 +96,7 @@ TYPE_CHANGED, PLAN_INVALID = "type_changed", "plan_invalid"
 REQUIRED_ADDED, REQUIRED_TIGHTENED, KEY_CHANGED = ("required_added", "required_tightened",
                                                    "key_changed")
 MIGRATION_INVALID = "migration_invalid"
+FIELD_LEAVES_EARLY = "field_leaves_early"
 #: The first SDK with ajna_cloud.field_migrations.
 FIELD_MIGRATIONS_SDK = "8.11.0"
 #: The keys of a table that say how its rows are found.
@@ -133,7 +136,12 @@ class Problem:
             KEY_CHANGED: (f"{what}: the table's key changed. No plan covers a key change: "
                           "make a new table, copy the rows, and remove the old table later."),
             PLAN_INVALID: f"{what}: the plan is not well formed.",
-            MIGRATION_INVALID: "a field migration is refused by the SDK's check.",
+            MIGRATION_INVALID: "a field migration is refused.",
+            FIELD_LEAVES_EARLY: (f"{what}: the field leaves the table file in the same change "
+                                 "that adds its rename or conversion. The running release still "
+                                 "writes it. Keep it (\"retired\": true) now, and remove it with "
+                                 "a remove_field plan in a later change, after the release with "
+                                 "the migration is live."),
         }[self.kind]
         return f"schema gate: {text}" + (f" ({self.detail})" if self.detail else "")
 
@@ -340,13 +348,41 @@ def migrations(schemas_dir: str, head: Dict[str, Dict[str, Any]]
 
 
 def _leaves_with_its_new_migration(problem: Problem, added: List[Any]) -> str:
-    """Why a removed field may not leave in this change: a rename or conversion of it is new
-    here (a running release still writes it). "" = it may leave."""
+    """The migration that is new (or changed) in this change and renames or converts the
+    removed field: it may not leave yet (a running release still writes it). "" = it may."""
     for m in added:
         if m.to and (m.table, m.field) == (problem.table, problem.field):
-            return (f"{m.id} is added in this change: {problem.field} leaves the table file in "
-                    "a later change, after the release with the migration is live")
+            return f"migration {m.id} is new in this change"
     return ""
+
+
+def _migration_ids(schemas_dir: str) -> set:
+    """The ids (file names) of every .json file in ``<schemas_dir>/migrations``."""
+    folder = os.path.join(schemas_dir, PLANS_DIR)
+    if not os.path.isdir(folder):
+        return set()
+    return {entry[: -len(".json")] for entry in os.listdir(folder) if entry.endswith(".json")}
+
+
+def released_problems(base_found: List[Any], found: List[Any], schemas_dir: str
+                      ) -> List[Problem]:
+    """A released migration (on the base) is never edited and never deleted: the data service
+    records each by id and content hash, and db-setup refuses a changed one
+    (MIGRATION_CHANGED)."""
+    now = {m.id: m.content_hash for m in found}
+    present = _migration_ids(schemas_dir)
+    out: List[Problem] = []
+    for m in base_found:
+        where = f"src/schemas/{PLANS_DIR}/{m.id}.json"
+        if m.id not in present:
+            out.append(Problem("", "", MIGRATION_INVALID,
+                               f"{where}: {m.id} is released and was deleted. Put the file back "
+                               "as it was; it stays as the record"))
+        elif m.id in now and now[m.id] != m.content_hash:
+            out.append(Problem("", "", MIGRATION_INVALID,
+                               f"{where}: {m.id} is released and its content changed. Put the "
+                               "file back as it was, and make a new migration with a new id"))
+    return out
 
 
 def _covered(problem: Problem, plan: Dict[str, Any], base: Dict[str, Dict[str, Any]],
@@ -385,14 +421,15 @@ def check(base_dir: str, schemas_dir: str) -> List[Problem]:
     found, invalid = migrations(schemas_dir, head)
     problems.extend(invalid)
     base_found, _ = migrations(base_dir, base)
-    released = {m.id for m in base_found}
-    added = [m for m in found if m.id not in released]
+    problems.extend(released_problems(base_found, found, schemas_dir))
+    released = {m.id: m.content_hash for m in base_found}
+    added = [m for m in found if released.get(m.id) != m.content_hash]
     for problem in differences(base, head):
         notes = []
         early = _leaves_with_its_new_migration(problem, added) \
             if problem.kind == FIELD_REMOVED else ""
         if early:
-            problems.append(Problem(problem.table, problem.field, problem.kind, early))
+            problems.append(Problem(problem.table, problem.field, FIELD_LEAVES_EARLY, early))
             continue
         for plan in good:
             covered, why = _covered(problem, plan, base, head)
@@ -412,9 +449,10 @@ def dev_only_notes(base_dir: str, schemas_dir: str) -> List[str]:
     module = _field_migrations()
     if module is None:
         return []
-    released = {m.id for m in migrations(base_dir, read(base_dir))[0]}
+    released = {m.id: m.content_hash for m in migrations(base_dir, read(base_dir))[0]}
     found, _ = migrations(schemas_dir, read(schemas_dir))
-    return [f"{m.id}: {module.DEV_ONLY}" for m in found if m.to and m.id not in released]
+    return [f"{m.id}: {module.DEV_ONLY}" for m in found
+            if m.to and released.get(m.id) != m.content_hash]
 
 
 def _git(*args: str) -> str:

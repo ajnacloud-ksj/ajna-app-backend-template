@@ -438,8 +438,10 @@ def test_the_old_field_cannot_leave_in_the_change_that_adds_its_rename(tmp_path,
     remove = _plan()          # remove_field qty, no replaced_by
     same_change = _check(tmp_path / "a", {"orders": ORDERS}, {"orders": head},
                          {"rename-qty": RENAME, "0007": remove})
-    assert _kinds(same_change) == [sc.FIELD_REMOVED]
-    assert "rename-qty" in same_change[0].line()
+    assert _kinds(same_change) == [sc.FIELD_LEAVES_EARLY]
+    line = same_change[0].line()
+    assert "app_orders.qty" in line and "rename-qty" in line and "later change" in line
+    assert "with no plan" not in line          # a plan exists: the wording is its own
     later = _with_base_plans(tmp_path / "b", {"orders": _renamed()}, {"orders": head},
                              {"rename-qty": RENAME}, {"rename-qty": RENAME, "0007": remove})
     assert later == []
@@ -471,3 +473,46 @@ def test_a_rename_prints_the_sdk_dev_only_note(tmp_path, needs_field_migrations)
     assert done.returncode == 0, done.stdout
     assert done.stdout.splitlines()[0] == "schema gate: OK (1 tables)"
     assert f"schema gate: note: rename-qty: {field_migrations.DEV_ONLY}" in done.stdout
+
+
+ORDERS_PRICED = {"fields": {**ORDERS["fields"], "price": {"type": "number"}}}
+
+
+def test_a_released_migration_whose_content_changed_is_refused(tmp_path, needs_field_migrations):
+    """The reviewer's probe: reuse the released id rename-qty for another rename, and remove the
+    old field of the new content in the same change."""
+    base = {"fields": {**_renamed()["fields"], "price": {"type": "number"}}}
+    head = {"fields": {**_renamed()["fields"], "cost": {"type": "number"}}}
+    reused = {"table": "app_orders", "change": "rename_field", "field": "price", "to": "cost"}
+    problems = _with_base_plans(tmp_path, {"orders": base}, {"orders": head},
+                                {"rename-qty": RENAME},
+                                {"rename-qty": reused,
+                                 "0008": _plan(field="price", replaced_by=None)})
+    kinds = _kinds(problems)
+    assert sc.MIGRATION_INVALID in kinds, problems
+    changed = [p.line() for p in problems if p.kind == sc.MIGRATION_INVALID
+               and "rename-qty" in p.line() and "changed" in p.line()]
+    assert changed, [p.line() for p in problems]
+
+
+def test_a_released_migration_file_cannot_be_deleted(tmp_path, needs_field_migrations):
+    problems = _with_base_plans(tmp_path, {"orders": _renamed()}, {"orders": _renamed()},
+                                {"rename-qty": RENAME}, {})
+    deleted = [p.line() for p in problems if p.kind == sc.MIGRATION_INVALID
+               and "rename-qty" in p.line() and "deleted" in p.line()]
+    assert deleted, [p.line() for p in problems]
+
+
+def test_an_unchanged_released_migration_passes(tmp_path, needs_field_migrations):
+    assert _with_base_plans(tmp_path, {"orders": _renamed()}, {"orders": _renamed()},
+                            {"rename-qty": RENAME}, {"rename-qty": dict(RENAME)}) == []
+
+
+def test_an_sdk_without_field_migrations_names_the_version(tmp_path, monkeypatch):
+    """SDK < 8.11.0: the file cannot run, and the gate says which SDK it needs."""
+    monkeypatch.setattr(sc, "_field_migrations", lambda: None)
+    problems = _check(tmp_path, {"orders": ORDERS}, {"orders": _renamed()},
+                      {"rename-qty": RENAME})
+    assert _kinds(problems) == [sc.PLAN_INVALID]
+    line = problems[0].line()
+    assert "needs ajna-cloud 8.11.0" in line and "rename-qty.json" in line
