@@ -1,7 +1,9 @@
-# Developer Guide: Local Development with dev.sh
+# Developer Guide: Local Development with dev.sh (platform maintainers)
 
-**Audience:** app developers.
-**Last Updated:** 2026-12-13
+**Audience:** platform maintainers. App developers use the ibex CLI: `ibex login`, then
+`ibex start` (see "Run it locally" in `README.md`). Section 6 (table changes and the schema gate) is
+for every developer.
+**Last Updated:** 2026-12-29
 **Source:** `dev.sh`, `dev_session.sh`, `dev_session_lib.sh`, `dev_branch.sh`, `dev_dx.sh`,
 `local_start.sh`, `ci/schema_compat.py`, `src/schemas/migrations/README.md`, `README.md`.
 
@@ -323,6 +325,8 @@ It does not run at `start`. A local apply has no gate.
 | Change the type of a field (also inside a list, a map or a struct) | `type_changed` | No. Add a new field, backfill it, and remove the old field later. |
 | Change `primary_key` or `url_key` of a current table | `key_changed` | No. Make a new table. |
 | A plan file is not well formed | `plan_invalid` | Fix the plan file. |
+| A field migration file is not well formed or does not fit the table files, or a released one was changed or deleted | `migration_invalid` | Fix the file, or put the released file back. See section 6.7. |
+| The old field leaves in the same change that adds its rename or conversion | `field_leaves_early` | Keep the field (`"retired": true`). Remove it in a later change. |
 
 ### 6.4 Rename in two steps
 
@@ -375,6 +379,41 @@ python3 ci/schema_compat.py --base-ref origin/<base-branch>
 | `schema gate: cannot check: <reason>` | 2 | The gate cannot compare. Exit 2 is never OK. |
 
 Exit 2 with `this gate needs ajna-cloud 8.1.0 or later` means the Python in use has no SDK of that version.
+
+After `OK`, the gate prints one `schema gate: note:` line for each rename or conversion that this
+change adds. The note is the SDK's own sentence about prod (see section 6.7). A note is not a problem.
+
+### 6.7 Field migrations (SDK 8.11.0 or later)
+
+The SDK can rename, convert or retire a column and keep the data. A field migration is a file in the
+same folder as the plans, `src/schemas/migrations/<id>.json`. The id (the file name) is 3 to 60 of
+`a-z`, `0-9` and `-`.
+
+```json
+{"table": "app_orders", "change": "rename_field", "field": "qty", "to": "quantity"}
+{"table": "app_orders", "change": "convert_field", "field": "weight_text", "to": "weight", "as": "number", "on_invalid": "stop"}
+{"table": "app_orders", "change": "retire_field", "field": "old_note"}
+```
+
+The rules come from the SDK (`ajna_cloud.field_migrations`). The gate uses the SDK's own check:
+
+- The old field stays in the table file with `"retired": true`.
+- The new field of a rename or a conversion is in the table file. A rename keeps the type. A
+  conversion gives the new field the type of `as`.
+- A field with `"retired": true` needs a migration that names it.
+- Do not remove the old field in the change that adds its rename or conversion. A running release
+  still writes it. Remove it in a later change with a `remove_field` plan.
+- Do not edit or delete a released migration file (a file on the base branch). Make a new one with
+  a new id. The gate refuses a changed or deleted released file.
+
+**Dev and prod.** A rename or a conversion needs `dbSetupBeforeDeploy` turned on in the app's dev
+stack. The setting is off by default. Ask the platform maintainers to turn it on. When it is off,
+SDK 8.12.0 or later refuses the rename or conversion in db-setup with the code
+`DB_SETUP_MIGRATION_NEEDS_DB_FIRST`. Prod cannot run a rename or a conversion yet. The SDK says: "A
+rename or convert works on the dev system only: prod cannot run it until the promote job runs
+db-setup before the switch." Keep these files, and the code that reads their new fields, out of
+what goes to `main`. A `retire_field` and the plans are not refused. `ibex diff` writes a retire
+for you. It writes no rename while prod cannot run it.
 
 ---
 
@@ -548,6 +587,8 @@ belong to platform staff. You see them only when you run a kit or platform comma
 | `type_changed` | A field type changed. | Add a new field, backfill it, and remove the old field later. No plan covers this. |
 | `key_changed` | `primary_key` or `url_key` changed. | Make a new table. No plan covers this. |
 | `plan_invalid` | A plan file is not well formed. | Fix the keys and values. See section 6.5. |
+| `migration_invalid` | The SDK's check refuses a field migration, a retired field has no migration, or a released migration was changed or deleted. | Fix the file or the table file, or put the released file back. See section 6.7. |
+| `field_leaves_early` | The old field leaves in the change that adds its rename or conversion. | Keep it with `"retired": true`. Remove it with a `remove_field` plan in a later change. |
 | `cannot check` (exit 2) | The gate cannot compare the schemas. | Check the base ref, the files and the SDK version. |
 
 ---

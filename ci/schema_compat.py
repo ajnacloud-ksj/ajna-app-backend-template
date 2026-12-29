@@ -48,6 +48,23 @@ A plan file that is not well formed is a problem by itself (``plan_invalid``), a
 nothing needs it. A plan that covers nothing in this change is fine (it stays as the record).
 The folder is not read as a table: the SDK reads only ``src/schemas/*.json``.
 
+FIELD MIGRATIONS (ajna-cloud 8.11.0 or later). The same folder holds the SDK's column
+migrations, ``change`` ``rename_field``, ``convert_field`` or ``retire_field``::
+
+    {"table": "app_orders", "change": "rename_field", "field": "qty", "to": "quantity"}
+
+They are not plans. The gate reads and checks them with the SDK's own
+``ajna_cloud.field_migrations`` (``read`` and ``check``, the one reader db-setup and the CLI use;
+no second parser here). Each problem is ``migration_invalid``: a malformed file, a migration
+that does not fit the table files (the old field must stay with ``"retired": true``, the new
+field must exist), or a field marked ``"retired"`` that no migration names. One more rule: the
+old field of a rename or conversion must not leave the table file in the change that adds
+the migration (a running release still writes it); its ``remove_field`` plan comes in a later
+change (``field_leaves_early``). A released migration (on the base) is never edited and never
+deleted (``migration_invalid``: the data service records it by id and content hash). A rename or
+conversion prints the SDK's ``DEV_ONLY`` note (it is not a problem).
+With an SDK older than 8.11.0 such a file is ``plan_invalid`` (the SDK cannot run it).
+
 Usage, from the repository root::
 
     python ci/schema_compat.py --base-ref origin/main        # CI: the PR's base branch
@@ -78,6 +95,10 @@ FIELD_REMOVED, TABLE_REMOVED = "field_removed", "table_removed"
 TYPE_CHANGED, PLAN_INVALID = "type_changed", "plan_invalid"
 REQUIRED_ADDED, REQUIRED_TIGHTENED, KEY_CHANGED = ("required_added", "required_tightened",
                                                    "key_changed")
+MIGRATION_INVALID = "migration_invalid"
+FIELD_LEAVES_EARLY = "field_leaves_early"
+#: The first SDK with ajna_cloud.field_migrations.
+FIELD_MIGRATIONS_SDK = "8.11.0"
 #: The keys of a table that say how its rows are found.
 TABLE_KEYS = ("primary_key", "url_key")
 _TABLE = re.compile(r"app_[a-z0-9_]{1,60}", re.ASCII)
@@ -115,6 +136,12 @@ class Problem:
             KEY_CHANGED: (f"{what}: the table's key changed. No plan covers a key change: "
                           "make a new table, copy the rows, and remove the old table later."),
             PLAN_INVALID: f"{what}: the plan is not well formed.",
+            MIGRATION_INVALID: "a field migration is refused.",
+            FIELD_LEAVES_EARLY: (f"{what}: the field leaves the table file in the same change "
+                                 "that adds its rename or conversion. The running release still "
+                                 "writes it. Keep it (\"retired\": true) now, and remove it with "
+                                 "a remove_field plan in a later change, after the release with "
+                                 "the migration is live."),
         }[self.kind]
         return f"schema gate: {text}" + (f" ({self.detail})" if self.detail else "")
 
@@ -126,6 +153,20 @@ def _reader() -> Any:
         raise CannotCheck("this gate needs ajna-cloud 8.1.0 or later "
                           "(ajna_cloud.dev_branch_files)") from None
     return dev_branch_files
+
+
+def _field_migrations() -> Any:
+    """The SDK's field-migration module, or None (an SDK before 8.11.0 has none)."""
+    try:
+        from ajna_cloud import field_migrations
+    except ImportError:
+        return None
+    return field_migrations
+
+
+def _migration_changes() -> Tuple[str, ...]:
+    module = _field_migrations()
+    return tuple(module.CHANGES) if module is not None else ()
 
 
 def read(schemas_dir: str) -> Dict[str, Dict[str, Any]]:
@@ -254,12 +295,94 @@ def plans(schemas_dir: str) -> Tuple[List[Dict[str, Any]], List[Problem]]:
         except (OSError, ValueError):
             bad.append(Problem(where, "", PLAN_INVALID, "not readable JSON"))
             continue
+        if isinstance(plan, dict) and plan.get("change") in _migration_changes():
+            continue            # the SDK's field migration: migrations() checks it
         why = plan_error(plan)
+        if why and isinstance(plan, dict) and plan.get("change") in (
+                "rename_field", "convert_field", "retire_field"):
+            why = (f"{plan['change']} is a field migration: it needs ajna-cloud "
+                   f"{FIELD_MIGRATIONS_SDK} or later (ajna_cloud.field_migrations)")
         if why:
             bad.append(Problem(where, "", PLAN_INVALID, why))
         else:
             good.append({**plan, "_file": where})
     return good, bad
+
+
+def _migration_files(schemas_dir: str, into: str) -> str:
+    """Copy the files of ``<schemas_dir>/migrations`` whose ``change`` is a field migration
+    into ``<into>/migrations``, so the SDK's reader sees them and not the plans next to them.
+    An unreadable file stays behind: plans() names it."""
+    source, target = os.path.join(schemas_dir, PLANS_DIR), os.path.join(into, PLANS_DIR)
+    os.makedirs(target, exist_ok=True)
+    if not os.path.isdir(source):
+        return into
+    for entry in sorted(os.listdir(source)):
+        if not entry.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(source, entry), encoding="utf-8") as handle:
+                text = handle.read()
+            doc = json.loads(text)
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict) and doc.get("change") in _migration_changes():
+            with open(os.path.join(target, entry), "w", encoding="utf-8") as handle:
+                handle.write(text)
+    return into
+
+
+def migrations(schemas_dir: str, head: Dict[str, Dict[str, Any]]
+               ) -> Tuple[List[Any], List[Problem]]:
+    """``(the SDK's migrations of schemas_dir, a migration_invalid problem per SDK finding)``.
+    An SDK with no field migrations reads none (plans() names such a file)."""
+    module = _field_migrations()
+    if module is None:
+        return [], []
+    with tempfile.TemporaryDirectory(prefix="schema-gate-migrations-") as work:
+        try:
+            found = module.read(_migration_files(schemas_dir, work))
+        except module.MigrationFileError as exc:
+            return [], [Problem("", "", MIGRATION_INVALID, why) for why in exc.problems]
+    return found, [Problem("", "", MIGRATION_INVALID, why) for why in module.check(found, head)]
+
+
+def _leaves_with_its_new_migration(problem: Problem, added: List[Any]) -> str:
+    """The migration that is new (or changed) in this change and renames or converts the
+    removed field: it may not leave yet (a running release still writes it). "" = it may."""
+    for m in added:
+        if m.to and (m.table, m.field) == (problem.table, problem.field):
+            return f"migration {m.id} is new in this change"
+    return ""
+
+
+def _migration_ids(schemas_dir: str) -> set:
+    """The ids (file names) of every .json file in ``<schemas_dir>/migrations``."""
+    folder = os.path.join(schemas_dir, PLANS_DIR)
+    if not os.path.isdir(folder):
+        return set()
+    return {entry[: -len(".json")] for entry in os.listdir(folder) if entry.endswith(".json")}
+
+
+def released_problems(base_found: List[Any], found: List[Any], schemas_dir: str
+                      ) -> List[Problem]:
+    """A released migration (on the base) is never edited and never deleted: the data service
+    records each by id and content hash, and db-setup refuses a changed one
+    (MIGRATION_CHANGED)."""
+    now = {m.id: m.content_hash for m in found}
+    present = _migration_ids(schemas_dir)
+    out: List[Problem] = []
+    for m in base_found:
+        where = f"src/schemas/{PLANS_DIR}/{m.id}.json"
+        if m.id not in present:
+            out.append(Problem("", "", MIGRATION_INVALID,
+                               f"{where}: {m.id} is released and was deleted. Put the file back "
+                               "as it was; it stays as the record"))
+        elif m.id in now and now[m.id] != m.content_hash:
+            out.append(Problem("", "", MIGRATION_INVALID,
+                               f"{where}: {m.id} is released and its content changed. Put the "
+                               "file back as it was, and make a new migration with a new id"))
+    return out
 
 
 def _covered(problem: Problem, plan: Dict[str, Any], base: Dict[str, Dict[str, Any]],
@@ -295,8 +418,19 @@ def check(base_dir: str, schemas_dir: str) -> List[Problem]:
     directories) that no plan covers, and every plan file that is not well formed."""
     base, head = read(base_dir), read(schemas_dir)
     good, problems = plans(schemas_dir)
+    found, invalid = migrations(schemas_dir, head)
+    problems.extend(invalid)
+    base_found, _ = migrations(base_dir, base)
+    problems.extend(released_problems(base_found, found, schemas_dir))
+    released = {m.id: m.content_hash for m in base_found}
+    added = [m for m in found if released.get(m.id) != m.content_hash]
     for problem in differences(base, head):
         notes = []
+        early = _leaves_with_its_new_migration(problem, added) \
+            if problem.kind == FIELD_REMOVED else ""
+        if early:
+            problems.append(Problem(problem.table, problem.field, FIELD_LEAVES_EARLY, early))
+            continue
         for plan in good:
             covered, why = _covered(problem, plan, base, head)
             if covered:
@@ -307,6 +441,18 @@ def check(base_dir: str, schemas_dir: str) -> List[Problem]:
             problems.append(Problem(problem.table, problem.field, problem.kind,
                                     "; ".join(notes)))
     return problems
+
+
+def dev_only_notes(base_dir: str, schemas_dir: str) -> List[str]:
+    """One line per rename or conversion that this change adds: the SDK's own sentence that it
+    runs on the dev system only. A migration already on the base prints nothing again."""
+    module = _field_migrations()
+    if module is None:
+        return []
+    released = {m.id: m.content_hash for m in migrations(base_dir, read(base_dir))[0]}
+    found, _ = migrations(schemas_dir, read(schemas_dir))
+    return [f"{m.id}: {module.DEV_ONLY}" for m in found
+            if m.to and released.get(m.id) != m.content_hash]
 
 
 def _git(*args: str) -> str:
@@ -328,6 +474,16 @@ def base_from_ref(ref: str, schemas_dir: str, into: str) -> str:
              if n.endswith(".json") and "/" not in n[len(path):]]
     for name in names:
         with open(os.path.join(into, os.path.basename(name)), "w", encoding="utf-8") as handle:
+            handle.write(_git("show", f"{ref}:{name}"))
+    # The base's migration files: a rename released before this change lets its old field go.
+    folder = path + PLANS_DIR + "/"
+    entries = [n for n in _git("ls-tree", "--name-only", ref, folder).splitlines()
+               if n.endswith(".json") and "/" not in n[len(folder):]]
+    if entries:
+        os.makedirs(os.path.join(into, PLANS_DIR), exist_ok=True)
+    for name in entries:
+        target = os.path.join(into, PLANS_DIR, os.path.basename(name))
+        with open(target, "w", encoding="utf-8") as handle:
             handle.write(_git("show", f"{ref}:{name}"))
     return into
 
@@ -353,6 +509,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     raise CannotCheck(f"{base_dir}: not a directory")
             problems = check(base_dir, args.schemas_dir)
             tables = len(read(args.schemas_dir))
+            notes = dev_only_notes(base_dir, args.schemas_dir) if not problems else []
     except CannotCheck as cannot:
         sys.stderr.write(f"schema gate: cannot check: {cannot}\n")
         return 2
@@ -360,6 +517,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         sys.stdout.write("\n".join(p.line() for p in problems) + "\n")
         return 1
     sys.stdout.write(f"schema gate: OK ({tables} tables)\n")
+    for note in notes:
+        sys.stdout.write(f"schema gate: note: {note}\n")
     return 0
 
 

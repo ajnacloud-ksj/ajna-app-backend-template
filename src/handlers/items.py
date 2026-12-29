@@ -21,8 +21,8 @@ import os
 from typing import Any, Dict
 
 from ajna_cloud import make_crud_handlers, require
-from ajna_cloud.http import respond
-from ajna_cloud.logger import log_handler, logger
+from ajna_cloud.http import error_response, respond
+from ajna_cloud.logger import log_handler
 from src.lib.sanitize import sanitize
 from src.config.tables import TABLE_PREFIX, ITEMS, ITEM_TABLE
 
@@ -83,8 +83,8 @@ def query_items(event: Dict[str, Any], context: Dict[str, Any]) -> Dict[str, Any
             records = [sanitize(r) for r in result.get('data', {}).get('records', [])]
             return respond(200, {"success": True, "data": records, "count": len(records)}, event=event)
 
-        return respond(500, {"error": "Failed to retrieve items"}, event=event)
+        return error_response(500, "Failed to retrieve items", event=event, code="ITEMS_QUERY_FAILED")
 
-    except Exception as e:
-        logger.error(f"query_items error: {e}")
-        return respond(500, {"error": str(e)}, event=event)
+    except Exception as exc:  # noqa: BLE001 - the caller gets a sentence; the log gets the text
+        # error_response never echoes the exception (ajna-cloud-sdk#1027): it goes to one log line.
+        return error_response(500, "Failed to retrieve items", exc, event, code="ITEMS_QUERY_FAILED")

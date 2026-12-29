@@ -129,6 +129,22 @@ def test_query_items_pagination():
     assert len(json.loads(resp["body"])["data"]) == 2
 
 
+class _FailingDB(FakeIbexDB):
+    """A data service whose query raises with internal text (an ARN, SQL)."""
+
+    def query(self, table, **kwargs):
+        raise RuntimeError("arn:aws:iam::123456789012:role/secret SELECT * FROM app_items")
+
+
+def test_query_items_failure_never_echoes_the_exception_text():
+    """ajna-cloud-sdk#1027: the caller gets a plain sentence and a code, the log gets the text."""
+    resp = query_items(event(body={}), ctx(_FailingDB(), "viewer"))
+    assert resp["statusCode"] == 500
+    body = json.loads(resp["body"])
+    assert body == {"error": "Failed to retrieve items", "code": "ITEMS_QUERY_FAILED"}
+    assert "arn:" not in resp["body"] and "SELECT" not in resp["body"]
+
+
 class _RecordingDB(FakeIbexDB):
     """FakeIbexDB that records the kwargs of every query call."""
 
