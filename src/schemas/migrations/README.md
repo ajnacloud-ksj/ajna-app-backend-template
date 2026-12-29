@@ -13,4 +13,11 @@ the rules.
   plan. Add the field not required or with a default. For another key, make a new table.
 - Keep the plan files. They are the record of each change.
 
+This folder also holds the SDK's field migrations (`rename_field`, `convert_field`,
+`retire_field`, SDK 8.11.0 or later). The gate checks them with the SDK's own check. A rename or
+a conversion needs `dbSetupBeforeDeploy` turned on in the app's dev stack (off by default: ask the
+platform maintainers). When it is off, SDK 8.12.0 or later refuses it in db-setup
+(`DB_SETUP_MIGRATION_NEEDS_DB_FIRST`). Prod cannot run it yet. Read `docs/DEVELOPER_GUIDE.md`
+section 6.7.
+
 This folder holds no table schema. The SDK reads only `src/schemas/*.json` as tables.

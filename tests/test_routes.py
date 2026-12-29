@@ -19,6 +19,12 @@ def _keys_under(table, prefix):
     return {key for key in table if key[1].startswith(prefix)}
 
 
+def _keys_at(table, path):
+    """The routes of ``path`` and below it, by whole segments: /v1/me is not /v1/meta/build
+    (the SDK's signed-in build route, ajna-cloud 8.8.1)."""
+    return {key for key in table if key[1] == path or key[1].startswith(path + '/')}
+
+
 def test_every_sdk_auth_route_is_served():
     served = _keys_under(router.route_table, '/v1/auth/')
     assert served == set(auth.routes), (
@@ -28,7 +34,7 @@ def test_every_sdk_auth_route_is_served():
 
 
 def test_every_sdk_me_route_is_served():
-    served = _keys_under(router.route_table, '/v1/me')
+    served = _keys_at(router.route_table, '/v1/me')
     sdk = make_me_routes(app_name="x")
     assert served == set(auth.me_routes) == set(sdk)
 
