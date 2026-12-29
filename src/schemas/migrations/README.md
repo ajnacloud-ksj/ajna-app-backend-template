@@ -13,4 +13,9 @@ the rules.
   plan. Add the field not required or with a default. For another key, make a new table.
 - Keep the plan files. They are the record of each change.
 
+This folder also holds the SDK's field migrations (`rename_field`, `convert_field`,
+`retire_field`, SDK 8.11.0 or later). The gate checks them with the SDK's own check. A rename or
+a conversion works on the dev system only until the platform enables it for prod. Read
+`docs/DEVELOPER_GUIDE.md` section 6.7.
+
 This folder holds no table schema. The SDK reads only `src/schemas/*.json` as tables.

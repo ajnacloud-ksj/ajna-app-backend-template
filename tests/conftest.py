@@ -73,6 +73,21 @@ from ajna_cloud.capabilities import base_capabilities
 from ajna_cloud.cookie_session import ID_KEY
 from ajna_cloud.testing import person_db
 
+
+@pytest.fixture(autouse=True)
+def _config_blob_loaded_empty(monkeypatch):
+    """The app's /config blob LOADED and holds no key: the coded defaults, and no SSM call.
+
+    APP_PREFIX makes the SDK act as a deployed app, so it reads the blob from SSM. A test has no
+    SSM: the load fails, and since ajna-cloud 8.8.3 (security read F1, ajna-cloud-sdk#1073) a
+    deployed app whose blob failed to load fails every step-up window closed (503
+    capabilities_unavailable, also on /v1/auth/me). ``_fetch_config_blob`` is the SDK's seam
+    for this ("tests can replace it without patching boto3")."""
+    from ajna_cloud import secrets
+
+    monkeypatch.setattr(secrets, "_fetch_config_blob", lambda: {})
+    monkeypatch.setattr(secrets, "_config_cache", None)
+
 # ── Fake IbexDB ────────────────────────────────────────────────────────────────
 
 class FakeIbexDB:

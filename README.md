@@ -9,53 +9,43 @@ hot-reload server, plus the UI, both in Docker.
 
 ---
 
-## Prerequisites
+## Run it locally
 
-- **Docker Desktop** (or OrbStack) running.
-- **ajna-cloud-sdk** cloned (the local stack installs it editable):
-  ```bash
-  git clone git@github.com:ajnacloud-ksj/ajna-cloud-sdk.git ~/ajna/ibex/ajna-cloud-sdk
-  ```
-  `dev.sh` auto-detects it at `~/ajna/ibex/ajna-cloud-sdk` or `../ajna-cloud-sdk`
-  (override with `AJNA_SDK_PATH`).
-- The **UI repo** cloned as a sibling directory:
-  ```bash
-  git clone git@github.com:{{github-org}}/{{app-name}}-ui.git ../{{app-name}}-ui
-  ```
-
-Expected layout:
-```
-parent/
-├── {{app-name}}-backend/   ← this repo (run dev.sh from here)
-├── {{app-name}}-ui/        ← UI (sibling)
-└── ../ajna-cloud-sdk    or  ~/ajna/ibex/ajna-cloud-sdk
-```
-
----
-
-## Quick start
+Use the **ibex** CLI. It runs this app on your computer with your own test data. You do not need
+AWS keys or a copy of `ajna-cloud-sdk`.
 
 ```bash
-# 1. From this directory:
-cp .env.example .env
-#    Edit .env and set the Cognito pool values for your app (token verification only).
-#    There is NO IbexDB key: the SDK (ajna-cloud 4.x) is token only (see "Data access: token
-#    only" below).
+brew install ajnacloud-ksj/tap/ibex-cli     # macOS. Type the full name: "ibex" alone is a different program.
+uv tool install --python 3.12 ibex-cli       # Linux
 
-# 2. Start the full stack (backend + UI, hot-reload):
-./dev.sh start
+ibex login      # sign in to Ajna, then choose this app
+ibex start      # start the backend and the UI
 ```
 
-`dev.sh` picks the first free ports (defaults backend `8000`, UI `5173`), prints them,
-and on first start runs the database setup automatically:
+On a new computer, type `ibex` first. It installs Docker (OrbStack on macOS) and signs you in to
+GitHub and Ajna. Other commands:
 
-```
-Backend  →  http://localhost:8000
-UI       →  http://localhost:5173
-API docs →  http://localhost:8000/docs
-```
+| Command | What it does |
+|---------|--------------|
+| `ibex status` | Shows what runs and what you changed. |
+| `ibex diff` | Shows what a change in `src/schemas` does to your test data and to the dev system. |
+| `ibex set NAME` | Gives the app a value of your own, for example an API key. |
+| `ibex check` | Runs the tests of your change on this computer. |
+| `ibex pr` | Tests your change and opens a pull request. |
+| `ibex stop` | Stops the app. |
+| `ibex doctor` | Checks this computer. Send its output when you ask for help. |
 
-### Sign-in
+ibex uses the SDK version of the `BASE_IMAGE` line in `docker-compose.local.yml`
+(`ajna-lambda-base:py312-X.Y.Z`), the same line that CI tests. The full guide is the
+[ibex CLI README](https://github.com/ajnacloud-ksj/ajna-cloud-sdk/blob/develop/tools/ibexcli/README.md).
+
+### For AI agents
+
+The public skills for Ajna app work are in
+[ajnacloud-ksj/ajna-dev-skills](https://github.com/ajnacloud-ksj/ajna-dev-skills). Install them in
+your agent before you change this app.
+
+## Sign-in
 
 People sign in at the platform sign-in host; the app carries no sign-in code and never sees a
 password. Local dev: the Keycloak kit (coming in the next template PR). Until then, use a dev
@@ -65,7 +55,7 @@ The app serves the SDK's `/v1/auth/*` map (`me`, logout, config, the org-door si
 person's own `/v1/me/*` routes (`make_me_routes`). `tests/test_no_sign_in_code.py` fails if a
 sign-in route comes back.
 
-### Access: capabilities
+## Access: capabilities
 
 Access comes from the person's membership record in the data service, never from a role name,
 a group or the token. Code asks for a **capability**:
@@ -89,20 +79,6 @@ To add an app capability: gate the handler with `@require("app.<name>")` (or che
 `python -m ajna_cloud.capability_gen src --table-prefix app_ --schemas src/schemas --out capabilities.generated.json` and commit the file.
 CI runs the generator with `--check`. Members, invites and roles are managed in the cockpit and
 the org portal, never in the app. The contract: `docs/ROLES_MIGRATION.md` in ajna-cloud-sdk.
-
-### Commands
-
-```bash
-./dev.sh setup               # first-time guided setup (.env files, SDK check)
-./dev.sh doctor [--developer]  # checks before a start: Docker, ghcr, arch, ports, opener, .env keys, SDK
-./dev.sh status              # mode, URLs, the health of each container, SDK (exit 1 when not healthy)
-./dev.sh logs [backend|ui|all] [-f] [--since 10m] [--tail N] [--errors]
-                             # one merged stream: the last 200 lines; -f follows;
-                             # --errors keeps error lines and whole tracebacks (paste them in a bug report)
-./dev.sh restart backend     # rebuild + restart one service
-./dev.sh stop                # stop everything
-./dev.sh db-setup            # (re)create tables — idempotent
-```
 
 ---
 
@@ -211,6 +187,9 @@ README one level up for the full add-an-entity cycle.
 
 ## Developer mode: the app here, the platform in cloud dev
 
+This section is about `dev.sh` (see "For platform maintainers: dev.sh"). An app developer uses
+`ibex login` and `ibex start`, which use the same developer relay.
+
 ```bash
 ./dev.sh start --developer=https://<your-organisation>.<app>.<zone>
 ./dev.sh start --developer=<address> --shared               # the shared dev data, not your branch
@@ -305,6 +284,74 @@ python3 ci/template_parity.py --latest warn               # develop: parity + a 
 python3 ci/template_parity.py --latest fail               # promotion: parity + the latest pin
 python3 ci/template_parity.py --template <path|commit>    # report against a given template
 ```
+
+---
+
+## For platform maintainers: dev.sh
+
+`dev.sh` is for platform maintainers. It runs the app against a local IbexDB stack and a mounted
+`ajna-cloud-sdk` checkout. CI tests it (the `no_sdk` tests). App developers use ibex (see
+"Run it locally").
+
+### Prerequisites
+
+- **Docker Desktop** (or OrbStack) running.
+- **ajna-cloud-sdk** cloned (the local stack installs it editable):
+  ```bash
+  git clone git@github.com:ajnacloud-ksj/ajna-cloud-sdk.git ~/ajna/ibex/ajna-cloud-sdk
+  ```
+  `dev.sh` auto-detects it at `~/ajna/ibex/ajna-cloud-sdk` or `../ajna-cloud-sdk`
+  (override with `AJNA_SDK_PATH`).
+- The **UI repo** cloned as a sibling directory:
+  ```bash
+  git clone git@github.com:{{github-org}}/{{app-name}}-ui.git ../{{app-name}}-ui
+  ```
+
+Expected layout:
+```
+parent/
+├── {{app-name}}-backend/   ← this repo (run dev.sh from here)
+├── {{app-name}}-ui/        ← UI (sibling)
+└── ../ajna-cloud-sdk    or  ~/ajna/ibex/ajna-cloud-sdk
+```
+
+### Quick start
+
+```bash
+# 1. From this directory:
+cp .env.example .env
+#    Edit .env and set the Cognito pool values for your app (token verification only).
+#    There is NO IbexDB key: the SDK (ajna-cloud 4.x) is token only (see "Data access: token
+#    only" below).
+
+# 2. Start the full stack (backend + UI, hot-reload):
+./dev.sh start
+```
+
+`dev.sh` picks the first free ports (defaults backend `8000`, UI `5173`), prints them,
+and on first start runs the database setup automatically:
+
+```
+Backend  →  http://localhost:8000
+UI       →  http://localhost:5173
+API docs →  http://localhost:8000/docs
+```
+
+### Commands
+
+```bash
+./dev.sh setup               # first-time guided setup (.env files, SDK check)
+./dev.sh doctor [--developer]  # checks before a start: Docker, ghcr, arch, ports, opener, .env keys, SDK
+./dev.sh status              # mode, URLs, the health of each container, SDK (exit 1 when not healthy)
+./dev.sh logs [backend|ui|all] [-f] [--since 10m] [--tail N] [--errors]
+                             # one merged stream: the last 200 lines; -f follows;
+                             # --errors keeps error lines and whole tracebacks (paste them in a bug report)
+./dev.sh restart backend     # rebuild + restart one service
+./dev.sh stop                # stop everything
+./dev.sh db-setup            # (re)create tables — idempotent
+```
+
+---
 
 ## Environment variables
 

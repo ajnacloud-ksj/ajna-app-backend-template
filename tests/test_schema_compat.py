@@ -339,3 +339,135 @@ def test_a_changed_key_is_always_refused(tmp_path, key, old, new):
 def test_the_same_key_in_another_spelling_of_nothing_passes(tmp_path):
     assert _check(tmp_path, {"orders": {**ORDERS, "url_key": "id"}},
                   {"orders": {**ORDERS, "url_key": "id", "write_roles": ["admin"]}}) == []
+
+
+# ── the SDK's field migrations share the folder (ajna-cloud >= 8.11.0) ───────────────────────
+# A rename_field / convert_field / retire_field file is the SDK's, not an expand/contract plan:
+# the gate checks it with ajna_cloud.field_migrations (read + check), the one reader of those
+# files, and keeps checking the plans as before.
+
+def _renamed():
+    """qty -> quantity: the old field stays, retired; the new one has the same type."""
+    return _changed(qty={"type": "integer", "retired": True}, quantity={"type": "integer"})
+
+
+RENAME = {"table": "app_orders", "change": "rename_field", "field": "qty", "to": "quantity"}
+
+
+def _with_base_plans(tmp_path, base, head, base_plans, plans):
+    old = _tree(tmp_path / "base", base, base_plans)
+    new = _tree(tmp_path / "head", head, plans)
+    return sc.check(str(old), str(new))
+
+
+def _kinds(problems):
+    return [p.kind for p in problems]
+
+
+@pytest.fixture
+def needs_field_migrations():
+    pytest.importorskip("ajna_cloud.field_migrations")
+
+
+def test_a_rename_field_migration_is_not_read_as_a_plan(tmp_path, needs_field_migrations):
+    assert _check(tmp_path, {"orders": ORDERS}, {"orders": _renamed()},
+                  {"rename-qty": RENAME}) == []
+
+
+@pytest.mark.parametrize("migration", [
+    {"table": "app_orders", "change": "convert_field", "field": "qty", "to": "quantity",
+     "as": "integer", "on_invalid": "stop"},
+    {"table": "app_orders", "change": "retire_field", "field": "qty"},
+])
+def test_convert_and_retire_migrations_pass_when_they_fit(tmp_path, needs_field_migrations,
+                                                          migration):
+    head = _renamed() if migration["change"] == "convert_field" else \
+        _changed(qty={"type": "integer", "retired": True})
+    assert _check(tmp_path, {"orders": ORDERS}, {"orders": head},
+                  {"conv-qty": migration}) == []
+
+
+@pytest.mark.parametrize("migration, why", [
+    ({**RENAME, "as": "number"}, "rename_field takes no as"),
+    ({**RENAME, "to": "qty"}, "to must differ from field"),
+    ({**RENAME, "follow": True}, "unknown key follow"),
+])
+def test_a_malformed_migration_is_named_by_the_sdk_check(tmp_path, needs_field_migrations,
+                                                         migration, why):
+    problems = _check(tmp_path, {"orders": ORDERS}, {"orders": _renamed()},
+                      {"rename-qty": migration})
+    assert _kinds(problems) == [sc.MIGRATION_INVALID]
+    assert why in problems[0].line() and "rename-qty.json" in problems[0].line()
+    assert "plan_invalid" not in problems[0].line() and "unknown key to" not in problems[0].line()
+
+
+def test_a_migration_that_does_not_fit_the_table_files_is_refused(tmp_path,
+                                                                  needs_field_migrations):
+    # The new field is not in the table file, and the old one is not marked retired.
+    problems = _check(tmp_path, {"orders": ORDERS}, {"orders": ORDERS}, {"rename-qty": RENAME})
+    assert _kinds(problems) == [sc.MIGRATION_INVALID]
+    assert "retired" in problems[0].line()
+
+
+def test_a_retired_field_with_no_migration_is_refused(tmp_path, needs_field_migrations):
+    head = _changed(qty={"type": "integer", "retired": True})
+    problems = _check(tmp_path, {"orders": ORDERS}, {"orders": head})
+    assert _kinds(problems) == [sc.MIGRATION_INVALID]
+    assert "app_orders.qty" in problems[0].line()
+
+
+def test_plans_and_migrations_are_both_checked_in_one_folder(tmp_path, needs_field_migrations):
+    head = {"orders": _renamed(), "lots": LOTS}
+    base = {"orders": ORDERS, "lots": LOTS, "bins": LOTS}
+    good = _check(tmp_path / "a", base, head, {
+        "rename-qty": RENAME,
+        "drop-bins": {"table": "app_bins", "change": "remove_table",
+                      "expand": {"release": "1.4.0"}, "backfill": {"none": "empty"},
+                      "contract": {"release": "1.6.0"}}})
+    assert good == []
+    bad = _check(tmp_path / "b", base, head, {"rename-qty": RENAME,
+                                             "drop-bins": {"table": "app_bins"}})
+    assert _kinds(bad) == [sc.PLAN_INVALID, sc.TABLE_REMOVED]
+
+
+def test_the_old_field_cannot_leave_in_the_change_that_adds_its_rename(tmp_path,
+                                                                       needs_field_migrations):
+    """A running release still writes the old field: it leaves in a LATER change."""
+    head = _changed(quantity={"type": "integer"})
+    del head["fields"]["qty"]
+    remove = _plan()          # remove_field qty, no replaced_by
+    same_change = _check(tmp_path / "a", {"orders": ORDERS}, {"orders": head},
+                         {"rename-qty": RENAME, "0007": remove})
+    assert _kinds(same_change) == [sc.FIELD_REMOVED]
+    assert "rename-qty" in same_change[0].line()
+    later = _with_base_plans(tmp_path / "b", {"orders": _renamed()}, {"orders": head},
+                             {"rename-qty": RENAME}, {"rename-qty": RENAME, "0007": remove})
+    assert later == []
+
+
+def test_the_command_reads_the_base_migrations_from_a_git_ref(tmp_path, needs_field_migrations):
+    repo = tmp_path / "repo"
+    _tree(repo, {"orders": _renamed()}, {"rename-qty": RENAME})
+
+    def git(*args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                       cwd=repo, check=True, capture_output=True)
+    git("init", "-q", "-b", "main")
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    head = _changed(quantity={"type": "integer"})
+    del head["fields"]["qty"]
+    (repo / "src/schemas/orders.json").write_text(json.dumps(head))
+    (repo / "src/schemas/migrations/0007.json").write_text(json.dumps(_plan()))
+    done = _run("--base-ref", "main", cwd=repo)
+    assert (done.returncode, done.stdout.strip()) == (0, "schema gate: OK (1 tables)")
+
+
+def test_a_rename_prints_the_sdk_dev_only_note(tmp_path, needs_field_migrations):
+    from ajna_cloud import field_migrations
+    old = _tree(tmp_path / "base", {"orders": ORDERS})
+    new = _tree(tmp_path / "head", {"orders": _renamed()}, {"rename-qty": RENAME})
+    done = _run("--base-dir", str(old), "--schemas-dir", str(new))
+    assert done.returncode == 0, done.stdout
+    assert done.stdout.splitlines()[0] == "schema gate: OK (1 tables)"
+    assert f"schema gate: note: rename-qty: {field_migrations.DEV_ONLY}" in done.stdout

@@ -48,7 +48,8 @@ def test_the_sdk_pin_is_at_or_above_the_floor():
 
 
 @pytest.mark.parametrize("tag, below", [("8.1.0", True), ("8.2.9", True), ("8.3.0.dev3", True), ("8.3.0rc1", True),
-                                        ("8.3.0", False), ("8.4.2", False), ("9.0.0", False)])
+                                        ("8.3.0", False), ("8.4.2", False), ("8.12.1", False),
+                                        ("9.0.0", False)])
 def test_the_comparison_is_at_or_above_never_equal(tag, below):
     line = f"        BASE_IMAGE: ghcr.io/ajnacloud-ksj/ajna-lambda-base:py312-{tag}\n"
     assert (pin(line) < (*JWT_VERIFY_FIRST, 1)) is below

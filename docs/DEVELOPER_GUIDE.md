@@ -1,7 +1,9 @@
-# Developer Guide: Local Development with dev.sh
+# Developer Guide: Local Development with dev.sh (platform maintainers)
 
-**Audience:** app developers.
-**Last Updated:** 2026-12-13
+**Audience:** platform maintainers. App developers use the ibex CLI: `ibex login`, then
+`ibex start` (see "Run it locally" in `README.md`). Section 6 (table changes and the schema gate) is
+for every developer.
+**Last Updated:** 2026-12-29
 **Source:** `dev.sh`, `dev_session.sh`, `dev_session_lib.sh`, `dev_branch.sh`, `dev_dx.sh`,
 `local_start.sh`, `ci/schema_compat.py`, `src/schemas/migrations/README.md`, `README.md`.
 
@@ -323,6 +325,7 @@ It does not run at `start`. A local apply has no gate.
 | Change the type of a field (also inside a list, a map or a struct) | `type_changed` | No. Add a new field, backfill it, and remove the old field later. |
 | Change `primary_key` or `url_key` of a current table | `key_changed` | No. Make a new table. |
 | A plan file is not well formed | `plan_invalid` | Fix the plan file. |
+| A field migration file is not well formed or does not fit the table files | `migration_invalid` | Fix the file. See section 6.7. |
 
 ### 6.4 Rename in two steps
 
@@ -375,6 +378,39 @@ python3 ci/schema_compat.py --base-ref origin/<base-branch>
 | `schema gate: cannot check: <reason>` | 2 | The gate cannot compare. Exit 2 is never OK. |
 
 Exit 2 with `this gate needs ajna-cloud 8.1.0 or later` means the Python in use has no SDK of that version.
+
+After `OK`, the gate prints one `schema gate: note:` line for each rename or conversion that this
+change adds. The note is the SDK's own sentence about prod (see section 6.7). A note is not a problem.
+
+### 6.7 Field migrations (SDK 8.11.0 or later)
+
+The SDK can rename, convert or retire a column and keep the data. A field migration is a file in the
+same folder as the plans, `src/schemas/migrations/<id>.json`. The id (the file name) is 3 to 60 of
+`a-z`, `0-9` and `-`.
+
+```json
+{"table": "app_orders", "change": "rename_field", "field": "qty", "to": "quantity"}
+{"table": "app_orders", "change": "convert_field", "field": "weight_text", "to": "weight", "as": "number", "on_invalid": "stop"}
+{"table": "app_orders", "change": "retire_field", "field": "old_note"}
+```
+
+The rules come from the SDK (`ajna_cloud.field_migrations`). The gate uses the SDK's own check:
+
+- The old field stays in the table file with `"retired": true`.
+- The new field of a rename or a conversion is in the table file. A rename keeps the type. A
+  conversion gives the new field the type of `as`.
+- A field with `"retired": true` needs a migration that names it.
+- Do not remove the old field in the change that adds its rename or conversion. A running release
+  still writes it. Remove it in a later change with a `remove_field` plan.
+- Do not edit a released migration file. Make a new one.
+
+**Prod.** A rename or a conversion works on the dev system only. The SDK says: "A rename or convert
+works on the dev system only: prod cannot run it until the promote job runs db-setup before the
+switch." Do not promote a rename or a conversion to prod until the platform enables it for your app.
+The SDK release after 8.12.1 also refuses it in db-setup on a stack that does not set
+`AJNA_DB_SETUP_BEFORE_DEPLOY=1` (code `DB_SETUP_MIGRATION_NEEDS_DB_FIRST`; the stack setting is
+`dbSetupBeforeDeploy`). A `retire_field` and the plans are not refused. `ibex diff` writes a retire
+for you. It writes no rename while prod cannot run it.
 
 ---
 
@@ -548,6 +584,7 @@ belong to platform staff. You see them only when you run a kit or platform comma
 | `type_changed` | A field type changed. | Add a new field, backfill it, and remove the old field later. No plan covers this. |
 | `key_changed` | `primary_key` or `url_key` changed. | Make a new table. No plan covers this. |
 | `plan_invalid` | A plan file is not well formed. | Fix the keys and values. See section 6.5. |
+| `migration_invalid` | The SDK's check refuses a field migration, or a retired field has no migration. | Fix the file or the table file. See section 6.7. |
 | `cannot check` (exit 2) | The gate cannot compare the schemas. | Check the base ref, the files and the SDK version. |
 
 ---
